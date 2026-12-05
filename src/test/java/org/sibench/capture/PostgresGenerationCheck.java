@@ -52,7 +52,7 @@ public class PostgresGenerationCheck {
         var document=GenerationConfigTest.profile("hybench");var n=object(document,"native");
         String client=System.getProperty("sibench.hybench.build");assertNotNull("Set sibench.hybench.build",client);
         n.put("build_directory",client);n.put("sf","1x");n.put("timeout_minutes",2);
-        n.put("duration_minutes",1);n.remove("phase_duration_minutes");
+        n.put("phase_duration_minutes",Map.of("tp",1,"xp",1));
         for(String key:java.util.List.of("clients","xp_transaction_clients","xp_query_clients"))n.put(key,1);
         n.put("parameters",Map.of("customer_number",300,"company_number",2,"transfer_number",6000,
                 "checking_number",600,"loanapps_number",600,"loantrans_number",600));
@@ -95,7 +95,7 @@ public class PostgresGenerationCheck {
         n.put("build_directory", System.getProperty("sibench.hybench.build"));
         n.put("sf", "1x"); n.put("clients", 1); n.put("xp_transaction_clients", 1);
         n.put("xp_query_clients", 0); n.put("timeout_minutes", 1);
-        n.put("duration_minutes", 1); n.remove("phase_duration_minutes");
+        n.put("phase_duration_minutes", Map.of("tp",1,"xp",1));
         n.put("parameters", Map.of("customer_number", 300, "company_number", 2, "transfer_number", 6000,
                 "checking_number", 600, "loanapps_number", 600, "loantrans_number", 600));
         document.put("native", n);
@@ -172,7 +172,7 @@ public class PostgresGenerationCheck {
         Files.writeString(engine,yaml.dump(Map.of("schema_version",1,"purpose","engine","engine","postgres",
                 "build_directory",Path.of(runtime).getParent().toString(),"settings",org.sibench.generation.PostgresTestSettings.SETTINGS)));
         Files.writeString(settings,yaml.dump(Map.of("schema_version",1,"purpose","sibench",
-                "benchmarks",Map.of("sysbench", org.sibench.config.BenchmarkFixtures.entry(profile,"postgres",output.resolve("trace"))),
+                "benchmarks",Map.of("sysbench", org.sibench.config.BenchmarkFixtures.entry(profile,"postgres",output.resolve("trace"),"oltp_point_select")),
                 "engines",Map.of("postgres",engine.toString()))));
         return settings;
     }

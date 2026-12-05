@@ -38,6 +38,8 @@ public final class Generation {
     static Plan plan(Path root,Path configuration)throws Exception {
         root=root.toRealPath();var runtime=SibenchConfig.read(root.resolve(configuration));
         var selections=BenchmarkSelection.read(root,runtime).stream().filter(BenchmarkSelection::generate).toList();
+        for(var selection:selections)require(selection.workloads().size()==1,
+                "Ordered HyBench stages require prepare-cdc and pixels-experiment; native generate selects one workload");
         var engines=new java.util.EnumMap<Engine,NativeBuild>(Engine.class);
         for(var selection:selections)if(!engines.containsKey(selection.engine())) {
             Engine engine=selection.engine();var settings=SibenchConfig.engine(root,runtime,engine);
@@ -73,12 +75,12 @@ public final class Generation {
         }
     }
 
-    /** Preparation has one source workload; mixed selections must be split into separate runs. */
+    /** Preparation has one source entry, which may select ordered HyBench stages. */
     static BenchmarkSelection preparationSelection(Path root,Map<String,Object> runtime,String... benchmarks)throws IOException {
         var supported=Set.of(benchmarks);
         var selected=BenchmarkSelection.read(root,runtime).stream()
                 .filter(s->supported.contains(s.benchmark())).toList();
-        require(selected.size()==1,"Preparation requires exactly one selected workload from: "+String.join(", ",benchmarks));
+        require(selected.size()==1,"Preparation requires exactly one selected benchmark entry from: "+String.join(", ",benchmarks));
         return selected.get(0);
     }
 
@@ -92,7 +94,7 @@ public final class Generation {
         var inputs=new ArrayList<Input>();
         var groups=new LinkedHashMap<String,List<BenchmarkSelection>>();
         for(var selection:selections) {
-            String group=selection.benchmark().equals("ycsb")?"ycsb":selection.benchmark()+":"+selection.workload();
+            String group=selection.benchmark().equals("ycsb")?"ycsb":selection.benchmark()+":"+selection.name();
             groups.computeIfAbsent(group,ignored->new ArrayList<>()).add(selection);
         }
         for(var group:groups.values()) {
@@ -108,7 +110,7 @@ public final class Generation {
             validateNative(selection.benchmark(),nativeConfig);
             if(!selection.benchmark().equals("hybench")) {
                 var workloads=new LinkedHashMap<String,Object>();
-                for(var member:group)workloads.put(member.workload(),object(object(nativeConfig,"workloads"),member.workload()));
+                for(var member:group)workloads.put(member.singleWorkload(),object(object(nativeConfig,"workloads"),member.singleWorkload()));
                 nativeConfig.put("workloads",workloads);document.put("native",nativeConfig);
                 source=SourceSchema.of(selection.benchmark(),source.source(),nativeConfig);
             }
@@ -116,8 +118,8 @@ public final class Generation {
             var baselineRows=parameters.isEmpty()?ScaleInspector.nativeRows(root,document):HybenchParameters.rows(parameters);
             Path client=root.resolve(string(nativeConfig,"build_directory")).toRealPath();
             String configured=string(object(document,"artifacts"),"directory");
-            if(selection.mode()==Mode.CAPTURE)
-                configured=Path.of(configured).resolve(selection.workload()).toString();
+            if(selection.mode()==Mode.CAPTURE&&csvOutput==null)
+                configured=Path.of(configured).resolve(selection.singleWorkload()).toString();
             Path output=outputDirectory(root,csvOutput==null?configured:csvOutput.toString());
             for(var previous:inputs)require(!output.startsWith(previous.output())&&!previous.output().startsWith(output),"Overlapping generation outputs");
             var identity=NativeBuildCheck.verify(root,selection.benchmark(),source.source(),client,source.sourceCommit());
@@ -172,7 +174,7 @@ public final class Generation {
             case "sysbench"->Set.of("tables","table-size","auto-inc","skip-trx",
                     "rand-seed","rand-type","threads","prepare_threads","workloads");
             case "hybench"->Set.of("sf","clients","xp_transaction_clients","xp_query_clients",
-                    "duration_minutes","phase_duration_minutes","parameters");
+                    "phase_duration_minutes","parameters");
             default->throw new IllegalArgumentException("Unknown benchmark");
         });keys(n,allowed);
         require(positive(n,"timeout_minutes")<=1440,"timeout_minutes exceeds 1440");string(n,"build_directory");
@@ -182,11 +184,8 @@ public final class Generation {
             for(String key:List.of("clients","xp_transaction_clients"))
                 require(positive(n,key)<=256,"Invalid HyBench client count");
             require(integer(n,"xp_query_clients")>=0&&integer(n,"xp_query_clients")<=256,"Invalid HyBench query client count");
-            require(positive(n,"duration_minutes")<=1440,"Invalid HyBench duration");
-            if(n.containsKey("phase_duration_minutes")) {
-                var phases=object(n,"phase_duration_minutes");keys(phases,Set.of("tp","xp"));
-                for(String phase:phases.keySet())require(positive(phases,phase)<=1440,"Invalid phase duration");
-            }
+            var phases=object(n,"phase_duration_minutes");keys(phases,Set.of("tp","xp"));
+            for(String phase:List.of("tp","xp"))require(positive(phases,phase)<=1440,"Invalid phase duration");
             return;
         }
         require(positive(n,"threads")<=256,"Client threads exceeds 256");
@@ -244,9 +243,9 @@ public final class Generation {
             }
             for(var selection:plan.selections()) {
                 if(!selection.generate()||!selection.benchmark().equals(input.selection().benchmark()))continue;
-                if(!selection.benchmark().equals("ycsb")&&!selection.workload().equals(input.selection().workload()))continue;
+                if(!selection.benchmark().equals("ycsb")&&!selection.equals(input.selection()))continue;
                 Path source=input.output();
-                if(selection.benchmark().equals("ycsb"))source=source.resolve(selection.workload());
+                if(selection.benchmark().equals("ycsb"))source=source.resolve(selection.singleWorkload());
                 persist(plan,selection,source);
             }
         }
@@ -257,7 +256,7 @@ public final class Generation {
         Path destination=freshDirectory(selection.directory());
         org.sibench.trace.TraceManifest.read(source.resolve("trace"));
         var receipt=new LinkedHashMap<String,Object>();
-        receipt.put("benchmark",selection.name());receipt.put("workload",selection.workload());
+        receipt.put("benchmark",selection.name());receipt.put("workloads",selection.workloads());
         receipt.put("directory",destination.toString());receipt.put("manifest_sha256",Digests.sha256(source.resolve("trace/manifest.json")));
         receipt.put("local_trace_published",false);
         try {
@@ -288,7 +287,7 @@ public final class Generation {
         benchmark.put("trace",trace);
         return Map.of("runtime",plan.runtime(),"engine_settings",plan.engines().get(input.selection().engine()).settings(),
                 "benchmark",benchmark,"mode",input.selection().mode(),"engine",input.selection().engine(),
-                "selection",Map.of("name",input.selection().name(),"workload",input.selection().workload(),
+                "selection",Map.of("name",input.selection().name(),"workloads",input.selection().workloads(),
                         "trace_directory",input.selection().directory().toString()));
     }
 
@@ -328,8 +327,9 @@ public final class Generation {
         try(var paths=Files.walk(root)){for(Path path:paths.sorted(java.util.Comparator.reverseOrder()).toList())Files.delete(path);}
     }
     /** One upstream client process; PostgreSQL sessions are captured natively. */
-    static void hybench(Plan plan,Input input,Path stage,boolean load,String url,
+    static void hybench(Input input,Path stage,boolean load,String phase,String url,
             Path stop,NativeProcess.Check check)throws Exception {
+        require(load == (phase == null),"HyBench data generation has no workload phase; execution requires one");
         Path nativeDirectory=input.output().resolve("native");Files.createDirectories(nativeDirectory);
         if(!load)HybenchInputs.requireRuntimeInputs(nativeDirectory.resolve("Data_"+string(input.nativeConfig(),"sf")),
                 input.output().resolve("load/inputs.json"));
@@ -342,7 +342,7 @@ public final class Generation {
             Files.createDirectory(parameters);Files.writeString(parameterFile,parameterText,StandardOpenOption.CREATE_NEW);
         }else require(Files.readString(parameterFile).equals(parameterText),"HyBench effective parameters changed after load");
         properties.setProperty("url",url);properties.setProperty("url_ap",url);
-        properties.putAll(hybenchWorkload(input));
+        if(!load)properties.putAll(hybenchWorkload(input,phase));
         Path resolved=stage.resolve("resolved.props");try(var file=Files.newOutputStream(resolved,StandardOpenOption.CREATE_NEW)){properties.store(file,"Effective native HyBench configuration");}
         String cp=parameters+":"+input.build().resolve("target/classes")+":"+input.build().resolve("lib/*")+":"+NativeProcess.runtimeClasspath();
         var command=List.of(Path.of(System.getProperty("java.home"),"bin/java").toString(),"-Xmx512m","-cp",cp,Hybench.class.getName(),load?"generate":"run",resolved.toString(),input.build().resolve("conf/stmt_postgres.toml").toString(),stage.resolve("summary.json").toString());
@@ -352,18 +352,17 @@ public final class Generation {
     }
 
     /** Shared upstream workload mapping; capture paths never override the client mix. */
-    static java.util.Properties hybenchWorkload(Input input) {
-        String workload=input.selection().workload();
+    static java.util.Properties hybenchWorkload(Input input,String workload) {
         require(List.of("tp","xp").contains(workload),"Select one HyBench workload: tp or xp");
+        require(input.selection().workloads().contains(workload),"HyBench stage is not selected: "+workload);
         var n=input.nativeConfig();var properties=new java.util.Properties();
         properties.setProperty("sibench.phase",workload);
         properties.setProperty("tpclient",Long.toString(positive(n,"clients")));
         properties.setProperty("apclient","0");
         properties.setProperty("xtpclient",Long.toString(positive(n,"xp_transaction_clients")));
         properties.setProperty("xapclient",Long.toString(integer(n,"xp_query_clients")));
-        for(String phase:List.of("ap","tp","xp"))properties.setProperty(phase+"RunMins",Long.toString(
-                n.containsKey("phase_duration_minutes")&&object(n,"phase_duration_minutes").containsKey(phase)
-                        ?positive(object(n,"phase_duration_minutes"),phase):positive(n,"duration_minutes")));
+        for(String phase:List.of("tp","xp"))properties.setProperty(phase+"RunMins",
+                Long.toString(positive(object(n,"phase_duration_minutes"),phase)));
         return properties;
     }
 

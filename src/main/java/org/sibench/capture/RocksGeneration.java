@@ -48,7 +48,7 @@ final class RocksGeneration {
                 Path destination=out.resolve(name);
                 document.put("artifacts",Map.of("directory",plan.root().relativize(destination).toString()));
                 var source=org.sibench.schema.SourceSchema.of("ycsb",input.source().source(),nativeConfig);
-                var entry=plan.selections().stream().filter(s->s.benchmark().equals("ycsb")&&s.workload().equals(name)).findFirst().orElseThrow();
+                var entry=plan.selections().stream().filter(s->s.benchmark().equals("ycsb")&&s.singleWorkload().equals(name)).findFirst().orElseThrow();
                 var selected=new Generation.Input(entry,document,source,input.build(),destination,
                         input.buildIdentity(),input.baselineRows(),input.parameters());
                 var report=workload(plan,selected,name,settings,initial.resolve("database"),baseline,load,initialIdentity);

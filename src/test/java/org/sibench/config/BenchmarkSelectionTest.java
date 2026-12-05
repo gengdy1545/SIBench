@@ -13,8 +13,8 @@ import org.junit.rules.TemporaryFolder;
 public class BenchmarkSelectionTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
-    private Map<String, Object> entry(String file, String engine, String name) {
-        return BenchmarkFixtures.entry(Path.of(file), engine, Path.of("traces", name));
+    private Map<String, Object> entry(String file, String engine, String name, String... workloads) {
+        return BenchmarkFixtures.entry(Path.of(file), engine, Path.of("traces", name), workloads);
     }
     private Map<String, Object> runtime(Object entries) {
         return Map.of("schema_version", 1, "purpose", "sibench", "benchmarks", entries);
@@ -28,15 +28,15 @@ public class BenchmarkSelectionTest {
     @Test public void namedWorkloadsShareAProfileAndKeepTheirOwnPathsAndSwitches() throws Exception {
         profiles();
         var entries = new LinkedHashMap<String, Object>();
-        var a = entry("ycsb.yaml", "rocksdb", "a"); a.put("workload", "workloada");
-        var b = entry("ycsb.yaml", "rocksdb", "b"); b.put("workload", "workloadb");
+        var a = entry("ycsb.yaml", "rocksdb", "a", "workloada");
+        var b = entry("ycsb.yaml", "rocksdb", "b", "workloadb");
         b.put("trace", Map.of("generate", false, "directory", "traces/b", "upload", Map.of("enabled", false)));
         entries.put("ycsb-a", a); entries.put("ycsb-b", b);
         var root = temporary.getRoot().toPath();
         var selected = BenchmarkSelection.read(root, runtime(entries));
         assertEquals(List.of("ycsb-a", "ycsb-b"), selected.stream().map(BenchmarkSelection::name).toList());
         assertEquals(selected.get(0).config(), selected.get(1).config());
-        assertEquals(List.of("workloada", "workloadb"), selected.stream().map(BenchmarkSelection::workload).toList());
+        assertEquals(List.of("workloada", "workloadb"), selected.stream().map(BenchmarkSelection::singleWorkload).toList());
         assertTrue(selected.get(0).generate()); assertFalse(selected.get(1).generate());
         assertEquals(root.resolve("traces/b"), BenchmarkSelection.directory(root, runtime(entries), "ycsb-b"));
         assertNull(selected.get(0).upload());
@@ -44,7 +44,7 @@ public class BenchmarkSelectionTest {
     }
 
     @Test public void consumersNeedNoSourceCheckoutOrCloudCredentials() {
-        var entry = entry("missing.yaml", "postgres", "hybench");
+        var entry = entry("missing.yaml", "postgres", "hybench", "tp");
         entry.put("trace", Map.of("generate", true, "directory", "traces/hybench", "upload", Map.of("enabled", true, "path", "cos://bucket/traces/hybench")));
         var runtime = runtime(Map.of("hybench", entry));
         assertEquals(temporary.getRoot().toPath().resolve("traces/hybench"), BenchmarkSelection.directory(temporary.getRoot().toPath(), runtime, "hybench"));
@@ -52,21 +52,33 @@ public class BenchmarkSelectionTest {
     }
 
     @Test public void rejectsMalformedSelectionsAndOldListShape() {
-        for (Object entries : new Object[] {Map.of(), List.of(), List.of(entry("ycsb.yaml", "rocksdb", "a")), "ycsb", Map.of("a", Map.of("config", "a"))})
+        for (Object entries : new Object[] {Map.of(), List.of(), List.of(entry("ycsb.yaml", "rocksdb", "a", "workloada")), "ycsb", Map.of("a", Map.of("config", "a"))})
             assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.validate(entries));
-        var a = entry("ycsb.yaml", "rocksdb", "a");
+        var a = entry("ycsb.yaml", "rocksdb", "a", "workloada");
         a.put("trace", Map.of("generate", true, "directory", "traces/a", "upload", Map.of("enabled", true)));
         assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.validate(Map.of("a", a)));
     }
 
+    @Test public void selectionsRequireExplicitListsAndRejectTheReplacedScalarKey() {
+        var selection = entry("hybench.yaml", "postgres", "hybench", "tp");
+        selection.remove("workloads");
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.validate(Map.of("hybench", selection)));
+        selection.put("workload", "xp");
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.validate(Map.of("hybench", selection)))
+                .getMessage().contains("Unknown benchmark option: workload"));
+        selection.remove("workload");
+        selection.put("workloads", "xp");
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.validate(Map.of("hybench", selection)));
+    }
+
     @Test public void duplicateWorkloadsAndOverlappingOutputsAreRejected() throws Exception {
         profiles(); var root = temporary.getRoot().toPath();
-        var a = entry("ycsb.yaml", "rocksdb", "a"); a.put("workload", "workloada");
-        var b = entry("./ycsb.yaml", "rocksdb", "b"); b.put("workload", "workloada");
+        var a = entry("ycsb.yaml", "rocksdb", "a", "workloada");
+        var b = entry("./ycsb.yaml", "rocksdb", "b", "workloada");
         assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.read(root, runtime(Map.of("a", a, "b", b))));
-        b.put("workload", "unknown");
+        b.put("workloads", List.of("unknown"));
         assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.read(root, runtime(Map.of("b", b))));
-        b.put("workload", "workloadb"); b.put("trace", a.get("trace"));
+        b.put("workloads", List.of("workloadb")); b.put("trace", a.get("trace"));
         assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.directories(root, runtime(Map.of("a", a, "b", b))));
         b.put("trace", Map.of("generate", false, "directory", "traces/a/child", "upload", Map.of("enabled", false)));
         assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.directories(root, runtime(Map.of("a", a, "b", b))));
@@ -75,51 +87,70 @@ public class BenchmarkSelectionTest {
     @Test public void engineDeterminesTheSupportedGenerationMode() throws Exception {
         profiles();var root = temporary.getRoot().toPath();
         for (String engine : List.of("postgres", "pixels")) {
-            var ycsb = entry("ycsb.yaml", engine, "a"); ycsb.put("workload", "workloada");
+            var ycsb = entry("ycsb.yaml", engine, "a", "workloada");
             assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.read(root, runtime(Map.of("a", ycsb))));
         }
-        var ycsb = entry("ycsb.yaml", "rocksdb", "a"); ycsb.put("workload", "workloada");
+        var ycsb = entry("ycsb.yaml", "rocksdb", "a", "workloada");
         assertEquals(BenchmarkSelection.Mode.API, BenchmarkSelection.read(root, runtime(Map.of("a", ycsb))).get(0).mode());
-        var selected = BenchmarkSelection.read(root, runtime(Map.of("sysbench", entry("sysbench.yaml", "postgres", "sysbench"))));
+        var selected = BenchmarkSelection.read(root, runtime(Map.of("sysbench", entry("sysbench.yaml", "postgres", "sysbench", "oltp_read_write"))));
         assertEquals(Engine.POSTGRES, selected.get(0).engine());
         assertEquals(BenchmarkSelection.Mode.CAPTURE, selected.get(0).mode());
         for (String engine : List.of("rocksdb", "pixels"))
-            assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.read(root, runtime(Map.of("sysbench", entry("sysbench.yaml", engine, "sysbench")))));
-        var explicit = entry("sysbench.yaml", "postgres", "sysbench"); explicit.put("mode", "capture");
+            assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.read(root, runtime(Map.of("sysbench", entry("sysbench.yaml", engine, "sysbench", "oltp_read_write")))));
+        var explicit = entry("sysbench.yaml", "postgres", "sysbench", "oltp_read_write"); explicit.put("mode", "capture");
         assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.validate(Map.of("sysbench", explicit)));
     }
 
     @Test public void conflictingMissingAndUnknownSourcesRemainRejected() throws Exception {
         profiles();var root = temporary.getRoot().toPath();
         Files.copy(root.resolve("ycsb.yaml"), root.resolve("second.yaml"));
-        var a = entry("ycsb.yaml", "rocksdb", "a"); a.put("workload", "workloada");
-        var b = entry("second.yaml", "rocksdb", "b"); b.put("workload", "workloadb");
+        var a = entry("ycsb.yaml", "rocksdb", "a", "workloada");
+        var b = entry("second.yaml", "rocksdb", "b", "workloadb");
         assertTrue(assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.read(root, runtime(Map.of("a", a, "b", b))))
                 .getMessage().contains("Conflicting source"));
-        assertThrows(java.io.IOException.class, () -> BenchmarkSelection.read(root, runtime(Map.of("a", entry("missing.yaml", "rocksdb", "a")))));
+        assertThrows(java.io.IOException.class, () -> BenchmarkSelection.read(root, runtime(Map.of("a", entry("missing.yaml", "rocksdb", "a", "tp")))));
         Files.writeString(root.resolve("unknown.yaml"), "benchmark: unknown\n");
-        assertTrue(assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.read(root, runtime(Map.of("a", entry("unknown.yaml", "rocksdb", "a")))))
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.read(root, runtime(Map.of("a", entry("unknown.yaml", "rocksdb", "a", "tp")))))
                 .getMessage().contains("Unsupported benchmark"));
     }
 
     @Test public void hybenchSelectsIndependentTpAndXpAndRejectsAmbiguousOrDuplicateModes() throws Exception {
         var root = temporary.getRoot().toPath();
         Files.writeString(root.resolve("hybench.yaml"), "benchmark: hybench\n");
-        var tp = entry("hybench.yaml", "postgres", "hybench-tp"); tp.put("workload", "tp");
-        var xp = entry("hybench.yaml", "postgres", "hybench-xp"); xp.put("workload", "xp");
+        var tp = entry("hybench.yaml", "postgres", "hybench-tp", "tp");
+        var xp = entry("hybench.yaml", "postgres", "hybench-xp", "xp");
         var entries = new LinkedHashMap<String, Object>(); entries.put("hybench-tp", tp); entries.put("hybench-xp", xp);
         var selected = BenchmarkSelection.read(root, runtime(entries));
-        assertEquals(List.of("tp", "xp"), selected.stream().map(BenchmarkSelection::workload).toList());
+        assertEquals(List.of("tp", "xp"), selected.stream().map(BenchmarkSelection::singleWorkload).toList());
         assertEquals(selected.get(0).config(), selected.get(1).config());
         assertNotEquals(selected.get(0).directory(), selected.get(1).directory());
-        xp.put("workload", "tp");
+        xp.put("workloads", List.of("tp"));
         assertTrue(assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.read(root, runtime(entries)))
                 .getMessage().contains("Duplicate benchmark workload"));
-        xp.put("workload", "at");
+        xp.put("workloads", List.of("at"));
         assertTrue(assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.read(root, runtime(entries)))
                 .getMessage().contains("Unknown workload"));
-        xp.remove("workload");
+        xp.remove("workloads");
         assertTrue(assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.read(root, runtime(entries)))
-                .getMessage().contains("Select one workload"));
+                .getMessage().contains("workloads must be a nonempty list"));
+    }
+
+    @Test public void orderedHybenchStagesUseOneEntryAndPreserveOrder() throws Exception {
+        profiles();var root = temporary.getRoot().toPath();
+        Files.writeString(root.resolve("hybench.yaml"), "benchmark: hybench\n");
+        var entry = entry("hybench.yaml", "postgres", "hybench", "tp");
+        for (var order : List.of(List.of("tp", "xp"), List.of("xp", "tp"), List.of("xp"))) {
+            entry.put("workloads", order);
+            var selected = BenchmarkSelection.read(root, runtime(Map.of("hybench", entry)));
+            assertEquals(1, selected.size());assertEquals(order, selected.get(0).workloads());
+            assertThrows(UnsupportedOperationException.class, () -> selected.get(0).workloads().clear());
+        }
+        for (Object invalid : List.of("tp", List.of(), List.of("tp", "tp"), List.of("tp", "unknown"), List.of("tp", 1), List.of(""))) {
+            entry.put("workloads", invalid);
+            assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.read(root, runtime(Map.of("hybench", entry))));
+        }
+        var ycsb = entry("ycsb.yaml", "rocksdb", "ycsb", "workloada");
+        ycsb.put("workloads", List.of("workloada", "workloadb"));
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.read(root, runtime(Map.of("ycsb", ycsb))));
     }
 }

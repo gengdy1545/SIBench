@@ -198,8 +198,16 @@ final class PixelsTrace implements AutoCloseable {
         manifest.put("work_unit_rule", "one source transaction applied by Pixels; numbered in Pixels timestamp order");
     }
 
-    Map<String, Object> publish(Map<String, Object> evidence) throws IOException {
-        return TraceDirectory.publish(directory, manifest, evidence);
+    /** A minimum validates the complete exported workload; it never stops CDC admission. */
+    Map<String, Object> publish(Map<String, Object> evidence, long minimumRequests) throws IOException {
+        if (minimumRequests < 0) throw new IllegalArgumentException("Negative Pixels workload minimum");
+        long actual = workload.count();
+        if (actual < minimumRequests)
+            throw new IOException("Pixels workload request minimum not reached: " + actual + " / " + minimumRequests);
+        var checked = new LinkedHashMap<String, Object>(evidence);
+        if (minimumRequests > 0) checked.put("request_minimum",
+                Map.of("minimum_requests", minimumRequests, "effective_requests", actual));
+        return TraceDirectory.publish(directory, manifest, checked);
     }
 
     long version() { return version; }

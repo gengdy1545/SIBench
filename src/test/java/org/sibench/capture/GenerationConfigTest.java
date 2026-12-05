@@ -56,6 +56,22 @@ public class GenerationConfigTest {
             assertThrows(IllegalArgumentException.class,()->Generation.validateNative("hybench",nativeConfig));
         }
     }
+
+    @Test public void hybenchRequiresBothPhaseDurationsWithoutAGlobalFallback() throws Exception {
+        var settings = object(profile("hybench"), "native");
+        settings.put("phase_duration_minutes", Map.of("tp", 2, "xp", 4));
+        Generation.validateNative("hybench", settings);
+        settings.put("duration_minutes", 1);
+        assertThrows(IllegalArgumentException.class, () -> Generation.validateNative("hybench", settings));
+        settings.remove("duration_minutes");
+        for (var phases : java.util.List.of(Map.of(), Map.of("tp", 1), Map.of("xp", 1),
+                Map.of("tp", 0, "xp", 1), Map.of("tp", 1, "xp", 1441), Map.of("tp", 1, "xp", 1, "ap", 1))) {
+            settings.put("phase_duration_minutes", phases);
+            assertThrows(IllegalArgumentException.class, () -> Generation.validateNative("hybench", settings));
+        }
+        settings.remove("phase_duration_minutes");
+        assertThrows(IllegalArgumentException.class, () -> Generation.validateNative("hybench", settings));
+    }
     static Map<String,Object> profile(String benchmark)throws Exception {
         var document=parse(Files.readString(Path.of("config/benchmark/"+benchmark+".yaml")));
         if (document.containsKey("trace")) { var trace=object(document,"trace"); trace.remove("workload_requests"); document.put("trace",trace); }

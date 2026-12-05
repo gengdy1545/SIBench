@@ -35,19 +35,19 @@ object_storage:
 benchmarks:
   # Prospective inputs. Generate explicitly before replay; this repository ships no Trace artifacts.
   # Pixels preparation requires one selected HyBench or Sysbench entry.
-  hybench-xp:
+  hybench-tp-xp:
     config: config/benchmark/hybench.yaml
     engine: postgres
-    workload: xp
+    workloads: [tp, xp]
     trace:
       generate: false
-      directory: results/traces/hybench-xp
+      directory: results/traces/hybench-tp-xp
       upload:
         enabled: false
   sysbench-read-write:
     config: config/benchmark/sysbench.yaml
     engine: postgres
-    workload: oltp_read_write
+    workloads: [oltp_read_write]
     trace:
       generate: false
       directory: results/traces/sysbench-read-write
@@ -56,7 +56,7 @@ benchmarks:
   sysbench-no-selects:
     config: config/benchmark/sysbench.yaml
     engine: postgres
-    workload: oltp_read_write_no_selects
+    workloads: [oltp_read_write_no_selects]
     trace:
       generate: false
       directory: results/traces/sysbench-no-selects
@@ -65,7 +65,7 @@ benchmarks:
   ycsb-a:
     config: config/benchmark/ycsb.yaml
     engine: rocksdb
-    workload: workloada
+    workloads: [workloada]
     trace:
       generate: false
       directory: results/traces/ycsb-a
@@ -74,7 +74,7 @@ benchmarks:
   ycsb-b:
     config: config/benchmark/ycsb.yaml
     engine: rocksdb
-    workload: workloadb
+    workloads: [workloadb]
     trace:
       generate: false
       directory: results/traces/ycsb-b
@@ -83,7 +83,7 @@ benchmarks:
   ycsb-c:
     config: config/benchmark/ycsb.yaml
     engine: rocksdb
-    workload: workloadc
+    workloads: [workloadc]
     trace:
       generate: false
       directory: results/traces/ycsb-c
@@ -92,7 +92,7 @@ benchmarks:
   ycsb-d:
     config: config/benchmark/ycsb.yaml
     engine: rocksdb
-    workload: workloadd
+    workloads: [workloadd]
     trace:
       generate: false
       directory: results/traces/ycsb-d
@@ -101,7 +101,7 @@ benchmarks:
   ycsb-e:
     config: config/benchmark/ycsb.yaml
     engine: rocksdb
-    workload: workloade
+    workloads: [workloade]
     trace:
       generate: false
       directory: results/traces/ycsb-e
@@ -110,7 +110,7 @@ benchmarks:
   ycsb-f:
     config: config/benchmark/ycsb.yaml
     engine: rocksdb
-    workload: workloadf
+    workloads: [workloadf]
     trace:
       generate: false
       directory: results/traces/ycsb-f
@@ -126,7 +126,8 @@ pixels_experiment:
   trace: false
   updates: true
   max_transactions: 0 # Complete source transaction prefix; zero consumes all files once.
-  workload_requests: 0 # Pixels-only exported request target; zero disables the budget.
+  workload_requests: 0 # Stop admitting CDC transactions at this exported-request target; zero consumes all.
+  minimum_workload_requests: 0 # Validate the full CDC export before publication; never truncates input.
   max_in_flight_transactions: 64 # Bound admitted, not-yet-exported CDC transactions when the budget is enabled.
   timeout_seconds: 600
   queries:

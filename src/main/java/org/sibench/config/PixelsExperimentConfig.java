@@ -11,8 +11,9 @@ public final class PixelsExperimentConfig {
     public static Map<String, Object> settings(Map<String, Object> runtime) {
         var settings = object(runtime, "pixels_experiment");
         settings.putIfAbsent("workload_requests", 0L);
+        settings.putIfAbsent("minimum_workload_requests", 0L);
         settings.putIfAbsent("max_in_flight_transactions", 64L);
-        SibenchConfig.keys(settings, Set.of("trace", "updates", "max_transactions", "workload_requests", "max_in_flight_transactions",
+        SibenchConfig.keys(settings, Set.of("trace", "updates", "max_transactions", "workload_requests", "minimum_workload_requests", "max_in_flight_transactions",
                 "timeout_seconds", "queries", "freshness", "trino"), "Pixels experiment");
         bool(settings, "trace");
         bool(settings, "updates");
@@ -21,6 +22,12 @@ public final class PixelsExperimentConfig {
         require(integer(settings, "workload_requests") == 0 || bool(settings, "trace") && bool(settings, "updates"),
                 "Pixels workload_requests requires trace and updates");
         require(integer(settings, "max_transactions") >= 0, "max_transactions must be nonnegative (zero means all)");
+        long minimum = integer(settings, "minimum_workload_requests");
+        require(minimum >= 0, "Pixels minimum_workload_requests must be nonnegative (zero disables the minimum)");
+        require(minimum == 0 || bool(settings, "trace") && bool(settings, "updates"),
+                "Pixels minimum_workload_requests requires trace and updates");
+        require(minimum == 0 || integer(settings, "workload_requests") == 0 && integer(settings, "max_transactions") == 0,
+                "Pixels minimum_workload_requests requires complete CDC input without a request or transaction cutoff");
         require(positive(settings, "timeout_seconds") <= 86400, "Pixels experiment timeout exceeds 24 hours");
         var queries = object(settings, "queries");
         SibenchConfig.keys(queries, Set.of("enabled", "timing", "directory", "rounds"), "Pixels queries");

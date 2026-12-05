@@ -12,7 +12,7 @@ start the service and replay from separate terminals:
 
 ```bash
 java -jar build/sibench/sibench.jar index-server config/sibench.yaml config/index/rocksdb_cloud.yaml
-java -jar build/sibench/sibench.jar replay-service config/sibench.yaml hybench-xp results/service.json
+java -jar build/sibench/sibench.jar replay-service config/sibench.yaml hybench-tp-xp results/service.json
 ```
 
 The runtime's `target.service` holds the gRPC `endpoint` and `value` (`row_id` or `locator`);

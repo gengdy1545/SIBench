@@ -81,7 +81,7 @@ public class SysbenchInputsTest {
         var rows = new LinkedHashMap<String,Long>();
         for (var table : source.tables()) rows.put(table.name(), ((Number)n.get("table-size")).longValue());
         var selection = new BenchmarkSelection(root.resolve("config/benchmark/sysbench.yaml"), "sysbench",
-                BenchmarkSelection.Mode.CDC, Engine.PIXELS, "sysbench", "writes", output.resolve("unused"), false, null);
+                BenchmarkSelection.Mode.CDC, Engine.PIXELS, "sysbench", java.util.List.of("writes"), output.resolve("unused"), false, null);
         return new Generation.Input(selection, document, source, root, output, Map.of(), rows, Map.of());
     }
 }

@@ -26,7 +26,15 @@ public class CdcPreparationCheck {
         prepareHybench(false);
     }
 
+    @Test(timeout = 360_000) public void orderedHybenchStagesShareOneSourceAndPublishBothBarriers() throws Exception {
+        prepareHybench(false, List.of("tp", "xp"));
+    }
+
     static Path prepareHybench(boolean parallel) throws Exception {
+        return prepareHybench(parallel, List.of("xp"));
+    }
+
+    private static Path prepareHybench(boolean parallel, List<String> workloads) throws Exception {
         Path root = Path.of("").toRealPath();
         String build = System.getProperty("sibench.pixels.build"), client = System.getProperty("sibench.hybench.build");
         assertNotNull("Set sibench.pixels.build", build);assertNotNull("Set sibench.hybench.build", client);
@@ -35,7 +43,7 @@ public class CdcPreparationCheck {
         var nativeConfig = object(profile, "native");
         nativeConfig.put("build_directory", client);nativeConfig.put("sf", "1x");nativeConfig.put("timeout_minutes", 3);
         nativeConfig.put("clients", 2);nativeConfig.put("xp_transaction_clients", 2);
-        nativeConfig.put("duration_minutes", 1);nativeConfig.put("phase_duration_minutes", Map.of("tp", 1, "xp", 1));
+        nativeConfig.put("phase_duration_minutes", Map.of("tp", 1, "xp", 1));
         nativeConfig.put("parameters", Map.of("customer_number", 300, "company_number", 2, "transfer_number", 6000,
                 "checking_number", 600, "loanapps_number", 600, "loantrans_number", 600));
         profile.put("native", nativeConfig);
@@ -54,8 +62,9 @@ public class CdcPreparationCheck {
             pixels.put("data_storage", System.getProperty("sibench.storage.uri") + "/prepare-" + java.util.UUID.randomUUID());
         }
         Files.writeString(engine, yaml.dump(pixels));
+        var entry = org.sibench.config.BenchmarkFixtures.entry(benchmark,"postgres",work.resolve("trace"),workloads.toArray(String[]::new));
         Files.writeString(config, yaml.dump(Map.of("schema_version", 1, "purpose", "sibench",
-                "benchmarks", Map.of("hybench",org.sibench.config.BenchmarkFixtures.entry(benchmark,"postgres",work.resolve("trace"),"xp")),
+                "benchmarks", Map.of("hybench", entry),
                 "object_storage", parallel ? object(SibenchConfig.read(root.resolve(System.getProperty("sibench.storage.config"))), "object_storage") : Map.of(),
                 "engines", Map.of("pixels", engine.toString(), "rocksdb", "/unavailable/engine-config.yaml"))));
         var output = new java.io.ByteArrayOutputStream();var errors = new java.io.ByteArrayOutputStream();
@@ -88,14 +97,49 @@ public class CdcPreparationCheck {
             }
         }
         assertTrue(document.getAsJsonObject("counts").get("businessChanges").getAsLong() > 0);
-        assertEquals(1, document.getAsJsonObject("counts").get("markers").getAsInt());
-        assertEquals("xp", document.getAsJsonObject("source_evidence").get("workload").getAsString());
-        assertEquals(java.util.Set.of("xp"), document.getAsJsonObject("source_evidence").getAsJsonObject("stages").keySet());
-        assertFalse("XP must not prepend a TP workload", Files.exists(work.resolve("input/tp")));
+        assertEquals(workloads.size(), document.getAsJsonObject("counts").get("markers").getAsInt());
+        assertEquals(workloads, new com.google.gson.Gson().fromJson(
+                document.getAsJsonObject("source_evidence").get("workloads"), List.class));
+        var stages = document.getAsJsonObject("source_evidence").getAsJsonObject("stages");
+        assertEquals(workloads, new ArrayList<>(stages.keySet()));
+        assertEquals(workloads.contains("tp"), Files.exists(work.resolve("input/tp")));
         var properties = new java.util.Properties();
         try (var file = Files.newInputStream(work.resolve("input/xp/resolved.props"))) { properties.load(file); }
         assertEquals("xp", properties.getProperty("sibench.phase"));
         assertEquals("0", properties.getProperty("apclient")); assertEquals("0", properties.getProperty("xapclient"));
+        if (workloads.size() > 1) {
+            var tp = new java.util.Properties();
+            try (var file = Files.newInputStream(work.resolve("input/tp/resolved.props"))) { tp.load(file); }
+            assertEquals("tp", tp.getProperty("sibench.phase"));
+            assertEquals("Both stages use the same source database", tp.getProperty("url"), properties.getProperty("url"));
+            long previousTransactions = 0, businessChanges = 0;
+            var markers = new ArrayList<String>();
+            for (String phase : workloads) {
+                var stage = stages.getAsJsonObject(phase);
+                var counts = stage.getAsJsonObject("phase_counts");
+                assertTrue(counts.get("businessChanges").getAsLong() > 0);
+                assertEquals(1, counts.get("markers").getAsInt());
+                previousTransactions += counts.get("transactions").getAsLong();
+                businessChanges += counts.get("businessChanges").getAsLong();
+                assertEquals(previousTransactions, stage.getAsJsonObject("counts").get("transactions").getAsLong());
+                markers.add(stage.get("marker_transaction").getAsString());
+            }
+            assertEquals(businessChanges, document.getAsJsonObject("counts").get("businessChanges").getAsLong());
+            var observed = new ArrayList<String>();
+            try (var files = Files.list(work.resolve("input/cdc"))) {
+                for (Path file : files.filter(p -> p.toString().endsWith(".proto")).sorted().toList())
+                    try (var stream = new DataInputStream(Files.newInputStream(file))) {
+                        while (stream.available() > 0) {
+                            int key = stream.readInt(), size = stream.readInt();byte[] bytes = stream.readNBytes(size);
+                            if (key == -1) {
+                                var tx = SinkProto.TransactionMetadata.parseFrom(bytes);
+                                if (tx.getStatus() == SinkProto.TransactionStatus.END && markers.contains(tx.getId())) observed.add(tx.getId());
+                            }
+                        }
+                    }
+            }
+            assertEquals("CDC barriers preserve the configured stage order", markers, observed);
+        }
         Files.writeString(work.resolve("acceptance.json"), new com.google.gson.GsonBuilder().setPrettyPrinting().create().toJson(
                 Map.of("status", "passed", "input", work.resolve("input").toString(), "counts", document.getAsJsonObject("counts"))));
         return work;

@@ -61,7 +61,7 @@ public class PixelsRequestBudgetTest {
             assertEquals(STOP, budget.admit());
             trace.finish();
             budget.finish();
-            trace.publish(Map.of("request_budget", budget.report()));
+            trace.publish(Map.of("request_budget", budget.report()), 0);
             assertEquals(4L, budget.report().get("effective_requests"));
             assertEquals(1L, budget.report().get("overshoot_requests"));
             assertEquals(2L, budget.report().get("peak_in_flight_transactions"));

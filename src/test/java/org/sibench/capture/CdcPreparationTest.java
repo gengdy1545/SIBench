@@ -17,13 +17,12 @@ public class CdcPreparationTest {
 
     @Test public void rejectsMissingCdcSelectionBeforeLookingForNativeBuilds() throws Exception {
         Path root = Path.of("").toRealPath(), config = temporary.newFile().toPath();
-        var entry=org.sibench.config.BenchmarkFixtures.entry(Path.of("config/benchmark/ycsb.yaml"),"rocksdb",temporary.getRoot().toPath().resolve("trace"));
-        entry.put("workload","workloada");
+        var entry=org.sibench.config.BenchmarkFixtures.entry(Path.of("config/benchmark/ycsb.yaml"),"rocksdb",temporary.getRoot().toPath().resolve("trace"),"workloada");
         Files.writeString(config, new org.yaml.snakeyaml.Yaml().dump(Map.of("schema_version", 1, "purpose", "sibench",
                 "benchmarks", Map.of("ycsb-a",entry),
                 "engines", Map.of("rocksdb", "/missing/engine-config.yaml"))));
         var failure = assertThrows(IllegalArgumentException.class, () -> CdcPreparation.run(root, config, Path.of("/missing/csv-input")));
-        assertTrue(failure.getMessage(), failure.getMessage().contains("requires exactly one selected workload"));
+        assertTrue(failure.getMessage(), failure.getMessage().contains("requires exactly one selected benchmark entry"));
     }
 
     /** Preparation binds the CSV without hashing it; the single post-load pass must still stop a changed copy. */

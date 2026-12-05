@@ -42,7 +42,7 @@ public final class CdcPreparation {
         var runtime = SibenchConfig.read(root.resolve(configuration));
         var selected = Generation.preparationSelection(root, runtime, "hybench", "sysbench");
         var selection = new BenchmarkSelection(selected.config(), selected.benchmark(), BenchmarkSelection.Mode.CDC, Engine.PIXELS,
-                selected.name(), selected.workload(), selected.directory(), selected.generate(), selected.upload());
+                selected.name(), selected.workloads(), selected.directory(), selected.generate(), selected.upload());
         var settings = SibenchConfig.cdcSource(root, runtime);
         Path build = NativeBuildCheck.engineDirectory(root, settings, "pixels").toRealPath();
         var plan = Generation.inputs(root, runtime, List.of(selection),
@@ -53,7 +53,7 @@ public final class CdcPreparation {
 
     static void requireWorkload(Generation.Input input) {
         if (input.selection().benchmark().equals("sysbench")) SysbenchInputs.requireWorkload(input);
-        else if (input.selection().workload().equals("xp"))
+        else if (input.selection().workloads().contains("xp"))
             require(integer(input.nativeConfig(), "xp_query_clients") == 0,
                     "Pixels CDC requires HyBench native.xp_query_clients: 0; configure the upstream workload explicitly");
     }
@@ -103,17 +103,24 @@ public final class CdcPreparation {
                 try (var capture = CdcCapture.start(build.directory(), build.settings(), output.resolve("sink"), spec, database.port())) {
                     awaitSlot(database, capture.process(), capture::check);
                     var stages = new LinkedHashMap<String, Object>();
-                    String workload = input.selection().workload();
-                    Path stage = Files.createDirectory(output.resolve(workload));
-                    long workloadStart = System.nanoTime();
-                    if (sysbench) PostgresSysbench.cdc(plan, input, database, stage, false, capture::check);
-                    else Generation.hybench(plan, input, stage, false,  url, null, capture::check);
-                    String id = marker(database, capture, 1);
-                    stages.put(workload, Map.of("marker_transaction", id, "counts", capture.counts(),
-                            "seconds", seconds(workloadStart), "summary_sha256", Digests.sha256(stage.resolve("summary.json"))));
+                    int markerNumber = 0;
+                    for (String workload : input.selection().workloads()) {
+                        Path stage = Files.createDirectory(output.resolve(workload));
+                        var before = capture.counts();
+                        long workloadStart = System.nanoTime();
+                        if (sysbench) PostgresSysbench.cdc(plan, input, database, stage, false, capture::check);
+                        else Generation.hybench(input, stage, false, workload, url, null, capture::check);
+                        String id = marker(database, capture, ++markerNumber);
+                        var after = capture.counts();
+                        var phaseCounts = new CdcInput.Counts(after.transactions() - before.transactions(),
+                                after.changes() - before.changes(), after.businessChanges() - before.businessChanges(),
+                                after.markers() - before.markers());
+                        stages.put(workload, Map.of("marker_transaction", id, "counts", after, "phase_counts", phaseCounts,
+                                "seconds", seconds(workloadStart), "summary_sha256", Digests.sha256(stage.resolve("summary.json"))));
+                    }
                     capture.finish();
                     if (sysbench) {
-                        long events = positive(object(object(input.nativeConfig(), "workloads"), input.selection().workload()), "events");
+                        long events = positive(object(object(input.nativeConfig(), "workloads"), input.selection().singleWorkload()), "events");
                         require(capture.counts().transactions() == events + 1 && capture.counts().markers() == 1,
                                 "Sysbench captured transaction count differs from completed source events");
                     }
@@ -125,10 +132,10 @@ public final class CdcPreparation {
                     Path core = NativeProcess.self();
                     evidence.put("core_sha256", Files.isDirectory(core) ? PixelsBuild.treeSha256(core) : Digests.sha256(core));
                     evidence.put("benchmark", input.selection().benchmark());
-                    evidence.put("workload", input.selection().workload());
+                    evidence.put("workloads", input.selection().workloads());
                     evidence.put("workload_scope", sysbench
                             ? "Sysbench oltp_read_write; point/range SELECTs disabled; configured transaction events, no Index Trace request budget"
-                            : "HyBench " + input.selection().workload() + "; AP and IQ disabled; configured duration, no Index Trace request budget");
+                            : "HyBench " + input.selection().workloads() + "; AP and IQ disabled; configured duration, no Index Trace request budget");
                     evidence.put("stages", stages);
                     evidence.put("effective_config_sha256", Digests.sha256(output.resolve("effective-config.json")));
                     if (!sysbench) evidence.put("parameters_sha256", Digests.sha256(output.resolve("native/parameters/parameters.toml")));

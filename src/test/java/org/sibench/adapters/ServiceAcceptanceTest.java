@@ -29,7 +29,7 @@ public class ServiceAcceptanceTest {
                         "value", kind == ValueKind.ROW_ID ? "row_id" : "locator")),
                 "replay", Map.of("client_count", 1, "max_in_flight", 4,
                         "request_timeout_seconds", 5, "write_batch_bytes", 1048576, "write_batch_operations", 2),
-                "benchmarks", Map.of("case", Map.of("config", "unused.yaml", "engine", "postgres",
+                "benchmarks", Map.of("case", Map.of("config", "unused.yaml", "engine", "postgres", "workloads", java.util.List.of("tp"),
                         "trace", Map.of("generate", false, "directory", trace.toString(), "upload", Map.of("enabled", false)))))));
         return config;
     }

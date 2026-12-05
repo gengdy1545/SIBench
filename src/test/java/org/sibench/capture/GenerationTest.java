@@ -24,9 +24,9 @@ public class GenerationTest {
             var mode=engine==org.sibench.config.Engine.PIXELS?org.sibench.config.BenchmarkSelection.Mode.CDC:org.sibench.config.BenchmarkSelection.Mode.CAPTURE;
             for(String workload:java.util.List.of("tp","xp")) {
                 var selection=new org.sibench.config.BenchmarkSelection(Path.of("profile"),"hybench",mode,engine,
-                        "hybench",workload,Path.of("trace"),true,null);
+                        "hybench",java.util.List.of(workload),Path.of("trace"),true,null);
                 var input=new Generation.Input(selection,document,null,null,null,Map.of(),Map.of(),Map.of());
-                var properties=Generation.hybenchWorkload(input);
+                var properties=Generation.hybenchWorkload(input,workload);
                 assertEquals(workload,properties.getProperty("sibench.phase"));
                 assertEquals("3",properties.getProperty("tpclient"));
                 assertEquals("5",properties.getProperty("xtpclient"));
@@ -44,13 +44,46 @@ public class GenerationTest {
         var document = GenerationConfigTest.profile("hybench");
         var selection = new org.sibench.config.BenchmarkSelection(Path.of("profile"), "hybench",
                 org.sibench.config.BenchmarkSelection.Mode.CDC, org.sibench.config.Engine.PIXELS,
-                "hybench", "xp", Path.of("trace"), true, null);
+                "hybench", java.util.List.of("xp"), Path.of("trace"), true, null);
         var input = new Generation.Input(selection, document, null, null, null, Map.of(), Map.of(), Map.of());
         CdcPreparation.requireWorkload(input);
-        assertEquals("0", Generation.hybenchWorkload(input).getProperty("xapclient"));
+        assertEquals("0", Generation.hybenchWorkload(input,"xp").getProperty("xapclient"));
+        assertThrows(IllegalArgumentException.class, () -> Generation.hybenchWorkload(input,"tp"));
         var ycsb = org.sibench.config.ConfigValues.object(GenerationConfigTest.profile("ycsb"), "native");
         ycsb.put("seed", 1);
         assertThrows(IllegalArgumentException.class, () -> Generation.validateNative("ycsb", ycsb));
+    }
+
+    @Test public void orderedCdcStagesRequireExplicitDispatchAndRejectIq() throws Exception {
+        var document=GenerationConfigTest.profile("hybench");
+        var n=org.sibench.config.ConfigValues.object(document,"native");
+        n.put("phase_duration_minutes",Map.of("tp",2,"xp",4));document.put("native",n);
+        var selection=new org.sibench.config.BenchmarkSelection(Path.of("profile"),"hybench",
+                org.sibench.config.BenchmarkSelection.Mode.CDC,org.sibench.config.Engine.PIXELS,
+                "hybench",java.util.List.of("tp","xp"),Path.of("trace"),true,null);
+        var input=new Generation.Input(selection,document,null,null,null,Map.of(),Map.of(),Map.of());
+        CdcPreparation.requireWorkload(input);
+        assertThrows(IllegalArgumentException.class,selection::singleWorkload);
+        assertThrows(IllegalArgumentException.class,()->Generation.hybenchWorkload(input,"ap"));
+        for(String phase:selection.workloads()) {
+            var properties=Generation.hybenchWorkload(input,phase);
+            assertEquals(phase,properties.getProperty("sibench.phase"));
+            assertEquals("2",properties.getProperty("tpRunMins"));assertEquals("4",properties.getProperty("xpRunMins"));
+        }
+        n.put("xp_query_clients",1);document.put("native",n);
+        assertThrows(IllegalArgumentException.class,()->CdcPreparation.requireWorkload(input));
+    }
+
+    @Test public void nativeGenerationRejectsStageListsBeforeCheckingBuilds() throws Exception {
+        var root=temporary.getRoot().toPath();
+        Files.writeString(root.resolve("hybench.yaml"),"benchmark: hybench\n");
+        var entry=org.sibench.config.BenchmarkFixtures.entry(root.resolve("hybench.yaml"),"postgres",root.resolve("trace"),"tp");
+        entry.put("workloads",java.util.List.of("tp","xp"));
+        var config=root.resolve("runtime.yaml");
+        Files.writeString(config,new org.yaml.snakeyaml.Yaml().dump(Map.of("schema_version",1,"purpose","sibench","benchmarks",Map.of("hybench",entry))));
+        assertTrue(assertThrows(IllegalArgumentException.class,()->Generation.plan(root,config))
+                .getMessage().contains("Ordered HyBench stages require prepare-cdc"));
+        assertFalse(Files.exists(root.resolve("trace")));
     }
 
     @Test public void disabledGenerationLeavesExistingTraceAndNeedsNoEngineOrCredentials() throws Exception {
@@ -95,7 +128,7 @@ public class GenerationTest {
     private Generation.Plan publicationPlan(java.nio.file.Path trace,java.nio.file.Path working,String upload,Map<String,Object> runtime) {
         var root=temporary.getRoot().toPath();
         var selection=new org.sibench.config.BenchmarkSelection(root.resolve("profile"),"hybench",
-                org.sibench.config.BenchmarkSelection.Mode.CDC,org.sibench.config.Engine.PIXELS,"hybench","xp",trace,true,upload);
+                org.sibench.config.BenchmarkSelection.Mode.CDC,org.sibench.config.Engine.PIXELS,"hybench",java.util.List.of("xp"),trace,true,upload);
         var input=new Generation.Input(selection,Map.of(),null,null,working,Map.of(),Map.of(),Map.of());
         return new Generation.Plan(root,runtime,Map.of(),java.util.List.of(input),java.util.List.of(selection));
     }
@@ -107,7 +140,7 @@ public class GenerationTest {
         var destination=root.resolve("persistent/ycsb-a");
         var selection=new org.sibench.config.BenchmarkSelection(root.resolve("profile"),"ycsb",
                 org.sibench.config.BenchmarkSelection.Mode.API,org.sibench.config.Engine.ROCKSDB,
-                "ycsb-a","workloada",destination,true,null);
+                "ycsb-a",java.util.List.of("workloada"),destination,true,null);
         var plan=new Generation.Plan(root,Map.of(),Map.of(),java.util.List.of(),java.util.List.of(selection));
         Generation.persist(plan,selection,source);
         assertArrayEquals(before,Files.readAllBytes(destination.resolve("manifest.json")));
@@ -123,7 +156,7 @@ public class GenerationTest {
         var destination=root.resolve("persistent");
         var selection=new org.sibench.config.BenchmarkSelection(root.resolve("profile"),"ycsb",
                 org.sibench.config.BenchmarkSelection.Mode.API,org.sibench.config.Engine.ROCKSDB,
-                "ycsb-a","workloada",destination,true,"cos://bucket/trace/a");
+                "ycsb-a",java.util.List.of("workloada"),destination,true,"cos://bucket/trace/a");
         var plan=new Generation.Plan(root,Map.of(),Map.of(),java.util.List.of(),java.util.List.of(selection));
         assertThrows(IllegalArgumentException.class,()->Generation.persist(plan,selection,source));
         org.sibench.trace.TraceManifest.read(destination);
@@ -171,13 +204,13 @@ public class GenerationTest {
     private Generation.Input input(String benchmark,String workload,Map<String,Object> document) {
         var selection=new org.sibench.config.BenchmarkSelection(java.nio.file.Path.of("profile"),benchmark,
                 org.sibench.config.BenchmarkSelection.Mode.CAPTURE,org.sibench.config.Engine.POSTGRES,
-                benchmark,workload,java.nio.file.Path.of("unused-trace"),true,null);
+                benchmark,java.util.List.of(workload),java.nio.file.Path.of("unused-trace"),true,null);
         return new Generation.Input(selection,document,null,null,null,Map.of(),Map.of(),Map.of());
     }
 
     @Test public void effectiveConfigurationRecordsIndexScopeWithoutChangingTheInput() {
         var selection=new org.sibench.config.BenchmarkSelection(java.nio.file.Path.of("profile"),"sysbench",
-                org.sibench.config.BenchmarkSelection.Mode.CAPTURE,org.sibench.config.Engine.POSTGRES,"sysbench","",java.nio.file.Path.of("unused-trace"),false,null);
+                org.sibench.config.BenchmarkSelection.Mode.CAPTURE,org.sibench.config.Engine.POSTGRES,"sysbench",java.util.List.of("writes"),java.nio.file.Path.of("unused-trace"),false,null);
         for(var document:java.util.List.of(Map.<String,Object>of(),
                 Map.<String,Object>of("trace",Map.of("secondary_indexes",false,"workload_requests",10)))) {
             var input=new Generation.Input(selection,document,null,null,null,Map.of(),Map.of(),Map.of());

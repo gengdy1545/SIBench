@@ -10,7 +10,6 @@ native:
   clients: 1
   xp_transaction_clients: 1
   xp_query_clients: 1
-  duration_minutes: 1
   phase_duration_minutes:
     tp: 2
 artifacts:

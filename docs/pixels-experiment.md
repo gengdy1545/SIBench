@@ -45,9 +45,16 @@ Preparation uses `native.timeout_minutes`, disables Trace/queries/freshness and 
 fresh. Source/schema/scale, data parameters and builds must match; client counts and durations may
 differ.
 
-CDC runs the selected workload once: TP or XP/AT, with AP/IQ disabled. It preserves upstream
-transaction mix, duration and transaction-client counts; TP is not prepended to XP. Native
-`trace.workload_requests` does not bound source preparation.
+`workloads: [tp, xp]` loads one database, runs upstream `runTP()` to completion, then runs
+`runXP(0)` on the same database under one continuous CDC capture. `[tp]` and `[xp]` select only
+that stage. AP, IQ and special freshness workers are disabled; SQL, transaction mix and random
+choices remain upstream behavior.
+
+The single HyBench profile owns client counts and the required `native.phase_duration_minutes.tp`
+and `.xp` durations. Equal durations do not imply equal transaction, CDC-change or index-request
+counts. Each stage has a committed CDC marker, its own client summary, cumulative counts and
+`phase_counts`; source evidence records the ordered `workloads` list. A failed stage prevents CDC
+input publication. Native `trace.workload_requests` does not bound source preparation.
 
 ### Sysbench
 
@@ -121,7 +128,8 @@ the Pixels YAML.
 | `updates` | Default true, requires CDC. False rejects CDC, an update prefix and freshness. |
 | `trace` | Default false. True exports baseline reconstruction and actual primary-index calls; rejects queries/freshness. Unsupported index calls fail, and replay cannot request secondary indexes. |
 | `max_transactions` | 0 consumes all input; positive values cap a complete prefix including markers, within the input count. |
-| `workload_requests` | Default 0 (disabled). A positive exported-request target requires updates and Trace. |
+| `workload_requests` | Default 0 (disabled). A positive exported-request target stops admission at transaction boundaries; requires updates and Trace. |
+| `minimum_workload_requests` | Default 0 (disabled). Requires the complete CDC input to export at least this many requests before Trace publication; requires updates and Trace. |
 | `max_in_flight_transactions` | Default 64, range 1–65,536. With a request budget, bounds admitted CDC transactions awaiting complete Trace projection, including markers. |
 | `queries.enabled` | Default false; `timing` is `after` updates or `during` application. |
 | `freshness.enabled` | Default false; requires updates and is independent of business queries. |
@@ -142,6 +150,22 @@ Input is finite and consumed once in source order. Exhausting it or `max_transac
 target retains diagnostics and a shortfall report without publishing Trace. Zero consumes the whole
 input/prefix. Even a budget stop hashes the remainder of the consumed CDC file. Application verifies
 complete transaction/change totals and drain.
+
+For a fixed-duration capture, set `minimum_workload_requests` instead of a stopping target. It
+consumes all CDC once, counts the same exported primitive requests and checks the minimum after
+drain and normal shutdown, before Trace publication. A shortfall keeps diagnostics and the
+`INCOMPLETE` Trace without a manifest. Successful source evidence records `request_minimum` with
+the minimum and actual counts. This mode requires both `workload_requests` and `max_transactions`
+to be zero; it never cuts a stage short or repeats source transactions to fill a deficit.
+
+| Capture intent | `workload_requests` | `minimum_workload_requests` | `max_transactions` |
+| --- | ---: | ---: | ---: |
+| HyBench: retain complete TP and AT stages, require at least 10 million requests | 0 | 10000000 | 0 |
+| Sysbench: stop at 10 million requests and drain admitted transactions | 10000000 | 0 | 0 |
+
+These are alternative controls. A stopping target follows source order and can stop before a later
+HyBench stage. Use the full-input minimum when all selected stages must appear in the Trace.
+Neither mode promises an exact request count or equal index-request shares between stages.
 
 ### Static queries
 

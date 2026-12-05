@@ -22,7 +22,7 @@ final class SysbenchInputs {
 
     static void requireWorkload(Generation.Input input) {
         var n = input.nativeConfig();
-        var workload = object(object(n, "workloads"), input.selection().workload());
+        var workload = object(object(n, "workloads"), input.selection().singleWorkload());
         require(string(workload, "script").equals("oltp_read_write") && !bool(n, "skip-trx"),
                 "Sysbench CDC requires transactional oltp_read_write");
         require(workload.containsKey("point-selects") && integer(workload, "point-selects") == 0

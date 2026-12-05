@@ -32,8 +32,8 @@ public class RocksGenerationCheck {
         var selections = new LinkedHashMap<String,Object>();
         for (String workload : workloads.keySet()) {
             String name = "ycsb-" + workload.charAt(workload.length()-1);
-            var entry = org.sibench.config.BenchmarkFixtures.entry(profile,"rocksdb",run.resolve("traces").resolve(name));
-            entry.put("workload",workload);selections.put(name,entry);
+            var entry = org.sibench.config.BenchmarkFixtures.entry(profile,"rocksdb",run.resolve("traces").resolve(name),workload);
+            selections.put(name,entry);
         }
         Path config = run.resolve("runtime.json"); Files.writeString(config, json.toJson(Map.of(
                 "schema_version", 1, "purpose", "sibench", "benchmarks", selections,

@@ -43,7 +43,7 @@ service and replay in separate terminals:
 
 ```bash
 java -jar build/sibench/sibench.jar index-server config/sibench.yaml config/index/rocksdb_cloud.yaml
-java -jar build/sibench/sibench.jar replay-service config/sibench.yaml hybench-xp results/service.json
+java -jar build/sibench/sibench.jar replay-service config/sibench.yaml hybench-tp-xp results/service.json
 ```
 
 All services use the same Trace and protocol. Replay checks completion and result counts;

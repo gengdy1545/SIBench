@@ -36,6 +36,25 @@ public class PixelsExperimentConfigTest {
         return object(SibenchConfig.read(java.nio.file.Path.of("config/sibench.yaml")), "pixels_experiment");
     }
 
+    @Test public void fullInputMinimumRequiresTraceAndRejectsAnyCutoff() throws Exception {
+        var settings = published();
+        settings.remove("minimum_workload_requests");
+        assertEquals(0, integer(PixelsExperimentConfig.settings(Map.of("pixels_experiment", settings)), "minimum_workload_requests"));
+        settings.put("minimum_workload_requests", 10000000);
+        assertThrows(IllegalArgumentException.class, () -> PixelsExperimentConfig.settings(Map.of("pixels_experiment", settings)));
+        settings.put("trace", true);
+        assertEquals(10000000, integer(PixelsExperimentConfig.settings(Map.of("pixels_experiment", settings)), "minimum_workload_requests"));
+        for (var conflict : Map.of("updates", false, "workload_requests", 10000000, "max_transactions", 1).entrySet()) {
+            var invalid = new LinkedHashMap<>(settings);
+            invalid.put(conflict.getKey(), conflict.getValue());
+            assertThrows(IllegalArgumentException.class, () -> PixelsExperimentConfig.settings(Map.of("pixels_experiment", invalid)));
+        }
+        for (Object invalid : List.of(-1, 1.5, "10000000", true)) {
+            settings.put("minimum_workload_requests", invalid);
+            assertThrows(IllegalArgumentException.class, () -> PixelsExperimentConfig.settings(Map.of("pixels_experiment", settings)));
+        }
+    }
+
     @Test public void queriesAndFreshnessAreIndependentAndDefaultOff() throws Exception {
         assertThrows(IllegalArgumentException.class, () -> PixelsExperimentConfig.settings(Map.of()));
         var settings = PixelsExperimentConfig.settings(Map.of("pixels_experiment", published()));

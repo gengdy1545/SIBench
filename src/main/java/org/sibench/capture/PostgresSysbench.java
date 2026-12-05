@@ -55,10 +55,10 @@ final class PostgresSysbench {
     /** CDC uses the same upstream driver, without native Index Trace instrumentation or request budgets. */
     static Map<String,Long> cdc(Generation.Plan plan,Generation.Input input,PostgresDatabase database,
             Path logs,boolean load,NativeProcess.Check check)throws Exception {
-        var result=execute(plan.root(),input.build(),input.nativeConfig(),database,logs,input.selection().workload(),load,"",check);
+        var result=execute(plan.root(),input.build(),input.nativeConfig(),database,logs,input.selection().singleWorkload(),load,"",check);
         if(load)return Map.of();
         var measured=SysbenchSummary.parse(result.stdout());
-        long events=positive(object(object(input.nativeConfig(),"workloads"),input.selection().workload()),"events");
+        long events=positive(object(object(input.nativeConfig(),"workloads"),input.selection().singleWorkload()),"events");
         if(measured.getOrDefault("transactions",-1L)!=events||measured.getOrDefault("reconnects",-1L)!=0
                 ||measured.getOrDefault("read",-1L)!=0)
             throw new IOException("Sysbench CDC requires all configured transactions, no reconnects and zero business SELECTs: "+measured);

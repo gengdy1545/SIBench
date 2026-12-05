@@ -14,8 +14,29 @@ import java.util.Set;
 
 /** Named workload selections and their persistent Trace locations. */
 public record BenchmarkSelection(Path config, String benchmark, Mode mode, Engine engine,
-        String name, String workload, Path directory, boolean generate, String upload) {
+        String name, List<String> workloads, Path directory, boolean generate, String upload) {
     public enum Mode { API, CAPTURE, CDC }
+
+    public BenchmarkSelection {
+        workloads = parseWorkloads(workloads);
+    }
+
+    /** Native capture runs one selected workload; CDC dispatches the ordered list explicitly. */
+    public String singleWorkload() {
+        require(workloads.size() == 1, "Expected one workload for " + name + ": " + workloads);
+        return workloads.get(0);
+    }
+
+    private static List<String> parseWorkloads(Object value) {
+        require(value instanceof List<?> && !((List<?>) value).isEmpty(), "workloads must be a nonempty list");
+        var result = new ArrayList<String>();
+        for (Object item : (List<?>) value) {
+            require(item instanceof String && !((String) item).isBlank(), "Workloads must be nonempty strings");
+            require(!result.contains(item), "Duplicate workload stage: " + item);
+            result.add((String) item);
+        }
+        return List.copyOf(result);
+    }
 
     public static void validate(Object value) {
         var selections = object(Map.of("benchmarks", value == null ? "" : value), "benchmarks");
@@ -23,10 +44,10 @@ public record BenchmarkSelection(Path config, String benchmark, Mode mode, Engin
         for (String name : selections.keySet()) {
             require(name.matches("[a-z0-9][a-z0-9_-]*"), "Invalid benchmark entry name: " + name);
             var item = object(selections, name);
-            for (String key : item.keySet()) require(Set.of("config", "engine", "workload", "trace").contains(key), "Unknown benchmark option: " + key);
+            for (String key : item.keySet()) require(Set.of("config", "engine", "workloads", "trace").contains(key), "Unknown benchmark option: " + key);
             require(!string(item, "config").isBlank(), "Benchmark config must not be blank");
             engine(item);
-            if (item.containsKey("workload")) require(!string(item, "workload").isBlank(), "Empty workload selection");
+            parseWorkloads(item.get("workloads"));
             var trace = object(item, "trace");
             SibenchConfig.keys(trace, Set.of("generate", "directory", "upload"), "benchmark trace");
             bool(trace, "generate");
@@ -61,7 +82,7 @@ public record BenchmarkSelection(Path config, String benchmark, Mode mode, Engin
     public static List<BenchmarkSelection> read(Path root, Map<String, Object> runtime) throws IOException {
         var directories = directories(root, runtime);
         var selections = object(runtime, "benchmarks");
-        var identities = new HashSet<String>();
+        var identities = new HashSet<Map.Entry<String, List<String>>>();
         var sources = new LinkedHashMap<String, String>();
         var result = new ArrayList<BenchmarkSelection>();
         for (String name : selections.keySet()) {
@@ -79,13 +100,14 @@ public record BenchmarkSelection(Path config, String benchmark, Mode mode, Engin
             String source = path + ":" + mode + ":" + engine;
             String previous = sources.putIfAbsent(benchmark, source);
             require(previous == null || previous.equals(source), "Conflicting source configurations for " + benchmark);
-            var workloads = benchmark.equals("hybench") ? Set.of("tp", "xp") : object(object(profile, "native"), "workloads").keySet();
-            require(item.containsKey("workload") || workloads.size() == 1, "Select one workload for " + name);
-            String workload = item.containsKey("workload") ? string(item, "workload") : workloads.iterator().next();
-            require(workloads.contains(workload), "Unknown workload for " + name + ": " + workload);
-            require(identities.add(benchmark + ":" + workload), "Duplicate benchmark workload: " + benchmark + "/" + workload);
+            var supportedWorkloads = benchmark.equals("hybench") ? Set.of("tp", "xp") : object(object(profile, "native"), "workloads").keySet();
+            var ordered = parseWorkloads(item.get("workloads"));
+            require(benchmark.equals("hybench") || ordered.size() == 1, "Only HyBench supports ordered workload stages");
+            for (String workload : ordered)
+                require(supportedWorkloads.contains(workload), "Unknown workload for " + name + ": " + workload);
+            require(identities.add(Map.entry(benchmark, ordered)), "Duplicate benchmark workload: " + benchmark + "/" + ordered);
             var trace = object(item, "trace"); var upload = object(trace, "upload");
-            result.add(new BenchmarkSelection(path, benchmark, mode, engine, name, workload, directories.get(name),
+            result.add(new BenchmarkSelection(path, benchmark, mode, engine, name, ordered, directories.get(name),
                     bool(trace, "generate"), bool(upload, "enabled") ? string(upload, "path") : null));
         }
         return List.copyOf(result);

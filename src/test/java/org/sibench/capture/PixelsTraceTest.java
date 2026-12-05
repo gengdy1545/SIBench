@@ -50,9 +50,50 @@ public class PixelsTraceTest {
         }
     }
 
+    @Test public void minimumCountsOnlyExportedRequestsAndGatesPublicationWithoutTruncating() throws Exception {
+        for (long minimum : new long[] {1, 3, 4}) {
+            Path parent = temporary.newFolder().toPath(), directory = parent.resolve("trace");
+            var source = SourceSchema.of("sysbench", Path.of("benchmark/sysbench"), Map.of("tables", 1L));
+            try (var trace = new PixelsTrace(directory, source)) {
+                trace.register(Map.of(TABLE, new PixelsTrace.Table("sbtest1", 1, INDEX, "int"),
+                        MARKER, new PixelsTrace.Table("sibench_marker", 0, 10, "bigint")));
+                trace.fact(fact(PixelsTrace.PUT, 3, 1, 100));
+                trace.finishBaseline(Map.of("sbtest1", 1L));
+                trace.begin(10);
+                trace.fact(fact(PixelsTrace.PUT, 10, 2, 200));
+                trace.fact(fact(PixelsTrace.UPDATE, 10, 2, 201)); // One exported Put after coalescing.
+                trace.commit(10); trace.covered(trace.committedSnapshot());
+                trace.begin(11);
+                trace.fact(fact(PixelsTrace.LOOKUP, 11, 1, 100));
+                trace.fact(fact(PixelsTrace.UPDATE, 11, 1, 101));
+                trace.commit(11); trace.covered(trace.committedSnapshot());
+                trace.begin(12);
+                trace.fact(new PixelsTrace.Fact(PixelsTrace.PUT, MARKER, 10, 12,
+                        ByteBuffer.allocate(8).putLong(1).array(), 1, 1, 0, 0));
+                trace.commit(12); trace.covered(trace.committedSnapshot());
+                trace.finish();
+                if (minimum > 3) {
+                    assertEquals("Pixels workload request minimum not reached: 3 / 4",
+                            assertThrows(IOException.class, () -> trace.publish(Map.of(), minimum)).getMessage());
+                    assertFalse(java.nio.file.Files.exists(directory.resolve("manifest.json")));
+                    assertTrue(java.nio.file.Files.exists(directory.resolve("INCOMPLETE")));
+                } else {
+                    var manifest = trace.publish(Map.of(), minimum);
+                    assertEquals(3L, manifest.get("workload_operations"));
+                    assertEquals(2L, manifest.get("committed_transactions"));
+                    assertEquals(Map.of("minimum_requests", minimum, "effective_requests", 3L),
+                            ((Map<?, ?>) manifest.get("source_evidence")).get("request_minimum"));
+                    assertEquals("passed", org.sibench.replay.ReferenceReplay.run(directory,
+                            new org.sibench.replay.ReplayConfig(false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                            parent.resolve("reference.json")).get("status"));
+                }
+            }
+        }
+    }
+
     @Test public void emptyTraceTablesRequireAnExplicitValidDeclaration()throws Exception {
         try(var trace=trace()) {
-            trace.finishBaseline(Map.of("sbtest1",0L));trace.finish();trace.publish(Map.of());
+            trace.finishBaseline(Map.of("sbtest1",0L));trace.finish();trace.publish(Map.of(), 0);
         }
         Path directory=temporary.getRoot().toPath().resolve(temporary.getRoot().list()[0]).resolve("trace");
         var config=new org.sibench.replay.ReplayConfig(false,0,0,0,0, 1, 4096, 60, 1, 1 << 20);
@@ -95,7 +136,7 @@ public class PixelsTraceTest {
         trace.covered(trace.committedSnapshot());
         assertEquals(3, trace.version());
         trace.finish();
-        var manifest = new java.util.LinkedHashMap<>(trace.publish(Map.of()));
+        var manifest = new java.util.LinkedHashMap<>(trace.publish(Map.of(), 0));
         assertEquals(1L, ((Number) manifest.get("window_markers")).longValue());
         manifest.put("trace_directory", directory.toString());
         assertEquals(List.of("row_id", "locator"), manifest.get("value_kinds"));
@@ -135,7 +176,7 @@ public class PixelsTraceTest {
         trace.commit(10);
         trace.covered(trace.committedSnapshot());
         trace.finish();
-        var manifest = new java.util.LinkedHashMap<>(trace.publish(Map.of()));
+        var manifest = new java.util.LinkedHashMap<>(trace.publish(Map.of(), 0));
         Path directory = temporary.getRoot().toPath().resolve(temporary.getRoot().list()[0]).resolve("trace");
         manifest.put("trace_directory", directory.toString());
         var operations = workload(manifest);
@@ -211,7 +252,7 @@ public class PixelsTraceTest {
         trace.commit(11); trace.covered(trace.committedSnapshot());
         trace.finish();
         Path directory = temporary.getRoot().toPath().resolve(temporary.getRoot().list()[0]).resolve("trace");
-        var manifest = new java.util.LinkedHashMap<>(trace.publish(Map.of()));
+        var manifest = new java.util.LinkedHashMap<>(trace.publish(Map.of(), 0));
         manifest.put("trace_directory", directory.toString());
         var operations = workload(manifest);
         assertEquals(LOGICAL_DELETE, operations.get(2).kind());

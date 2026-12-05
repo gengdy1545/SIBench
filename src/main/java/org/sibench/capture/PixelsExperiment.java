@@ -154,7 +154,7 @@ public final class PixelsExperiment {
                         "effective_config_sha256", Digests.sha256(output.resolve("effective-config.json"))));
                 if (verified != null) evidence.put("cdc_input", checked);
                 if (budget != null) evidence.put("request_budget", budget.report());
-                result.put("trace", trace.publish(evidence));
+                result.put("trace", trace.publish(evidence, integer(experiment, "minimum_workload_requests")));
             }
             host.call(Map.of("op", "delete"), timeout);
             timings.put("total_seconds", seconds(started));

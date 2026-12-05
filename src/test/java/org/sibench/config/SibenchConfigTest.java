@@ -81,16 +81,17 @@ public class SibenchConfigTest {
         Path root = Path.of("").toAbsolutePath();
         var document = SibenchConfig.read(root.resolve("config/sibench.yaml"));
         var selected = BenchmarkSelection.read(root, document);
-        assertEquals(java.util.List.of("hybench-xp", "sysbench-read-write", "sysbench-no-selects",
+        assertEquals(java.util.List.of("hybench-tp-xp", "sysbench-read-write", "sysbench-no-selects",
                 "ycsb-a", "ycsb-b", "ycsb-c", "ycsb-d", "ycsb-e", "ycsb-f"),
                 selected.stream().map(BenchmarkSelection::name).toList());
         assertTrue(selected.stream().noneMatch(BenchmarkSelection::generate));
         assertTrue(selected.stream().allMatch(s -> s.upload() == null));
         assertTrue(selected.stream().allMatch(s -> s.engine() ==
                 (s.benchmark().equals("ycsb") ? Engine.ROCKSDB : Engine.POSTGRES)));
-        assertEquals(java.util.List.of("xp", "oltp_read_write", "oltp_read_write_no_selects",
-                "workloada", "workloadb", "workloadc", "workloadd", "workloade", "workloadf"),
-                selected.stream().map(BenchmarkSelection::workload).toList());
+        assertEquals(java.util.List.of(java.util.List.of("tp","xp"), java.util.List.of("oltp_read_write"),
+                java.util.List.of("oltp_read_write_no_selects"), java.util.List.of("workloada"), java.util.List.of("workloadb"),
+                java.util.List.of("workloadc"), java.util.List.of("workloadd"), java.util.List.of("workloade"), java.util.List.of("workloadf")),
+                selected.stream().map(BenchmarkSelection::workloads).toList());
         for (var selection : selected)
             assertEquals(root.resolve("results/traces").resolve(selection.name()), selection.directory());
         var postgres = SibenchConfig.engine(root, document, Engine.POSTGRES);

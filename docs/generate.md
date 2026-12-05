@@ -6,18 +6,19 @@ index Trace for reuse across services. Build the selected engines and clients fi
 
 ## Configure and run
 
-The public profiles use 87,060,000 baseline rows and target at least 10,000,000 exported workload
-requests per Trace. For a short run, create a separate benchmark configuration with smaller inputs
-and fresh output paths. The repository supplies no Trace artifacts and disables generation by
-default.
+The public benchmark profiles use 87,060,000 baseline rows. Native capture targets at least
+10,000,000 exported workload requests per Trace; Pixels request controls belong to the runtime
+configuration. For a short run, create a separate benchmark configuration with smaller inputs and
+fresh output paths. The repository supplies no Trace artifacts and disables generation by default.
 
 | Configuration | Owns |
 | --- | --- |
-| [Runtime](../config/sibench.yaml) | Selected benchmark entries, Trace paths, generation switches, upload URIs and shared storage connections. |
-| [Benchmark](../config/benchmark/) | Source scale, upstream workload options, request budget and working output. |
+| [Runtime](../config/sibench.yaml) | Selected benchmark entries, Trace paths, Pixels request controls, generation switches, upload URIs and shared storage connections. |
+| [Benchmark](../config/benchmark/) | Source scale, upstream workload options, native request budget and working output. |
 | [Engine](../config/engine/) | Source-built engine paths and resources. |
 
-Enable `trace.generate` for each required entry, then run:
+For native capture, select one workload per entry (`tp` or `xp` for HyBench), enable
+`trace.generate` for each required entry, then run:
 
 ```bash
 java -jar build/sibench/sibench.jar inspect-scale
@@ -29,6 +30,10 @@ committed CDC separately; `trace: true` exports their primary-index calls.
 
 ## Workload selection
 
+Each entry requires a nonempty `workloads` list. Order is explicit and duplicate stages are rejected.
+Native capture, Sysbench and YCSB select one workload per entry. HyBench CDC can select multiple
+stages on one source database.
+
 The upstream client owns transaction selection, SQL, random draws and retry rules. SIBench selects
 and configures that client, observes execution and exports supported index accesses. The client is
 needed during generation; replay needs only the Trace.
@@ -38,7 +43,7 @@ needed during generation; replay needs only the Trace.
 | HyBench / PostgreSQL | `tp` runs TP-1–TP-18; `xp` runs AT-1–AT-6 and IQ-1–IQ-6 with explicit client counts. `native.xp_query_clients: 0` maps to upstream `xapclient=0`. Positive IQ counts are supported on PG. Each entry loads a fresh database; upstream generation does not promise identical baseline contents. |
 | Sysbench / PostgreSQL | `oltp_read_write` and `oltp_read_write_no_selects` use the upstream `oltp_read_write` script and Zipfian exponent 0.99. The latter sets `point-selects: 0` and `range-selects: false`. They compare different transaction mixes at the same skew. |
 | YCSB / RocksDB | Official A–F workloads, each restored from the same initial files. Native caches start fresh; OS caches are not cleared. F retains separate Read and Update calls. |
-| HyBench or Sysbench / Pixels | Applies committed PostgreSQL CDC. HyBench XP requires zero IQ clients; Sysbench requires business SELECTs disabled. Incompatible options fail without being overridden. TP is never prepended to XP. |
+| HyBench or Sysbench / Pixels | Applies committed PostgreSQL CDC. HyBench accepts ordered `workloads`, such as `[tp, xp]`; XP requires zero IQ clients. Sysbench requires business SELECTs disabled. See [CDC preparation](pixels-experiment.md#prepare-once-restore-for-each-run) for stage execution and [request controls](pixels-experiment.md#request-budget) for full-input validation or transaction-boundary stopping. |
 
 These are index projections, not official benchmark throughput scores. PG includes supported native
 reads; Pixels excludes source SQL reads, read-only and aborted transactions and secondary indexes.
@@ -68,7 +73,7 @@ benchmarks:
   ycsb-a:
     config: config/benchmark/ycsb.yaml
     engine: rocksdb
-    workload: workloada
+    workloads: [workloada]
     trace:
       generate: true
       directory: results/traces/ycsb-a
