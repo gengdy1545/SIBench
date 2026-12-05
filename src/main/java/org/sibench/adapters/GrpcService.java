@@ -11,7 +11,7 @@ import java.util.Set;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
 
-/** Concurrent single-operation RPCs over persistent per-client channels. */
+/** Concurrent data RPCs; logical clients share a bounded pool of persistent channels. */
 public final class GrpcService implements AutoCloseable {
     static final Metadata.Key<String> INDEX_BINDING = Metadata.Key.of("sibench-index-binding", Metadata.ASCII_STRING_MARSHALLER);
     static final Metadata.Key<String> VALUE_KIND = Metadata.Key.of("sibench-value-kind", Metadata.ASCII_STRING_MARSHALLER);
@@ -19,9 +19,14 @@ public final class GrpcService implements AutoCloseable {
     private final String endpoint, binding;
     private final TraceRequests requests;
     private final long timeoutSeconds;
+    // Streaming consumers and potentially large ReadGroup validation stay off transport threads.
+    private final ExecutorService responses = Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors());
     private final Set<Client> clients = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<Integer, ManagedChannel> channels = new ConcurrentHashMap<>();
+    private final int channelLimit = Runtime.getRuntime().availableProcessors();
+    private boolean closed;
     private volatile IndexDescription description;
-    private byte[] descriptionBytes;
+    private volatile byte[] descriptionBytes;
 
     public GrpcService(String endpoint, TraceRequests requests, String binding, long timeoutSeconds) {
         if (binding == null || binding.isBlank()) throw new IllegalArgumentException("A replay needs its trace binding");
@@ -35,19 +40,57 @@ public final class GrpcService implements AutoCloseable {
         return found;
     }
 
-    public ReplayTarget.Factory factory() {
-        return clientId -> { var client=new Client(); clients.add(client); return client; };
+    public java.util.Map<String, Object> transport() {
+        return java.util.Map.of("opened_channels", channels.size(), "channel_limit", channelLimit,
+                "response_worker_limit", channelLimit, "unary_completion", "direct",
+                "stream_and_group_completion", "executor");
     }
-    @Override public void close() { clients.forEach(Client::close); clients.clear(); }
+
+    public ReplayTarget.Factory factory() {
+        return clientId -> {
+            synchronized (GrpcService.this) {
+                if (closed) throw new IOException("Index service session is closed");
+                var client = new Client(clientId); clients.add(client); return client;
+            }
+        };
+    }
+    @Override public void close() {
+        synchronized (this) {
+            if (closed) return;
+            closed = true;
+        }
+        clients.forEach(Client::close);
+        channels.values().forEach(ManagedChannel::shutdownNow);
+        boolean interrupted = false;
+        // Let cancelled transports finish delivering callbacks before retiring their executor.
+        for (var channel : channels.values()) {
+            while (!channel.isTerminated()) {
+                try { channel.awaitTermination(1, TimeUnit.SECONDS); }
+                catch (InterruptedException error) { interrupted = true; }
+            }
+        }
+        clients.clear();
+        channels.clear();
+        responses.shutdown();
+        while (!responses.isTerminated()) {
+            try { responses.awaitTermination(1, TimeUnit.SECONDS); }
+            catch (InterruptedException error) { interrupted = true; }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+    }
 
     private final class Client extends ServiceClient {
-        final ManagedChannel channel=ManagedChannelBuilder.forTarget(endpoint).usePlaintext().disableRetry()
-                .maxInboundMessageSize(IndexExecution.MAX_MESSAGE_BYTES).build();
+        final ManagedChannel channel;
         final ConcurrentHashMap<CompletableFuture<IndexResponse>,ClientCall<?,?>> pending=new ConcurrentHashMap<>();
         private CompletableFuture<Void> lastSend=CompletableFuture.completedFuture(null);
         private volatile Throwable failure;
 
-        Client() { super(requests); }
+        Client(int clientId) {
+            super(requests);
+            channel = channels.computeIfAbsent(Math.floorMod(clientId, channelLimit), ignored ->
+                    ManagedChannelBuilder.forTarget(endpoint).usePlaintext().disableRetry()
+                            .directExecutor().maxInboundMessageSize(IndexExecution.MAX_MESSAGE_BYTES).build());
+        }
 
         private synchronized void fail(Throwable error) {
             if (failure!=null) return;
@@ -84,6 +127,10 @@ public final class GrpcService implements AutoCloseable {
                             };
                         }
                     });
+            // Ordinary unary completions only validate/count a bounded response and release ACK
+            // dependencies. Avoid a thread-pool round trip on that critical path. Streaming and
+            // grouped reads may run user sinks or combine unbounded results, so retain offloading.
+            if (scan || hasReadGroup()) options = options.withExecutor(responses);
             var raw=channel.newCall(method,options);
             ClientCall<Q,S> call=new ForwardingClientCall.SimpleForwardingClientCall<Q,S>(raw) {
                 @Override public void start(Listener<S> listener,Metadata headers) {
@@ -94,16 +141,17 @@ public final class GrpcService implements AutoCloseable {
                             try {
                                 byte[] value=headers.get(DESCRIPTION);
                                 if (value==null) throw new IOException("Missing index service deployment description");
-                                synchronized (GrpcService.this) {
+                                if (descriptionBytes == null) synchronized (GrpcService.this) {
                                     // The first description is parsed and checked; later ones must repeat its bytes.
                                     if (descriptionBytes==null) {
                                         var actual=new com.google.gson.Gson().fromJson(new String(value,java.nio.charset.StandardCharsets.UTF_8),IndexDescription.class);
                                         if (actual==null) throw new IOException("Empty index service deployment description");
                                         actual.require(requests.valueKind());
                                         description=actual; descriptionBytes=value;
-                                    } else if (!java.util.Arrays.equals(descriptionBytes,value))
-                                        throw new IOException("Index service description changed during replay");
+                                    }
                                 }
+                                if (!java.util.Arrays.equals(descriptionBytes,value))
+                                    throw new IOException("Index service description changed during replay");
                                 described=true;
                                 super.onHeaders(headers);
                             } catch (IOException | RuntimeException error) { fail(error); }
@@ -145,6 +193,6 @@ public final class GrpcService implements AutoCloseable {
             return done;
         }
         @Override CompletableFuture<Void> localSend() { return lastSend; }
-        @Override public void close() { fail(new IOException("Index client closed")); channel.shutdownNow(); }
+        @Override public void close() { fail(new IOException("Index client closed")); }
     }
 }

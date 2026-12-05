@@ -728,6 +728,45 @@ public class ReplayDispatcherTest {
     }
 
     @Test(timeout = 10000)
+    public void snapshotTracksEveryPendingBatchAtVersionZeroRegardlessOfSendOrder() throws Exception {
+        var responses = List.of(new CompletableFuture<Void>(), new CompletableFuture<Void>(), new CompletableFuture<Void>());
+        var sent = new CountDownLatch(1);
+        var readSent = new CountDownLatch(1);
+        var error = new AtomicReference<Throwable>();
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        try (var dispatcher = new ReplayDispatcher(config(3, 8), client -> (sequence, operation, stored) -> {
+            if (operation.kind() == IndexOperationTrace.SEARCH) {
+                readSent.countDown(); return ReplayTarget.SendHandle.completed();
+            }
+            return new ReplayTarget.SendHandle(CompletableFuture.completedFuture(null), responses.get(calls.getAndIncrement()));
+        }, 0)) {
+            var sender = new Thread(() -> {
+                try {
+                    dispatcher.send(write(1, 20), null);
+                    dispatcher.send(write(2, 0), null);
+                    dispatcher.send(write(3, 0), null);
+                    sent.countDown();
+                    dispatcher.send(read(4, 0), null);
+                    dispatcher.drain();
+                } catch (Throwable failure) { error.set(failure); }
+            });
+            sender.start();
+            try {
+                assertTrue(sent.await(1, TimeUnit.SECONDS));
+                responses.get(2).complete(null);
+                assertFalse("One ACK must not remove another batch at the same version", readSent.await(30, TimeUnit.MILLISECONDS));
+                responses.get(1).complete(null);
+                assertTrue(readSent.await(1, TimeUnit.SECONDS));
+                assertFalse("A newer write sent first must not block snapshot zero", responses.get(0).isDone());
+            } finally {
+                responses.forEach(response -> response.complete(null));
+                sender.join(4000);
+            }
+            assertFalse(sender.isAlive()); assertNull(error.get());
+        }
+    }
+
+    @Test(timeout = 10000)
     public void transactionsSpanClientsAndOverlapUntilTheirSnapshotNeedsAllBatchAcks() throws Exception {
         var responses = List.of(new CompletableFuture<Void>(), new CompletableFuture<Void>(), new CompletableFuture<Void>());
         var routes = new CopyOnWriteArrayList<Integer>();

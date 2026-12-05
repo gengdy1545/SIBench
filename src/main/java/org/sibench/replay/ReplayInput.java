@@ -21,6 +21,11 @@ public final class ReplayInput {
     public record Input(IndexOperationTrace.Source baseline, IndexOperationTrace.Source workload,
             Map<String, Object> preflight) {}
 
+    /** Decode ahead of ACK waits; all downstream calls remain on the one replay thread. */
+    public static long read(IndexOperationTrace.Source source, IndexOperationTrace.Consumer consumer) throws IOException {
+        return TracePrefetch.read(source, consumer);
+    }
+
     public static Map<String, Object> check(Path directory, ReplayConfig config) throws IOException {
         var input = prepare(directory, config);
         var counts = checkStream(input.baseline(), config, false);

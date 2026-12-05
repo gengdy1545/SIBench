@@ -61,13 +61,19 @@ public final class TraceRequests {
     public static int writeBatchMemberBytes(Operation operation, TraceOperation stored) throws IOException {
         Message request = stored == null ? new TraceRequests(ValueKind.LOCATOR).request(operation)
                 : stored.hasPut() ? stored.getPut() : stored.hasDelete() ? stored.getDelete() : null;
-        var mutation = Mutation.newBuilder();
+        int requestBytes;
         if (request instanceof PutRequest put) {
-            // Locator is the larger encoding (16 bytes versus an 8-byte RowID).
-            mutation.setPut(put.toBuilder().setValue(IndexEntry.locator(0, 0)));
-        } else if (request instanceof DeleteRequest delete) mutation.setDelete(delete);
+            // Replace only the value field's encoded size, retaining keys, timestamps and envelopes.
+            // A Locator is always 16 bytes; both enclosing length prefixes can grow at varint boundaries.
+            requestBytes = put.getSerializedSize();
+            if (!put.getValue().isEmpty())
+                requestBytes -= com.google.protobuf.CodedOutputStream.computeBytesSize(3, put.getValue());
+            requestBytes += com.google.protobuf.CodedOutputStream.computeTagSize(3) + 1 + 16;
+        } else if (request instanceof DeleteRequest delete) requestBytes = delete.getSerializedSize();
         else throw new IOException("Expected a write for batching");
-        return com.google.protobuf.CodedOutputStream.computeMessageSize(1, mutation.build());
+        // Put and Delete use one-byte tags in Mutation, which uses field 1 in WriteBatchRequest.
+        int mutationBytes = 1 + com.google.protobuf.CodedOutputStream.computeUInt32SizeNoTag(requestBytes) + requestBytes;
+        return 1 + com.google.protobuf.CodedOutputStream.computeUInt32SizeNoTag(mutationBytes) + mutationBytes;
     }
 
     /** Encodes a source query group for Trace export. */

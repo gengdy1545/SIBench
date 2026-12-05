@@ -67,10 +67,9 @@ public final class ServiceReplay {
                 try (var projection =
                         ReplayProjection.withClients(
                                 config, runtime, factory)) {
-                    (runtime
+                    ReplayInput.read(runtime
                                     ? input.workload()
-                                    : input.baseline())
-                            .read(projection);
+                                    : input.baseline(), projection);
                     projection.finish();
                     if (runtime) projection.requireClientCoverage();
                     double seconds = (System.nanoTime() - start) / 1e9;
@@ -92,6 +91,7 @@ public final class ServiceReplay {
                             "request_bytes", requests.requestBytes() - requestBytesBefore);
                     phaseReport.put("result_bytes", requests.resultBytes() - resultBytesBefore);
                     phaseReport.put("dispatch", projection.describe());
+                    phaseReport.put("transport", remote.transport());
                     // Cumulative over the session at the end of this phase.
                     result.put(phase, phaseReport);
                 }
@@ -158,7 +158,7 @@ public final class ServiceReplay {
             long start = System.nanoTime();
             Map<String, Object> dispatch;
             try (var projection = ReplayProjection.snapshotSearches(config, remote.factory())) {
-                session.input().workload().read(projection);
+                ReplayInput.read(session.input().workload(), projection);
                 projection.finish();
                 dispatch = projection.describe();
             }
@@ -171,6 +171,7 @@ public final class ServiceReplay {
             result.put("checked_result_items", requests.checkedResults());
             result.put("result_bytes", requests.resultBytes());
             result.put("dispatch", dispatch);
+            result.put("transport", remote.transport());
             // No writes are sent; the retained index supplies the versions selected by each read timestamp.
             var output = new LinkedHashMap<String, Object>();
             output.put("status", "passed");

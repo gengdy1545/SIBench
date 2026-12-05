@@ -170,6 +170,49 @@ public class IndexServerTest {
         } finally { server.shutdownNow(); }
     }
 
+    @Test(timeout=15000) public void aBlockedScanConsumerDoesNotBlockUnaryResponsesOnItsChannel() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (var backend = VersionedIndexBackend.create(temporary.getRoot().toPath().resolve("slow-sink"), ValueKind.ROW_ID);
+                var server = IndexTestSupport.start(0, backend);
+                var grpc = new GrpcService("127.0.0.1:" + server.port(), new TraceRequests(ValueKind.ROW_ID), "slow-sink", 10)) {
+            var client = (ServiceClient) grpc.factory().open(0);
+            client.transmit(put(1, 0, 7), chunk -> fail()).get(3, TimeUnit.SECONDS);
+            try {
+                var scan = client.transmit(ScanRequest.getDefaultInstance(), chunk -> {
+                    entered.countDown();
+                    try { assertTrue(release.await(5, TimeUnit.SECONDS)); }
+                    catch (InterruptedException error) { throw new AssertionError(error); }
+                });
+                assertTrue(entered.await(3, TimeUnit.SECONDS));
+                var get = client.transmit(get(1, 0), chunk -> fail()).get(3, TimeUnit.SECONDS);
+                assertEquals(List.of(IndexEntry.rowId(7)), get.values());
+                assertFalse(scan.isDone());
+                release.countDown();
+                scan.get(3, TimeUnit.SECONDS);
+            } finally { release.countDown(); }
+        }
+    }
+
+    @Test(timeout=10000) public void closingOneLogicalClientLeavesSharedTransportUsable() throws Exception {
+        try (var backend = VersionedIndexBackend.create(temporary.getRoot().toPath().resolve("shared-channel"), ValueKind.ROW_ID);
+                var server = IndexTestSupport.start(0, backend);
+                var grpc = new GrpcService("127.0.0.1:" + server.port(), new TraceRequests(ValueKind.ROW_ID), "shared", 5)) {
+            var first = (ServiceClient) grpc.factory().open(0);
+            var second = (ServiceClient) grpc.factory().open(Runtime.getRuntime().availableProcessors());
+            first.transmit(put(1, 0, 7), chunk -> fail()).get(3, TimeUnit.SECONDS);
+            first.close();
+            assertThrows(IOException.class, () -> first.transmit(get(1, 0), chunk -> fail()));
+            assertEquals(List.of(IndexEntry.rowId(7)), second.transmit(get(1, 0), chunk -> fail()).get(3, TimeUnit.SECONDS).values());
+            second.close();
+            // Baseline and workload projections have separate logical clients in the same session.
+            var workload = (ServiceClient) grpc.factory().open(0);
+            assertEquals(List.of(IndexEntry.rowId(7)), workload.transmit(get(1, 0), chunk -> fail()).get(3, TimeUnit.SECONDS).values());
+            grpc.close();
+            assertThrows(IOException.class, () -> grpc.factory().open(0));
+        }
+    }
+
     @Test(timeout=10000) public void resolverRetryPolicyCannotRepeatAWriteWithAnUnknownOutcome() throws Exception {
         var calls=new java.util.concurrent.atomic.AtomicInteger();
         var server=ServerBuilder.forPort(0).addService(new IndexServiceGrpc.IndexServiceImplBase() {

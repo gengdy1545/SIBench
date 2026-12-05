@@ -33,8 +33,7 @@ public record IndexEntry(int table, int index, IndexKey indexedValue, IndexKey p
         ByteBuffer in = bytes.asReadOnlyByteBuffer();
         if (in.remaining() < 8) throw new IOException("Missing index namespace");
         int table = in.getInt(), index = in.getInt();
-        try { prefix(table, index); }
-        catch (IllegalArgumentException error) { throw new IOException(error); }
+        if (!validNamespace(table, index)) throw new IOException("Invalid index namespace");
         IndexKey value = index == 0 ? null : IndexKey.decode(ByteKeys.decode(in));
         IndexKey pk = IndexKey.decode(ByteKeys.decode(in));
         if (in.hasRemaining() || pk.isNull()) throw new IOException("Invalid complete index key");

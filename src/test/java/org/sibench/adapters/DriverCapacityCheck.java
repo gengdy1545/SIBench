@@ -73,6 +73,12 @@ public final class DriverCapacityCheck {
 
     static ReplayConfig config(Path trace, int clients) throws IOException {
         boolean secondary = org.sibench.trace.TraceManifest.secondaryIndexes(org.sibench.trace.TraceManifest.read(trace));
+        String runtime = System.getProperty("sibench.driver.config");
+        if (runtime != null) {
+            var configured = ReplayConfig.from(org.sibench.config.SibenchConfig.read(Path.of(runtime)));
+            return new ReplayConfig(secondary, 0, 0, 0, 0, clients, configured.maxInFlight(),
+                    configured.requestTimeoutSeconds(), configured.writeBatchOperations(), configured.writeBatchBytes());
+        }
         return new ReplayConfig(secondary, 0, 0, 0, 0, clients, 4096, 60, 64, 1 << 20);
     }
 
@@ -106,12 +112,19 @@ public final class DriverCapacityCheck {
                 "trace", trace.toAbsolutePath().toString(), "candidates", candidates)), StandardOpenOption.CREATE_NEW);
     }
 
-    private static void prefix(Path trace, long limit, IndexOperationTrace.Consumer consumer) throws IOException {
+    static void prefix(Path trace, long limit, IndexOperationTrace.Consumer consumer) throws IOException {
         long[] count = {0};
         try {
-            ProtoTrace.source(trace, org.sibench.trace.TraceManifest.read(trace), "workload").read( operation -> {
-                consumer.accept(operation);
-                if (++count[0] == limit) throw new EndPrefix();
+            ReplayInput.read(ProtoTrace.source(trace, org.sibench.trace.TraceManifest.read(trace), "workload"), new IndexOperationTrace.Consumer() {
+                public void accept(IndexOperationTrace.Operation operation) throws IOException {
+                    consumer.accept(operation);
+                    if (++count[0] == limit) throw new EndPrefix();
+                }
+                public void accept(TraceRecord record, List<IndexOperationTrace.Operation> views) throws IOException {
+                    consumer.accept(record, views);
+                    count[0] += views.size();
+                    if (count[0] >= limit) throw new IOException("Prefix must end at a complete transaction boundary");
+                }
             });
         } catch (EndPrefix expected) {
             return;
@@ -138,6 +151,7 @@ public final class DriverCapacityCheck {
         // The serialized-byte cap is not an object-heap bound; setup also needs its external heap/deadline limits.
         var recorded = new ConcurrentHashMap<Message, List<IndexResponse>>();
         var bytes = new AtomicLong();
+        var rpcCount = new AtomicLong();
         var requests = new TraceRequests(ValueKind.ROW_ID);
         IndexDescription description;
         try (var backend = VersionedIndexBackend.create(output.resolve("index"), ValueKind.ROW_ID);
@@ -154,6 +168,7 @@ public final class DriverCapacityCheck {
             System.out.println("phase=record records=" + records[0] + " queries=" + queries[0]);
             ReplayTarget.Factory factory = client -> new ServiceClient(requests) {
                 @Override CompletableFuture<IndexResponse> transmit(Message request, java.util.function.Consumer<IndexResponse> partial) throws IOException {
+                    rpcCount.incrementAndGet();
                     var chunks = new ArrayList<IndexResponse>();
                     java.util.function.Consumer<IndexResponse> keep = response -> {
                         if (response.status() != IndexStatus.OK) throw new IllegalStateException(response.message());
@@ -200,7 +215,9 @@ public final class DriverCapacityCheck {
         manifest.put("records", records[0]);
         manifest.put("queries", queries[0]);
         manifest.put("binding", binding);
-        manifest.put("rpc_requests", recorded.size());
+        manifest.put("rpc_requests", rpcCount.get());
+        manifest.put("distinct_requests", recorded.size());
+        manifest.put("replay_configuration", config(trace, 128).describe());
         manifest.put("serialized_request_response_bytes", bytes.get());
         manifest.put("fixture_sha256", Digests.sha256(binary));
         manifest.put("scope", "transaction-complete prefix of the original trace; recorded response counts matched Trace source counts; no trace looping");
@@ -218,7 +235,7 @@ public final class DriverCapacityCheck {
     }
 
     private static void serve(Path fixture, int port, boolean corrupt) throws Exception {
-        manifest(fixture);
+        var manifest = manifest(fixture);
         var recorded = new HashMap<Message, List<IndexResponse>>();
         IndexDescription description;
         try (var data = new DataInputStream(new BufferedInputStream(Files.newInputStream(fixture.resolve("responses.bin"))))) {
@@ -243,7 +260,25 @@ public final class DriverCapacityCheck {
             }
             if (data.read() != -1) throw new IOException("Extra fixture records");
         }
-        IndexBackend backend = new IndexTestSupport.BlockingBackend() {
+        var backend = new RecordedBackend(fixture, manifest.get("binding").getAsString(), recorded);
+        var server = IndexTestSupport.start(port,backend);
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> { try { server.close(); } catch(IOException ignored) {} }));
+        System.out.println("READY port=" + server.port());
+        server.awaitTermination();
+    }
+
+    /** Immutable, verified responses are loaded once; request handling performs no fixture I/O. */
+    static final class RecordedBackend implements IndexTestSupport.BlockingBackend {
+        private final Path fixture;
+        private final String binding;
+        private final Map<Message, List<IndexResponse>> recorded;
+
+        RecordedBackend(Path fixture, String binding, Map<Message, List<IndexResponse>> recorded) {
+            this.fixture = fixture;
+            this.binding = binding;
+            this.recorded = Map.copyOf(recorded);
+        }
+
             public IndexDescription describe() {
                 return new IndexDescription("recorded-response-fixture",ValueKind.ROW_ID,Acknowledgement.ACK_MEMORY,false,
                         "diagnostic responses; no persistent index",fixture.toString());
@@ -255,6 +290,9 @@ public final class DriverCapacityCheck {
             }
             public void write(Mutation mutation) throws IOException {
                 find(mutation.hasPut() ? mutation.getPut() : mutation.getDelete());
+            }
+            public void writeBatch(List<Mutation> writes) throws IOException {
+                find(WriteBatchRequest.newBuilder().addAllMutations(writes).build());
             }
             public ByteString get(GetRequest get) throws IOException {
                 var results=new ArrayList<ByteString>();
@@ -268,15 +306,10 @@ public final class DriverCapacityCheck {
             }
             public void flush() {}
             public void bind(String value) throws IOException {
-                if(!manifest(fixture).get("binding").getAsString().equals(value)) throw new IOException("Fixture binding differs");
+                if(!binding.equals(value)) throw new IOException("Fixture binding differs");
             }
             public String location() { return fixture.toString(); }
             public void close() {}
-        };
-        var server = IndexTestSupport.start(port,backend);
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> { try { server.close(); } catch(IOException ignored) {} }));
-        System.out.println("READY port=" + server.port());
-        server.awaitTermination();
     }
 
     static Message readRequest(DataInputStream data) throws IOException {
@@ -313,26 +346,36 @@ public final class DriverCapacityCheck {
             throw new IOException("Source trace manifest changed");
         var requests = new TraceRequests(ValueKind.ROW_ID);
         var config = config(trace, clients);
+        var recordedConfig = manifest.getAsJsonObject("replay_configuration").deepCopy();
+        var actualConfig = new Gson().toJsonTree(config.describe()).getAsJsonObject();
+        recordedConfig.remove("client_count");
+        actualConfig.remove("client_count");
+        if (!recordedConfig.equals(actualConfig)) throw new IOException("Replay settings differ from the recorded fixture");
         long started = System.nanoTime();
         Map<String, Object> dispatch;
+        Map<String, Object> transport;
         try (var remote = new GrpcService(endpoint, requests, manifest.get("binding").getAsString(), 60);
                 var replay = ReplayProjection.withClients(config, true, remote.factory())) {
             prefix(trace, manifest.get("records").getAsLong(), replay);
             replay.finish();
             replay.requireClientCoverage();
             dispatch = replay.describe();
+            transport = remote.transport();
         }
         if (requests.queries() != manifest.get("queries").getAsLong()) throw new IOException("Query coverage mismatch");
+        if (requests.rpcRequests() != manifest.get("rpc_requests").getAsLong()) throw new IOException("RPC coverage mismatch");
         var result = new LinkedHashMap<String, Object>();
         result.put("status", "passed");
         result.put("clients", clients);
+        result.put("configuration", config.describe());
         result.put("seconds", (System.nanoTime() - started) / 1e9);
         result.put("dispatch", dispatch);
+        result.put("transport", transport);
         result.put("queries", requests.queries());
         result.put("result_items", requests.checkedResults());
         result.put("request_bytes", requests.requestBytes());
         result.put("result_bytes", requests.resultBytes());
-        result.put("rpc_requests", manifest.get("rpc_requests").getAsLong());
+        result.put("rpc_requests", requests.rpcRequests());
         result.put("fixture_sha256", manifest.get("fixture_sha256").getAsString());
         result.put("scope", "finite same-prefix full-response RPC calibration; fixture emitter/transport/checker can bottleneck; no sustained-rate or index-upper-bound claim");
         Files.writeString(report, JSON.toJson(result), StandardOpenOption.CREATE_NEW);

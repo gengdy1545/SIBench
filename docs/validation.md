@@ -35,6 +35,29 @@ rates, and Scan bins describe start keys, not returned rows or I/O. It sends no 
 does not replace preflight, baseline validation or source completeness evidence. Give it an explicit
 heap, time and storage budget.
 
+To calibrate the sender independently of an index backend, `DriverCapacityCheck` records complete
+responses for a transaction-complete prefix of an existing Trace, then serves that immutable fixture
+over the normal gRPC path. It loads the full baseline during recording; bound setup memory, disk and
+time as well as each replay. Run the server and client in separate processes:
+
+```bash
+java -Dsibench.driver.config=config/sibench.yaml -cp build/sibench/test-classes:build/sibench/sibench.jar \
+  org.sibench.adapters.DriverCapacityCheck record TRACE_DIRECTORY FRESH_FIXTURE 100000
+java -cp build/sibench/test-classes:build/sibench/sibench.jar \
+  org.sibench.adapters.DriverCapacityCheck serve FRESH_FIXTURE 50552
+java -Dsibench.driver.config=config/sibench.yaml -cp build/sibench/test-classes:build/sibench/sibench.jar \
+  org.sibench.adapters.DriverCapacityCheck run FRESH_FIXTURE 127.0.0.1:50552 64 FRESH_REPORT.json
+```
+
+The record limit counts semantic records including transaction boundaries and is rounded up to the
+next complete transaction. The optional runtime configuration supplies in-flight, batch and timeout
+settings; the fixture binds those settings while permitting different client counts. Reports count
+actual RPCs, including repeated identical requests, separately from primitive operations. The fixture
+checks whole WriteBatch requests and loads and hashes response files before serving; request handling
+does no fixture file I/O. This finite calibration still includes fixture service, transport, decoding,
+scheduling and response-count checks. It is neither sustained backend throughput nor a universal
+sender ceiling; value/order acceptance remains separate.
+
 ## Service values
 
 All deployed backends share the [data protocol](../proto/index_service.proto), Trace requests and

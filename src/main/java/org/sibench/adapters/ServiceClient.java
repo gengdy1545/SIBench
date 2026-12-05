@@ -41,6 +41,9 @@ abstract class ServiceClient implements ReplayTarget {
     /** The last request reached its local transport. */
     abstract CompletableFuture<Void> localSend();
 
+    /** Group completion can combine large result sets and must stay off transport threads. */
+    final boolean hasReadGroup() { return groupRequest != null; }
+
     @Override
     public final SendHandle sendBatch(long dispatchSequence, List<Operation> operations, List<TraceOperation> stored)
             throws IOException {

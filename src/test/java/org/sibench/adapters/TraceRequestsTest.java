@@ -93,6 +93,29 @@ public class TraceRequestsTest {
     }
 
     @Test
+    public void batchSizeBoundMatchesSerializedMessagesAcrossLengthPrefixes() throws Exception {
+        // Independent wire oracle: cross both nested message lengths at 128 and 16384 bytes,
+        // and exercise omitted scalar fields as well as the larger Locator value representation.
+        for (int keyLength : new int[] {0, 1, 99, 100, 101, 102, 103, 104, 105, 110, 111, 112,
+                113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128,
+                16355, 16356, 16357, 16358, 16359, 16360, 16361, 16362, 16363, 16364, 16365,
+                16366, 16367, 16368, 16369, 16370, 16371, 16372, 16373, 16374, 16375, 16376, 32768}) {
+            var key = ByteString.copyFrom(new byte[keyLength]);
+            for (long timestamp : new long[] {0, 127, 128, Long.MAX_VALUE}) {
+                var put = PutRequest.newBuilder().setKey(key).setTs(timestamp).setValue(IndexEntry.rowId(1)).build();
+                var delete = DeleteRequest.newBuilder().setKey(key).setTs(timestamp).build();
+                var locator = put.toBuilder().setValue(IndexEntry.locator(0, 0)).build();
+                var expectedPut = WriteBatchRequest.newBuilder().addMutations(Mutation.newBuilder().setPut(locator)).build();
+                var expectedDelete = WriteBatchRequest.newBuilder().addMutations(Mutation.newBuilder().setDelete(delete)).build();
+                assertEquals(expectedPut.toByteArray().length,
+                        TraceRequests.writeBatchMemberBytes(null, TraceOperation.newBuilder().setPut(put).build()));
+                assertEquals(expectedDelete.toByteArray().length,
+                        TraceRequests.writeBatchMemberBytes(null, TraceOperation.newBuilder().setDelete(delete).build()));
+            }
+        }
+    }
+
+    @Test
     public void streamedResponsesCheckNativeCountsWithoutAnswerFiles() throws Exception {
         var operation = IndexOperationTrace.search(3, 1, 0,
                 new Range(null, false, null, false, false, 0), 10, 2, 0);

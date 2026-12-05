@@ -13,7 +13,7 @@ import java.util.concurrent.*;
 
 /** Global Trace-order sender: complete write batches, round-robin clients and ACK dependencies. */
 public final class ReplayDispatcher implements AutoCloseable {
-    private record Entry(Operation operation, TraceOperation stored, long arrived, boolean measured) {}
+    private record Entry(Operation operation, TraceOperation stored, long arrived, boolean measured, WriteKey writeKey) {}
     private record WriteKey(int table, int index, IndexKey indexedValue, IndexKey key) {
         static WriteKey of(Operation o) { return new WriteKey(o.table(), o.index(), o.indexedValue(), o.key()); }
     }
@@ -116,6 +116,8 @@ public final class ReplayDispatcher implements AutoCloseable {
     private final BitSet workUnits = new BitSet();
     private final Map<Long, Pending> inFlight = new LinkedHashMap<>();
     private final Map<WriteKey, Pending> writeTails = new HashMap<>();
+    /** Outstanding write RPCs by version, including ungrouped version-zero baseline writes. */
+    private final NavigableMap<Long, Integer> pendingWriteVersions = new TreeMap<>();
     private final NavigableMap<Long, Transaction> unfinishedWrites = new TreeMap<>();
     private final List<Entry> bufferedWrites = new ArrayList<>();
     private final Set<WriteKey> bufferedKeys = new HashSet<>();
@@ -227,7 +229,8 @@ public final class ReplayDispatcher implements AutoCloseable {
         long arrived = System.nanoTime();
         checkSender();
         requireWorkUnit(operation);
-        var entry = new Entry(operation, stored, arrived, admitted++ >= warmup);
+        var entry = new Entry(operation, stored, arrived, admitted++ >= warmup,
+                operation.kind() == IndexOperationTrace.SEARCH ? null : WriteKey.of(operation));
         if (operation.kind() == IndexOperationTrace.SEARCH) {
             flushWrites();
             boolean member = operation.grouped() && operation.expansionPosition() > 0;
@@ -256,10 +259,10 @@ public final class ReplayDispatcher implements AutoCloseable {
                     || first.operation().version() != operation.version()
                     || first.measured() != entry.measured()
                     || bufferedBytes > config.writeBatchBytes() - bytes
-                    || bufferedKeys.contains(WriteKey.of(operation))) flushWrites();
+                    || bufferedKeys.contains(entry.writeKey())) flushWrites();
         }
         bufferedWrites.add(entry);
-        bufferedKeys.add(WriteKey.of(operation));
+        bufferedKeys.add(entry.writeKey());
         bufferedBytes += bytes;
         if (bufferedWrites.size() == config.writeBatchOperations()) flushWrites();
     }
@@ -292,9 +295,7 @@ public final class ReplayDispatcher implements AutoCloseable {
     }
 
     private boolean hasPendingWrites(long readTimestamp) {
-        for (var pending : inFlight.values())
-            if (pending.write && pending.entries.get(0).operation().version() <= readTimestamp) return true;
-        return false;
+        return !pendingWriteVersions.isEmpty() && pendingWriteVersions.firstKey() <= readTimestamp;
     }
 
     private void dispatch(List<Entry> entries, int clientId, int admissionSize, boolean unitHead) throws IOException {
@@ -331,7 +332,10 @@ public final class ReplayDispatcher implements AutoCloseable {
                 inFlightMembers += entries.size();
                 peakInFlight = Math.max(peakInFlight, inFlightMembers);
                 peakCompletionGroups = Math.max(peakCompletionGroups, inFlight.size());
-                if (pending.write) for (var entry : entries) writeTails.put(WriteKey.of(entry.operation()), pending);
+                if (pending.write) {
+                    pendingWriteVersions.merge(entries.get(0).operation().version(), 1, Integer::sum);
+                    for (var entry : entries) writeTails.put(entry.writeKey(), pending);
+                }
                 if (transaction != null) {
                     transaction.pendingOperations += entries.size();
                     if (pending.write) {
@@ -352,8 +356,11 @@ public final class ReplayDispatcher implements AutoCloseable {
                 synchronized (inFlight) {
                     if (inFlight.remove(sequence) == null) return;
                     inFlightMembers -= pending.members();
-                    if (pending.write) for (var entry : pending.entries)
-                        writeTails.remove(WriteKey.of(entry.operation()), pending);
+                    if (pending.write) {
+                        pendingWriteVersions.compute(pending.entries.get(0).operation().version(),
+                                (version, count) -> count == 1 ? null : count - 1);
+                        for (var entry : pending.entries) writeTails.remove(entry.writeKey(), pending);
+                    }
                     if (error != null && !closed) {
                         recordFailure(pending, false);
                         fail(new IOException("Service response failed at dispatch " + sequence + ", client " + clientId, error));
@@ -366,7 +373,8 @@ public final class ReplayDispatcher implements AutoCloseable {
                             if (pending.businessCompleted < 0) pending.businessCompleted = now;
                             completed++; completedOperations += pending.members();
                             lastCompletion = now;
-                            long measuredMembers = pending.entries.stream().filter(Entry::measured).count();
+                            // Writes are cut at warmup; every read RPC has exactly one entry.
+                            long measuredMembers = pending.entries.get(0).measured() ? pending.members() : 0;
                             measuredCompleted += measuredMembers;
                             if (measuredMembers != 0) {
                                 measuredLastCompletion = now;
@@ -493,7 +501,7 @@ public final class ReplayDispatcher implements AutoCloseable {
         if (localSend != null) localSend.cancel(false);
         synchronized (inFlight) {
             for (var pending : List.copyOf(inFlight.values())) pending.response.cancel(false);
-            inFlight.clear(); writeTails.clear(); unfinishedWrites.clear();
+            inFlight.clear(); writeTails.clear(); pendingWriteVersions.clear(); unfinishedWrites.clear();
             bufferedWrites.clear(); bufferedKeys.clear(); inFlightMembers = 0;
             inFlight.notifyAll();
         }

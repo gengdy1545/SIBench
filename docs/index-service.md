@@ -73,6 +73,24 @@ One global sender preserves Trace order across all clients. A sending unit is a 
 ordinary read, or ReadGroup. Units route round-robin; a transaction can span clients and each client
 can hold multiple RPCs in flight. Work-unit IDs retain provenance and do not select clients. Local
 transport acceptance precedes the next send; service arrival, execution and completion may reorder.
+Logical clients share persistent gRPC channels, assigned by client ID modulo the JVM's available
+processor count. Channels are opened lazily and retained across baseline and workload; closing one
+logical client cancels only its calls. The session owns channel shutdown. Client count still controls
+logical routing and coverage, independently of the smaller transport pool.
+
+Replay decodes ahead on one reader thread while the sender waits for ACKs. The handoff holds at
+most two queued chunks, plus the chunks being produced and consumed. Each chunk targets at most
+256 records/semantic members (including private writes) and 1 MiB of encoded bytes plus a per-member
+allowance. An indivisible larger record travels alone under the Trace's existing bounds; these
+targets are not a JVM heap limit. Decoding retains integrity checks and transaction/group boundaries.
+Input errors reach the sender in order; cancellation joins the reader before replay exits. Elapsed
+throughput includes reader startup and shutdown.
+
+Ordinary unary response callbacks validate/count results and release dependencies directly on the
+gRPC callback thread. Scan delivery and ReadGroup processing use a shared executor sized to the JVM's
+available processors, keeping potentially large result processing off transport threads. Every
+response still checks the deployment description. Client shutdown cancels calls and drains channels
+before retiring this executor.
 
 The same rules apply to every backend:
 
@@ -132,6 +150,7 @@ values, workload completion nor maintenance drain.
 | `private_context_reads`, `private_context_entries` | Read members carrying private contexts, and their entries. |
 | `dependency_wait_seconds` | Waiting for write ACKs required by snapshot reads or later writes to the same key. |
 | `search_latency_including_replay_waits` | Dispatcher arrival to response, including dependencies and admission waits. `search_latency` excludes these waits. |
+| `transport` | Phase-level opened channel count, channel/response-worker limits and callback execution policy. |
 
 Scan flow control emits chunks of at most 16,384 values or about 1 MiB. A larger value may travel
 alone within the 32 MiB message bound; oversized payloads fail.
