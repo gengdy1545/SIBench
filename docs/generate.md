@@ -6,10 +6,29 @@ index Trace for reuse across services. Build the selected engines and clients fi
 
 ## Configure and run
 
-The public benchmark profiles use 87,060,000 baseline rows. Native capture targets at least
-10,000,000 exported workload requests per Trace; Pixels request controls belong to the runtime
-configuration. For a short run, create a separate benchmark configuration with smaller inputs and
-fresh output paths. The repository supplies no Trace artifacts and disables generation by default.
+The default benchmark selection and `inspect-scale` cover HyBench SF10 and Sysbench with
+100,000,000 rows. Both benchmark profiles target at least 100,000,000 native workload requests.
+The Pixels runtime exports complete CDC input and requires at least 100,000,000 actual workload
+index operations, excluding baseline and transaction markers. HyBench includes both TP and XP;
+the minimum is their combined total. Complete transactions may exceed the minimum.
+
+| Dataset | Source scale | Initial rows | Minimum workload index operations |
+| --- | --- | ---: | ---: |
+| HyBench default | `native.sf: 10x` | 87,060,000 | 100,000,000 |
+| Sysbench default | `native.tables: 10`, `native.table-size: 10000000` | 100,000,000 | 100,000,000 |
+| HyBench large | `native.sf: 100x` | 870,600,000 | 100,000,000 |
+| Sysbench large | `native.tables: 10`, `native.table-size: 100000000` | 1,000,000,000 | 100,000,000 |
+
+Keep one public profile per benchmark. For each large dataset, copy its profile and runtime
+configuration into the run's results directory, point the selected entry to the copied profile,
+change the scale above, select only that benchmark, and assign fresh input, Trace and COS paths.
+Keep the same request minimum for both scales. YCSB
+and Sysbench's SELECT-enabled native workload remain available through explicit selection.
+
+At 50,000 workload operations per second, 100,000,000 operations take 2,000 seconds (33 minutes
+20 seconds). This is a duration estimate, not a replay rate limit or a measured service guarantee.
+For short checks, use separate small configurations with explicit request controls and timeouts.
+The repository supplies no Trace artifacts; generation requires an explicit command.
 
 | Configuration | Owns |
 | --- | --- |
@@ -70,16 +89,16 @@ effective settings accompany each run.
 
 ```yaml
 benchmarks:
-  ycsb-a:
-    config: config/benchmark/ycsb.yaml
-    engine: rocksdb
-    workloads: [workloada]
+  sysbench-no-selects:
+    config: config/benchmark/sysbench.yaml
+    engine: postgres
+    workloads: [oltp_read_write_no_selects]
     trace:
       generate: true
-      directory: results/traces/ycsb-a
+      directory: results/traces/sysbench-no-selects
       upload:
         enabled: true
-        path: s3://YOUR-BUCKET/sibench/traces/ycsb-a/
+        path: s3://YOUR-BUCKET/sibench/traces/sysbench-no-selects/
 ```
 
 Analysis and replay use the same entry's local directory and never generate or download inputs
@@ -98,10 +117,10 @@ Trace, CSV, CDC and Pixels baseline artifacts share these commands:
 
 ```bash
 java -jar build/sibench/sibench.jar publish-input config/sibench.yaml \
-  s3://YOUR-BUCKET/sibench/inputs/ycsb-a results/traces/ycsb-a
+  s3://YOUR-BUCKET/sibench/inputs/sysbench-no-selects results/traces/sysbench-no-selects
 java -jar build/sibench/sibench.jar fetch-input config/sibench.yaml \
-  s3://YOUR-BUCKET/sibench/inputs/ycsb-a INVENTORY_SHA256 results/traces/ycsb-a
-java -jar build/sibench/sibench.jar check-replay config/sibench.yaml ycsb-a
+  s3://YOUR-BUCKET/sibench/inputs/sysbench-no-selects INVENTORY_SHA256 results/traces/sysbench-no-selects
+java -jar build/sibench/sibench.jar check-replay config/sibench.yaml sysbench-no-selects
 ```
 
 Use a fresh destination on the receiving host. `INVENTORY_SHA256` is the returned `manifest_sha256`,

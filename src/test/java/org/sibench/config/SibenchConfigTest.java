@@ -81,16 +81,12 @@ public class SibenchConfigTest {
         Path root = Path.of("").toAbsolutePath();
         var document = SibenchConfig.read(root.resolve("config/sibench.yaml"));
         var selected = BenchmarkSelection.read(root, document);
-        assertEquals(java.util.List.of("hybench-tp-xp", "sysbench-read-write", "sysbench-no-selects",
-                "ycsb-a", "ycsb-b", "ycsb-c", "ycsb-d", "ycsb-e", "ycsb-f"),
+        assertEquals(java.util.List.of("hybench-tp-xp", "sysbench-no-selects"),
                 selected.stream().map(BenchmarkSelection::name).toList());
         assertTrue(selected.stream().noneMatch(BenchmarkSelection::generate));
         assertTrue(selected.stream().allMatch(s -> s.upload() == null));
-        assertTrue(selected.stream().allMatch(s -> s.engine() ==
-                (s.benchmark().equals("ycsb") ? Engine.ROCKSDB : Engine.POSTGRES)));
-        assertEquals(java.util.List.of(java.util.List.of("tp","xp"), java.util.List.of("oltp_read_write"),
-                java.util.List.of("oltp_read_write_no_selects"), java.util.List.of("workloada"), java.util.List.of("workloadb"),
-                java.util.List.of("workloadc"), java.util.List.of("workloadd"), java.util.List.of("workloade"), java.util.List.of("workloadf")),
+        assertTrue(selected.stream().allMatch(s -> s.engine() == Engine.POSTGRES));
+        assertEquals(java.util.List.of(java.util.List.of("tp","xp"), java.util.List.of("oltp_read_write_no_selects")),
                 selected.stream().map(BenchmarkSelection::workloads).toList());
         for (var selection : selected)
             assertEquals(root.resolve("results/traces").resolve(selection.name()), selection.directory());
@@ -148,6 +144,16 @@ public class SibenchConfigTest {
         var source=SibenchConfig.cdcSource(root,runtime);
         assertEquals("2",ConfigValues.object(source,"sink_properties").get("sink.proto.maxRecords"));
         assertFalse(source.containsKey("data_storage"));
+        settings.put("source", Map.of("settings", Map.of("shared_buffers", "64MB"),
+                "input_directory", root.resolve("remote-input").toString()));
+        Files.writeString(root.resolve("pixels.yaml"),new Yaml().dump(settings));
+        assertEquals(root.resolve("remote-input").toString(),
+                ConfigValues.object(SibenchConfig.cdcSource(root,runtime), "source").get("input_directory"));
+        for (String invalid : java.util.List.of("relative/input", "/", "/some/../input", "")) {
+            settings.put("source", Map.of("settings", Map.of(), "input_directory", invalid));
+            Files.writeString(root.resolve("pixels.yaml"),new Yaml().dump(settings));
+            assertThrows(IllegalArgumentException.class, () -> SibenchConfig.cdcSource(root,runtime));
+        }
         settings.put("source",Map.of("settings",Map.of("wal_level","minimal")));
         Files.writeString(root.resolve("pixels.yaml"),new Yaml().dump(settings));
         assertThrows(IllegalArgumentException.class,()->SibenchConfig.cdcSource(root,runtime));

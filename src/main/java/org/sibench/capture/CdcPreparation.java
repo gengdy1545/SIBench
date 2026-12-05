@@ -27,7 +27,7 @@ public final class CdcPreparation {
     private CdcPreparation() {}
 
     public static Map<String, Object> run(Path root, Path configuration, Path csvDirectory) throws Exception {
-        // PostgreSQL COPY reads the table CSVs itself; publication hashes the materialized copies afterwards.
+        // HyBench COPY reads retained CSVs; publication hashes those inputs and Sysbench's exported CSVs.
         var plan = plan(root, configuration);
         boolean sysbench = plan.inputs().get(0).selection().benchmark().equals("sysbench");
         require(sysbench == (csvDirectory == null), sysbench
@@ -48,7 +48,20 @@ public final class CdcPreparation {
         var plan = Generation.inputs(root, runtime, List.of(selection),
                 Map.of(Engine.PIXELS, new Generation.NativeBuild(build, PixelsBuild.verifySource(root, build), settings)), null);
         requireWorkload(plan.inputs().get(0));
+        inputDirectory(plan.inputs().get(0).output(), settings);
+        require(!object(settings, "source").containsKey("input_directory")
+                        || plan.inputs().get(0).selection().benchmark().equals("sysbench"),
+                "Separate CDC input_directory currently requires Sysbench");
         return plan;
+    }
+
+    /** Working state remains local; a separate fresh input directory may use another filesystem. */
+    static Path inputDirectory(Path working, Map<String, Object> settings) throws IOException {
+        var source = object(settings, "source");
+        if (!source.containsKey("input_directory")) return working;
+        Path output = Generation.freshDirectory(Path.of(string(source, "input_directory")));
+        InputFiles.requireSeparate(output, working);
+        return output;
     }
 
     static void requireWorkload(Generation.Input input) {
@@ -64,17 +77,19 @@ public final class CdcPreparation {
         var build = plan.engines().get(Engine.PIXELS);
         boolean sysbench = input.selection().benchmark().equals("sysbench");
         if (!sysbench) HybenchInputs.requireCompatible(csv, input);
-        Path output = input.output();
+        Path working = input.output(), output = inputDirectory(working, build.settings());
         if (csv != null) InputFiles.requireSeparate(output, csv.directory());
+        Files.createDirectories(working.getParent());
+        Files.createDirectory(working);
         Files.createDirectories(output.getParent());
-        Files.createDirectory(output);
+        if (!output.equals(working)) Files.createDirectory(output);
         if (csv != null) CsvInput.materialize(csv, output);
         long started = System.nanoTime();
         var timings = new LinkedHashMap<String, Double>();
         var settings = new LinkedHashMap<>(org.sibench.config.SibenchConfig.postgresSettings(
                 object(object(build.settings(), "source"), "settings")));
         settings.putAll(Map.of("wal_level", "logical", "max_wal_senders", "4", "max_replication_slots", "4"));
-        try (var database = PostgresDatabase.create(build.directory().resolve("postgres/runtime"), output.resolve("database"), settings)) {
+        try (var database = PostgresDatabase.create(build.directory().resolve("postgres/runtime"), working.resolve("database"), settings)) {
             var cleanup = new Thread(() -> {
                 try { database.close(); }
                 catch (Exception ignored) { /* Failed preparation retains source diagnostics. */ }
@@ -87,11 +102,17 @@ public final class CdcPreparation {
                 String url = "jdbc:postgresql://127.0.0.1:" + database.port() + "/postgres?user=sibench&ApplicationName=sibench:hybench";
                 Path spec = output.resolve("pixels-schema.tsv");
                 if (sysbench) {
-                    PostgresSysbench.cdc(plan, input, database, output.resolve("load"), true, () -> {});
+                    PostgresSysbench.cdc(plan, input, database, working.resolve("load"), true, () -> {});
                     try (var connection = database.connect("baseline-export")) {
                         csv = SysbenchInputs.export(output.resolve("baseline-input"), input, connection);
                     }
-                    CsvInput.materialize(csv, output);
+                    // The CDC manifest references these nested CSVs directly. Only small descriptors
+                    // are copied, so remote filesystems need neither hard links nor a second CSV set.
+                    for (String field : List.of("schema", "source_ddl")) {
+                        var descriptor = csv.manifest().getAsJsonObject(field);
+                        Files.copy(InputFiles.verified(csv.directory(), descriptor),
+                                output.resolve(descriptor.get("path").getAsString()));
+                    }
                 }
                 try (var connection = database.connect("load")) {
                     if (!sysbench) Generation.requireRows(input.baselineRows(), Hybench.load(connection, input.source().source(),
@@ -100,12 +121,13 @@ public final class CdcPreparation {
                 }
                 timings.put("baseline_preparation_seconds", seconds(started));
                 createSlot(database, input.source());
-                try (var capture = CdcCapture.start(build.directory(), build.settings(), output.resolve("sink"), spec, database.port())) {
+                try (var capture = CdcCapture.start(build.directory(), build.settings(), working.resolve("sink"),
+                        spec, database.port(), output.resolve("cdc"))) {
                     awaitSlot(database, capture.process(), capture::check);
                     var stages = new LinkedHashMap<String, Object>();
                     int markerNumber = 0;
                     for (String workload : input.selection().workloads()) {
-                        Path stage = Files.createDirectory(output.resolve(workload));
+                        Path stage = Files.createDirectory(working.resolve(workload));
                         var before = capture.counts();
                         long workloadStart = System.nanoTime();
                         if (sysbench) PostgresSysbench.cdc(plan, input, database, stage, false, capture::check);
@@ -125,6 +147,7 @@ public final class CdcPreparation {
                                 "Sysbench captured transaction count differs from completed source events");
                     }
                     database.close();
+                    if (!working.equals(output)) CdcInput.awaitClosedFileSizes(output, DRAIN);
                     var evidence = new LinkedHashMap<String, Object>();
                     evidence.put("engine", build.identity());
                     evidence.put("client", input.buildIdentity());

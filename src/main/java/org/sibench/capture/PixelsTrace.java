@@ -144,6 +144,8 @@ final class PixelsTrace implements AutoCloseable {
         }
         version++;
         units.lines().write("{\"work_unit_id\":" + version + ",\"source_event\":" + (sourceEvent + 1) + "}\n");
+        // An applied transaction without index facts still owns a distinct source origin.
+        if (facts.isEmpty()) sourceEvent++;
         workload.accept(transaction(0, TRANSACTION_BEGIN, version, version, 0));
         var written = new HashSet<Map.Entry<Integer, IndexKey>>();
         // Retina resolves a key before changing it; a miss must precede an insert and a hit an update or delete.

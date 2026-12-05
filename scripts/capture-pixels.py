@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""Run a bounded Pixels capture pipeline from a per-run budget.json; persist every stage result."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import time
+import traceback
+from typing import NamedTuple
+
+
+def write(path, value):
+    temporary = path.with_suffix(path.suffix + '.tmp')
+    temporary.write_text(json.dumps(value, indent=2) + '\n')
+    os.replace(str(temporary), str(path))
+
+
+class ProcessInfo(NamedTuple):
+    parent: int
+    group: int
+    state: str
+    rss: int
+    cpu_ticks: int
+
+
+def process_table():
+    processes = {}
+    for directory in Path('/proc').iterdir():
+        if not directory.name.isdigit():
+            continue
+        try:
+            fields = (directory / 'stat').read_text().rsplit(')', 1)[1].split()
+            rss = int((directory / 'statm').read_text().split()[1]) * os.sysconf('SC_PAGE_SIZE')
+            processes[int(directory.name)] = ProcessInfo(
+                int(fields[1]), int(fields[2]), fields[0], rss, int(fields[11]) + int(fields[12]))
+        except (OSError, ValueError, IndexError):
+            pass
+    return processes
+
+
+class Supervisor:
+    STOP_GRACE_SECONDS = 60
+    KILL_WAIT_SECONDS = 10
+
+    def __init__(self, directory):
+        self.directory = directory.resolve()
+        if any((self.directory / name).exists() for name in ('started.json', 'status.json', 'failure.txt')):
+            raise FileExistsError('Supervisor evidence already exists; use a fresh run directory')
+        self.budget = json.loads((self.directory / 'budget.json').read_text())
+        self.root = Path(self.budget.get('worktree', str(self.directory / 'worktree'))).resolve()
+        self.benchmark = self.budget['benchmark']
+        self.last_input_check = 0.0
+        self.last_input_bytes = 0
+        self.started = time.time()
+        self.deadline = time.monotonic() + self.budget['total_timeout_seconds']
+        self.active = {}
+        self.completed = {}
+        self.source_started = False
+        self.interrupted = False
+        self.current_phase = 'starting'
+        self.java = ['java', '-Xmx' + self.budget['controller_heap'],
+                     '-XX:ActiveProcessorCount=' + str(self.budget['cpu_affinity_count']),
+                     '-jar', str(self.root / 'build/sibench/sibench.jar')]
+        self.config = str(self.root / self.budget.get('config', 'run-config/runtime.json'))
+        self.cdc = self.budget.get('cdc_directory', 'results/capture/sysbench-cdc')
+        self.csv = self.budget.get('csv_directory', self.cdc + '/baseline-input')
+        self.baseline = self.budget.get('baseline_directory', 'results/inputs/sysbench-pixels')
+        self.experiment = self.budget.get('experiment_directory', 'results/pixels/sysbench')
+        self.trace = self.experiment + '/trace'
+        self.data = (self.root / self.budget['working_directory'] / 'database/data').resolve()
+
+    def status(self, state='running', **extra):
+        write(self.directory / 'status.json', dict(status=state, stage=self.current_phase,
+              supervisor_pid=os.getpid(), started_epoch=self.started, updated_epoch=time.time(),
+              active={name: job['process'].pid for name, job in self.active.items()},
+              completed=self.completed, **extra))
+
+    def stop_signal(self, signum, frame):
+        self.interrupted = True
+
+    def postgres_pid(self):
+        try:
+            pid = int((self.data / 'postmaster.pid').read_text().splitlines()[0])
+            args = Path('/proc/{}/cmdline'.format(pid)).read_bytes().split(b'\0')
+            return pid if str(self.data).encode() in args else None
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def resources(self):
+        processes = process_table()
+        groups = {job['process'].pid for job in self.active.values()}
+        selected = {pid for pid, info in processes.items() if info.group in groups}
+        pg = self.postgres_pid()
+        if pg:
+            selected.add(pg)
+        while True:
+            previous = len(selected)
+            selected.update(pid for pid, info in processes.items() if info.parent in selected)
+            if len(selected) == previous:
+                break
+        memory_files = [Path('/sys/fs/cgroup/memory/memory.usage_in_bytes'), Path('/sys/fs/cgroup/memory.current')]
+        cgroup_memory = next((int(path.read_text()) for path in memory_files if path.exists()), None)
+        return dict(epoch=time.time(), stage=self.current_phase,
+                    disk_free_bytes=shutil.disk_usage(str(self.root)).free,
+                    process_rss_bytes=sum(processes[p].rss for p in selected if p in processes),
+                    cpu_ticks=sum(processes[p].cpu_ticks for p in selected if p in processes),
+                    process_count=len(selected), postgres_pid=pg,
+                    cgroup_memory_bytes=cgroup_memory,
+                    guarded_free_bytes={p: shutil.disk_usage(p).free for p in self.budget.get('space_guards', {})})
+
+    def start(self, name, arguments):
+        if name == 'cdc' and self.postgres_pid():
+            raise RuntimeError('Source PostgreSQL is already running; refusing to adopt it')
+        directory = self.directory / 'stages' / name
+        directory.mkdir(parents=True)
+        command = self.java + arguments
+        write(directory / 'command.json', dict(command=command, cwd=str(self.root),
+              timeout_seconds=self.budget['stage_timeouts_seconds'][name], started_epoch=time.time()))
+        output = (directory / 'stdout.json').open('w')
+        errors = (directory / 'stderr.log').open('w')
+        try:
+            process = subprocess.Popen(command, cwd=str(self.root), stdout=output, stderr=errors,
+                                       stdin=subprocess.DEVNULL, start_new_session=True)
+        finally:
+            output.close()
+            errors.close()
+        self.active[name] = dict(process=process, started=time.monotonic(), directory=directory)
+        self.source_started |= name == 'cdc'
+        self.status()
+
+    def tick(self):
+        if self.interrupted:
+            raise RuntimeError('Supervisor received a stop signal')
+        if time.monotonic() >= self.deadline:
+            raise RuntimeError('Overall {}-second deadline exceeded'.format(self.budget['total_timeout_seconds']))
+        sample = self.resources()
+        if self.budget.get('maximum_input_bytes') and time.monotonic() - self.last_input_check >= 60:
+            directory = self.root / self.cdc
+            if directory.exists():
+                measured = subprocess.run(['du', '-sb', str(directory)], stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, universal_newlines=True, timeout=15)
+                if measured.returncode != 0:
+                    raise RuntimeError('Cannot account for remote input size: ' + measured.stderr)
+                self.last_input_bytes = int(measured.stdout.split()[0])
+            self.last_input_check = time.monotonic()
+        sample['input_bytes'] = self.last_input_bytes
+        with (self.directory / 'resources.jsonl').open('a') as output:
+            output.write(json.dumps(sample) + '\n')
+        if sample['disk_free_bytes'] < self.budget['minimum_free_disk_bytes']:
+            raise RuntimeError('Local free disk is below the configured reserve')
+        for path, minimum in self.budget.get('space_guards', {}).items():
+            if sample['guarded_free_bytes'][path] < minimum:
+                raise RuntimeError('Free space is below the reserve at ' + path)
+        if self.budget.get('maximum_input_bytes') and self.last_input_bytes > self.budget['maximum_input_bytes']:
+            raise RuntimeError('Remote input exceeds its explicit byte budget')
+        if sample['process_rss_bytes'] > self.budget['maximum_process_rss_bytes']:
+            raise RuntimeError('Owned process RSS exceeds the configured budget')
+        for name, job in list(self.active.items()):
+            process = job['process']
+            code = process.poll()
+            elapsed = time.monotonic() - job['started']
+            if code is None and elapsed > self.budget['stage_timeouts_seconds'][name]:
+                if not name.startswith('publish-'):
+                    raise RuntimeError('{} exceeded its stage deadline'.format(name))
+                self.stop_jobs([name], 'Publication deadline exceeded; source capture remains independent')
+            elif code is not None:
+                if code != 0 and not name.startswith('publish-'):
+                    raise RuntimeError('{} failed with exit {}'.format(name, code))
+                # A leader's exit does not establish that its process group has stopped.
+                reason = 'Stage exited with live descendants' if self.live_jobs({name: job}) else None
+                if reason and not name.startswith('publish-'):
+                    raise RuntimeError('{}: {}'.format(name, reason))
+                self.stop_jobs([name], reason)
+        self.status()
+
+    def wait(self, name):
+        while name in self.active:
+            self.tick()
+            if name in self.active:
+                time.sleep(self.budget.get('poll_seconds', 10))
+
+    @staticmethod
+    def signal_groups(jobs, signum):
+        for job in jobs.values():
+            try:
+                os.killpg(job['process'].pid, signum)
+            except ProcessLookupError:
+                pass
+
+    @staticmethod
+    def live_jobs(jobs):
+        for job in jobs.values():
+            job['process'].poll()  # Reap leaders; orphaned zombies have already exited.
+        groups = {info.group for info in process_table().values() if info.state not in {'Z', 'X'}}
+        return {name: job for name, job in jobs.items()
+                if job['process'].returncode is None or job['process'].pid in groups}
+
+    def wait_groups(self, jobs, seconds):
+        deadline = time.monotonic() + seconds
+        while True:
+            remaining = self.live_jobs(jobs)
+            if not remaining or time.monotonic() >= deadline:
+                return remaining
+            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+
+    def stop_jobs(self, names, reason):
+        jobs = {name: self.active[name] for name in names}
+        self.signal_groups(jobs, signal.SIGTERM)
+        remaining = self.wait_groups(jobs, self.STOP_GRACE_SECONDS)
+        self.signal_groups(remaining, signal.SIGKILL)
+        remaining = self.wait_groups(remaining, self.KILL_WAIT_SECONDS)
+        for name, job in jobs.items():
+            result = dict(returncode=job['process'].poll(), seconds=time.monotonic() - job['started'],
+                          finished_epoch=time.time(), stop_reason=reason, group_stopped=name not in remaining)
+            write(job['directory'] / 'result.json', result)
+            if name not in remaining:
+                self.completed[name] = result
+                del self.active[name]
+        if remaining:
+            raise RuntimeError('Process groups did not stop: ' + ', '.join(remaining))
+
+    def halt(self):
+        errors = []
+        try:
+            self.stop_jobs(list(self.active), 'Supervisor stopped after failure')
+        except Exception as error:
+            errors.append(str(error))
+        # PostgreSQL detaches from the capture group. Give the JVM its shutdown grace first,
+        # then use that database process's own runtime if it survived the controller.
+        pid = self.postgres_pid() if self.source_started else None
+        if pid:
+            try:
+                executable = Path('/proc/{}/exe'.format(pid)).resolve(strict=True)
+                if executable.name != 'postgres':
+                    raise RuntimeError('Source PID is not PostgreSQL; refusing to stop it')
+                command = [str(executable.with_name('pg_ctl')), '-D', str(self.data), '-m', 'fast', '-t', '60', 'stop']
+                with (self.directory / 'postgres-stop.log').open('a') as log:
+                    subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=70, check=True)
+                if self.postgres_pid():
+                    raise RuntimeError('Source PostgreSQL remains running after pg_ctl stop')
+            except Exception as error:
+                errors.append(str(error))
+        return errors
+
+    def execute(self, name, arguments):
+        self.current_phase = name
+        self.start(name, arguments)
+        self.wait(name)
+
+    def publication(self, name, directory, uri):
+        self.start(name, ['publish-input', self.config, uri, directory])
+
+    def run(self):
+        try:
+            os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:self.budget['cpu_affinity_count']])
+            write(self.directory / 'started.json', dict(pid=os.getpid(), started_epoch=self.started,
+                  cpu_affinity=sorted(os.sched_getaffinity(0)), budget=self.budget))
+            if self.benchmark == 'hybench':
+                if not (self.root / self.csv / 'manifest.json').exists():
+                    self.execute('csv', ['prepare-csv', self.config, self.csv])
+                self.execute('check-csv', ['check-csv-input', self.csv])
+                self.publication('publish-csv', self.csv, self.budget['cos_uri'])
+                self.execute('cdc', ['prepare-cdc', self.config, self.csv])
+            else:
+                self.execute('cdc', ['prepare-cdc', self.config])
+                self.execute('check-csv', ['check-csv-input', self.csv])
+            self.execute('check-cdc', ['check-cdc-input', self.cdc])
+            document = json.loads((self.root / self.cdc / 'manifest.json').read_text())
+            expected_rows = self.budget['initial_rows']
+            if sum(document['baseline_rows'].values()) != expected_rows:
+                raise RuntimeError('Source baseline row count differs from the run budget')
+            expected_workloads = ['tp', 'xp'] if self.benchmark == 'hybench' else ['oltp_read_write_no_selects']
+            if document['source_evidence']['workloads'] != expected_workloads:
+                raise RuntimeError('Unexpected source workload selection')
+            if self.benchmark == 'hybench':
+                if document['counts']['markers'] != 2:
+                    raise RuntimeError('Both HyBench stages must have complete end markers')
+                for phase in expected_workloads:
+                    if document['source_evidence']['stages'][phase]['phase_counts']['businessChanges'] <= 0:
+                        raise RuntimeError('HyBench phase has no business changes: ' + phase)
+            elif document['counts']['markers'] != 1 or document['counts']['transactions'] != self.budget['source_events'] + 1:
+                raise RuntimeError('Source transaction count or end marker differs from the run budget')
+            write(self.directory / 'capture-acceptance.json', dict(status='passed', baseline_rows=expected_rows,
+                  counts=document['counts'], scope='Validated original CSV and complete source CDC input'))
+            if self.benchmark != 'hybench':
+                self.publication('publish-csv', self.csv, self.budget['cos_uri'])
+            self.execute('baseline', ['prepare-pixels-baseline', self.config, self.csv, self.baseline])
+            self.execute('check-baseline', ['check-pixels-baseline', self.baseline])
+            self.wait('publish-csv')
+            self.publication('publish-cdc', self.cdc, self.budget['cos_uri'])
+            self.execute('trace', ['pixels-experiment', self.config, self.cdc, self.baseline, self.experiment])
+            self.execute('check-replay', ['check-replay', self.config, self.budget['selection']])
+            manifest = json.loads((self.root / self.trace / 'manifest.json').read_text())
+            if manifest['baseline_rows'] != expected_rows or manifest['baseline_operations'] != expected_rows:
+                raise RuntimeError('Trace baseline differs from the run budget')
+            if manifest['workload_operations'] < self.budget['workload_requests']:
+                raise RuntimeError('Trace has fewer actual workload operations than requested')
+            result = json.loads((self.root / self.experiment / 'result.json').read_text())
+            if result['status'] != 'complete' or result['selected_input'] != document['counts']:
+                raise RuntimeError('Pixels did not apply the complete sealed CDC input')
+            write(self.directory / 'trace-acceptance.json', dict(status='passed', baseline_rows=expected_rows,
+                  workload_operations=manifest['workload_operations'], selected_input=result['selected_input'],
+                  check_replay=self.completed['check-replay'], scope='Complete Pixels Trace and replay-input validation; no Index Service performance test'))
+            self.wait('publish-cdc')
+            self.current_phase = 'publish-baseline'
+            self.publication('publish-baseline', self.baseline, self.budget['cos_uri'])
+            self.wait('publish-baseline')
+            self.current_phase = 'publish-trace'
+            self.publication('publish-trace', self.trace, self.budget['cos_trace'])
+            self.wait('publish-trace')
+            receipts = {}
+            failures = []
+            for name in ['publish-csv', 'publish-cdc', 'publish-baseline', 'publish-trace']:
+                if self.completed[name]['returncode'] == 0 and self.completed[name]['stop_reason'] is None:
+                    receipts[name] = json.loads((self.directory / 'stages' / name / 'stdout.json').read_text())
+                else:
+                    failures.append(name)
+            write(self.directory / 'publication.json', dict(receipts=receipts, failures=failures, local_inputs_retained=True))
+            self.current_phase = 'complete'
+            self.status('complete' if not failures else 'trace_complete_backup_failed', finished_epoch=time.time())
+        except BaseException as error:
+            (self.directory / 'failure.txt').write_text(traceback.format_exc())
+            cleanup_errors = self.halt()
+            self.status('failed', error=str(error), cleanup_errors=cleanup_errors, finished_epoch=time.time())
+            raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('run_directory', type=Path, help='Directory containing budget.json and stage evidence')
+    args = parser.parse_args()
+    with (args.run_directory / 'supervisor.lock').open('a') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        supervisor = Supervisor(args.run_directory)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        for signum in [signal.SIGTERM, signal.SIGINT]:
+            signal.signal(signum, supervisor.stop_signal)
+        supervisor.run()
+
+
+if __name__ == '__main__':
+    main()

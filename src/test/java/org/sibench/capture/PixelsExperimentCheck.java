@@ -131,6 +131,8 @@ public class PixelsExperimentCheck {
         var experiment = org.sibench.config.ConfigValues.object(org.sibench.config.SibenchConfig.read(java.nio.file.Path.of("config/sibench.yaml")), "pixels_experiment");
         experiment.putAll(Map.of("trace", trace, "updates", updates, "max_transactions", prefix));
         experiment.put("workload_requests", requests);
+        experiment.put("minimum_workload_requests", 0);
+        experiment.put("timeout_seconds", 600);
         experiment.put("max_in_flight_transactions", 1);
         Path sql = Files.createDirectory(directory.resolve("sql"));
         if (queries) {

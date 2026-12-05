@@ -50,6 +50,40 @@ public class PixelsTraceTest {
         }
     }
 
+    @Test public void emptyAppliedTransactionsKeepDistinctSourceEventsAndVersions() throws Exception {
+        Path directory = temporary.newFolder().toPath().resolve("trace");
+        var source = SourceSchema.of("sysbench", Path.of("benchmark/sysbench"), Map.of("tables", 1L));
+        try (var trace = new PixelsTrace(directory, source)) {
+            trace.register(Map.of(TABLE, new PixelsTrace.Table("sbtest1", 1, INDEX, "int")));
+            trace.fact(fact(PixelsTrace.PUT, 3, 1, 100));
+            trace.finishBaseline(Map.of("sbtest1", 1L));
+            for (long timestamp : List.of(10L, 11L, 12L, 13L)) {
+                trace.begin(timestamp);
+                if (timestamp == 12) {
+                    trace.fact(fact(PixelsTrace.LOOKUP, timestamp, 1, 100));
+                    trace.fact(fact(PixelsTrace.UPDATE, timestamp, 1, 101));
+                }
+                trace.commit(timestamp);
+                trace.covered(trace.committedSnapshot());
+            }
+            trace.finish();
+            var manifest = new java.util.LinkedHashMap<>(trace.publish(Map.of(), 2));
+            manifest.put("trace_directory", directory.toString());
+            assertEquals(4L, manifest.get("source_work_units"));
+            assertEquals(4L, manifest.get("committed_transactions"));
+            assertEquals(2L, manifest.get("workload_operations"));
+            var catalog = WorkUnits.read(directory);
+            assertArrayEquals(new long[] {1, 2, 3, 5},
+                    java.util.stream.LongStream.rangeClosed(1, 4).map(catalog::firstEvent).toArray());
+            var requests = workload(manifest).stream().filter(o -> o.kind() == SEARCH || isMutation(o)).toList();
+            assertEquals(List.of(3L, 4L), requests.stream().map(Operation::sourceEvent).toList());
+            assertEquals(List.of(3L, 3L), requests.stream().map(Operation::workUnitId).toList());
+            assertEquals("passed", org.sibench.replay.ReferenceReplay.run(directory,
+                    new org.sibench.replay.ReplayConfig(false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                    directory.resolve("reference.json")).get("status"));
+        }
+    }
+
     @Test public void minimumCountsOnlyExportedRequestsAndGatesPublicationWithoutTruncating() throws Exception {
         for (long minimum : new long[] {1, 3, 4}) {
             Path parent = temporary.newFolder().toPath(), directory = parent.resolve("trace");

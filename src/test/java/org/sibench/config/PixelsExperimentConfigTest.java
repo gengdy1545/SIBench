@@ -6,8 +6,21 @@ import java.util.*;
 import org.junit.Test;
 
 public class PixelsExperimentConfigTest {
-    @Test public void pixelsRequestBudgetIsIndependentAndRequiresUpdatesAndTrace() throws Exception {
+    @Test public void experimentTimeoutRejectsInvalidValuesAndLeavesTrinoBoundedSeparately() throws Exception {
+        for (Object invalid : List.of(0, -1, 259201, Long.MAX_VALUE, 1.5, "172800", true)) {
+            var settings = published();
+            settings.put("timeout_seconds", invalid);
+            assertThrows(IllegalArgumentException.class, () -> PixelsExperimentConfig.settings(Map.of("pixels_experiment", settings)));
+        }
         var settings = published();
+        var trino = object(settings, "trino");
+        trino.put("timeout_seconds", 86401);
+        settings.put("trino", trino);
+        assertThrows(IllegalArgumentException.class, () -> PixelsExperimentConfig.settings(Map.of("pixels_experiment", settings)));
+    }
+
+    @Test public void pixelsRequestBudgetIsIndependentAndRequiresUpdatesAndTrace() throws Exception {
+        var settings = unbudgeted();
         settings.remove("workload_requests");
         settings.remove("max_in_flight_transactions");
         var disabled = PixelsExperimentConfig.settings(Map.of("pixels_experiment", settings));
@@ -36,8 +49,24 @@ public class PixelsExperimentConfigTest {
         return object(SibenchConfig.read(java.nio.file.Path.of("config/sibench.yaml")), "pixels_experiment");
     }
 
-    @Test public void fullInputMinimumRequiresTraceAndRejectsAnyCutoff() throws Exception {
+    private static Map<String, Object> unbudgeted() throws Exception {
         var settings = published();
+        settings.put("trace", false);
+        settings.put("minimum_workload_requests", 0);
+        return settings;
+    }
+
+    @Test public void publicTraceDefaultRequiresOneHundredMillionRequestsWithoutTruncatingStages() throws Exception {
+        var settings = PixelsExperimentConfig.settings(Map.of("pixels_experiment", published()));
+        assertTrue(bool(settings, "trace"));
+        assertTrue(bool(settings, "updates"));
+        assertEquals(100_000_000L, integer(settings, "minimum_workload_requests"));
+        assertEquals(0, integer(settings, "workload_requests"));
+        assertEquals(0, integer(settings, "max_transactions"));
+    }
+
+    @Test public void fullInputMinimumRequiresTraceAndRejectsAnyCutoff() throws Exception {
+        var settings = unbudgeted();
         settings.remove("minimum_workload_requests");
         assertEquals(0, integer(PixelsExperimentConfig.settings(Map.of("pixels_experiment", settings)), "minimum_workload_requests"));
         settings.put("minimum_workload_requests", 10000000);
@@ -58,11 +87,10 @@ public class PixelsExperimentConfigTest {
     @Test public void queriesAndFreshnessAreIndependentAndDefaultOff() throws Exception {
         assertThrows(IllegalArgumentException.class, () -> PixelsExperimentConfig.settings(Map.of()));
         var settings = PixelsExperimentConfig.settings(Map.of("pixels_experiment", published()));
-        assertFalse(bool(settings, "trace"));
         assertFalse(bool(object(settings, "queries"), "enabled"));
         assertFalse(bool(object(settings, "freshness"), "enabled"));
         for (String enabled : List.of("queries", "freshness")) {
-            var variant = new LinkedHashMap<>(settings);
+            var variant = unbudgeted();
             var section = object(variant, enabled);
             section.put("enabled", true);
             if (enabled.equals("queries")) section.put("directory", "sql");
@@ -79,7 +107,7 @@ public class PixelsExperimentConfigTest {
 
     @Test public void queriesAndFreshnessCanUseTheSameExternalTrino() throws Exception {
         for (String enabled : List.of("queries", "freshness")) {
-            var settings = published();
+            var settings = unbudgeted();
             var section = object(settings, enabled);
             section.put("enabled", true);
             if (enabled.equals("queries")) section.put("directory", "sql");
@@ -104,7 +132,7 @@ public class PixelsExperimentConfigTest {
     }
 
     @Test public void rejectsUnboundedInvalidPrefixesStaticFreshnessAndBusinessTimestampRewriting() throws Exception {
-        var settings = published();
+        var settings = unbudgeted();
         settings.put("max_transactions", -1);
         assertThrows(IllegalArgumentException.class, () -> PixelsExperimentConfig.settings(Map.of("pixels_experiment", settings)));
         settings.put("max_transactions", 1);

@@ -21,6 +21,9 @@ load:
   rows_per_file: 1048576
   threads: 8
 source:
+  # Optional absolute, fresh directory for Sysbench CSV/CDC on a separate filesystem.
+  # PostgreSQL, sink state and client logs remain in the benchmark artifacts.directory.
+  # input_directory: /mnt/capture-inputs/unique-run
   settings:
     shared_buffers: 256MB
     work_mem: 32MB

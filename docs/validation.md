@@ -231,6 +231,13 @@ replay and refusal to publish when the source input is too short. Ordinary unit 
 projection/coalescing counts, marker exclusion, ordered completion, pipe back pressure and
 sink-failure propagation without COS.
 
+`PixelsHostTest` sends configured long experiment timeouts through the real host protocol without
+starting services, and rejects a request above the limit. `PixelsExperimentConfigTest` covers invalid
+configuration values and the separate Trino bound. Run supervisor checks with
+`python3 -m unittest discover -s src/test/python -p test_capture_pixels.py`. They use isolated process
+groups to check early leader exit, signal handling, deadlines, publication isolation and source
+cleanup ownership; they do not run a capture or contact object storage.
+
 For the Sysbench source integration, run `mvn -Dtest=SysbenchCdcCheck
 -Dsibench.pixels.build=build/services/pixels -Dsibench.sysbench.build=build/benchmarks/sysbench
 test`. It checks a 1,000-row baseline and 100 source transactions, zero client SELECTs, committed

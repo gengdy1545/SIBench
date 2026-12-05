@@ -84,7 +84,14 @@ public final class PixelsConfig {
     }
 
     private static void sourceSettings(Map<String,Object> source) {
-        SibenchConfig.keys(source, Set.of("settings"), "pixels source");
+        var required = new LinkedHashMap<>(source);
+        required.remove("input_directory");
+        SibenchConfig.keys(required, Set.of("settings"), "pixels source");
+        if (source.containsKey("input_directory")) {
+            Path path = Path.of(string(source, "input_directory"));
+            require(path.isAbsolute() && path.normalize().equals(path) && path.getParent() != null,
+                    "Pixels source input_directory must be an absolute canonical directory");
+        }
         var postgres = SibenchConfig.postgresSettings(object(source, "settings"));
         for (String key : Set.of("wal_level", "max_wal_senders", "max_replication_slots"))
             require(!postgres.containsKey(key), "Source PostgreSQL logical replication setting is generator-owned: " + key);

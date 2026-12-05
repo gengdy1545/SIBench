@@ -19,6 +19,7 @@ public class SibenchTest {
         Path root = temporary.getRoot().toPath();
         var settings = org.sibench.config.ConfigValues.object(org.sibench.config.SibenchConfig.read(Path.of("config/sibench.yaml")), "pixels_experiment");
         settings.put("updates", false);
+        settings.put("minimum_workload_requests", 0);
         for (boolean trace : new boolean[] {false, true}) for (boolean configured : new boolean[] {false, true}) {
             settings.put("trace", trace);
             var runtime = new java.util.LinkedHashMap<String, Object>(java.util.Map.of(
@@ -52,7 +53,7 @@ public class SibenchTest {
                             err));
             var report = JsonParser.parseString(output.toString(StandardCharsets.UTF_8)).getAsJsonObject();
             assertEquals("profiles_valid", report.get("status").getAsString());
-            assertEquals(3, report.getAsJsonArray("profiles").size());
+            assertEquals(2, report.getAsJsonArray("profiles").size());
             assertEquals(0, errors.size());
         }
     }

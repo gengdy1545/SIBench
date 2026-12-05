@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.sibench.config.PixelsConfig;
+import org.sibench.config.PixelsExperimentConfig;
 
 /**
  * The Pixels side of baseline preparation and experiments: etcd, coordinator and Retina for one run,
@@ -231,7 +232,8 @@ public final class PixelsHost {
                         return;
                     }
                     long timeout = request.get("timeout_ms").getAsLong();
-                    if (timeout <= 0 || timeout > TimeUnit.HOURS.toMillis(24)) throw new IOException("Invalid host request timeout");
+                    if (timeout <= 0 || timeout > PixelsExperimentConfig.MAX_TIMEOUT.toMillis())
+                        throw new IOException("Invalid host request timeout");
                     requestTimeout = Duration.ofMillis(timeout);
                     requestDeadline = System.nanoTime() + requestTimeout.toNanos();
                     var deadline = Client.DEADLINES.schedule(() -> {

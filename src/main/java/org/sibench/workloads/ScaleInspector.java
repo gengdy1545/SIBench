@@ -18,7 +18,6 @@ public final class ScaleInspector {
     public static final List<String> DEFAULT_PROFILES =
             List.of(
                     "config/benchmark/hybench.yaml",
-                    "config/benchmark/ycsb.yaml",
                     "config/benchmark/sysbench.yaml");
 
     private ScaleInspector() {}

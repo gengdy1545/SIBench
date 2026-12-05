@@ -56,6 +56,10 @@ counts. Each stage has a committed CDC marker, its own client summary, cumulativ
 `phase_counts`; source evidence records the ordered `workloads` list. A failed stage prevents CDC
 input publication. Native `trace.workload_requests` does not bound source preparation.
 
+The public profile supplies 180 minutes each of TP and XP. This duration is an input budget;
+the Pixels export must independently satisfy the runtime's request minimum. A source capture
+can complete successfully while producing too few index requests for Trace publication.
+
 ### Sysbench
 
 ```bash
@@ -72,14 +76,80 @@ one fresh PostgreSQL database, exports its actual initial rows into `baseline-in
 workload in that same database. `events` counts source transactions independently of the Trace
 request budget.
 
+The public Sysbench profile prepares 100,000,000 rows and supplies 20,000,000 source transaction
+events. Select only `sysbench-no-selects` for preparation. The runtime defaults to a complete CDC
+export with at least 100,000,000 actual index operations, as for HyBench. Source events are a
+supply budget, not an index-operation count; only the exported-request check establishes that
+the minimum was reached. See the [four dataset scales](generate.md#configure-and-run).
+
 Both UPDATEs and the same-key DELETE/INSERT remain. Concurrent UPDATEs can affect zero rows;
 validation uses actual CDC transaction metadata, not inferred SQL counts. Preparation checks zero
 client SELECTs and complete source transactions. The `prepare-csv` and combined
 `prepare-pixels-inputs` commands are HyBench-only.
 
+For Sysbench, optional `source.input_directory` in the Pixels engine profile selects an absolute,
+fresh CSV/CDC directory on another filesystem. It must not overlap the benchmark's
+`artifacts.directory`, which continues to hold PostgreSQL, sink state and client logs. The default
+keeps both in `artifacts.directory`. Use the selected input directory for subsequent checks,
+publication and Pixels experiments; its `baseline-input/` holds the original CSV artifact.
+The CDC manifest references those nested CSV files directly, without hard links or a second payload
+copy. Schema/DDL descriptors remain self-contained and all CSV/CDC hashes are still verified.
+Separate input placement currently requires Sysbench; HyBench rejects that option.
+For separate input storage, capture waits at most two minutes for closed CDC file lengths to become
+visible to the controller, then applies the same full integrity and transaction validation. The wait
+does not establish remote durability or permit mismatched contents.
+
+Keep the database on a filesystem supporting PostgreSQL permissions and random writes. Validate
+the input filesystem's large-file behavior, publication and capacity reporting separately; a
+mounted cloud drive's reported free space may not reflect its quota. Run source capture to successful
+input publication and database cleanup before Pixels LOAD when sharing a constrained local disk.
+LOAD materializes converted input files, so its temporary disk requirement remains part of the budget.
+
 For wide Sysbench rows, start baseline LOAD with `load.threads: 2`. `load.rows_per_file` bounds
 shards. The LOAD helper has a separate 4 GiB heap; increasing daemon heaps does not enlarge it or
 change workload/replay concurrency.
+
+### Bounded capture pipeline
+
+`python3 scripts/capture-pixels.py RUN_DIRECTORY` orchestrates preparation, input checks, Pixels
+Trace export, replay-input validation and object-store publication. It reads `budget.json` from the
+run directory and holds an exclusive supervisor lock. Existing supervisor evidence is rejected;
+choose fresh stage/output paths and configure the Java profiles first. The budget checks expected
+counts without changing workload semantics.
+This pipeline does not run an Index Service benchmark.
+
+| Budget field | Meaning |
+| --- | --- |
+| `benchmark`, `selection` | `hybench` or `sysbench`, and the runtime entry whose Trace is checked. Its `trace.directory` must point to `experiment_directory/trace`. HyBench selects both TP and XP; Sysbench selects the no-SELECT workload. |
+| `worktree`, `config` | Project root (default `RUN_DIRECTORY/worktree`) and its runtime config (default `run-config/runtime.json`). |
+| `working_directory` | Selected benchmark's `artifacts.directory`, including the owned PostgreSQL state. |
+| `cdc_directory`, `csv_directory` | Actual CDC/CSV inputs. Defaults: `results/capture/sysbench-cdc` and its `baseline-input` child. For HyBench, set separate CSV and CDC paths. |
+| `baseline_directory`, `experiment_directory` | Fresh outputs; defaults: `results/inputs/sysbench-pixels` and `results/pixels/sysbench`. Paths resolve against `worktree`; absolute paths are accepted. |
+| `initial_rows`, `workload_requests` | Expected baseline row count and minimum exported workload operations. These must agree with the selected Java configuration. |
+| `source_events` | Required for Sysbench: expected completed source transactions, excluding the marker. |
+| `controller_heap`, `cpu_affinity_count` | Controller JVM heap, such as `1g`, and number of CPUs selected from the supervisor's allowed affinity. |
+| `total_timeout_seconds`, `stage_timeouts_seconds` | Overall execution deadline and a positive timeout for every stage listed below; shutdown has separate bounds. |
+| `minimum_free_disk_bytes`, `maximum_process_rss_bytes` | Required local disk reserve and total owned-process RSS limit. |
+| `space_guards`, `maximum_input_bytes`, `poll_seconds` | Optional per-filesystem reserves (`absolute_path: bytes`), CDC directory byte limit, and polling interval (default 10 seconds). Input size is sampled at most once per minute. |
+| `cos_uri`, `cos_trace` | Object-store destinations for the CSV/CDC/baseline artifacts and Trace. Credentials come from the runtime's named environment variables. |
+
+Provide stage timeouts for `cdc`, `check-csv`, `check-cdc`, `baseline`, `check-baseline`, `trace`,
+`check-replay`, `publish-csv`, `publish-cdc`, `publish-baseline` and `publish-trace`; HyBench also
+needs `csv` when its sealed CSV artifact does not already exist.
+
+`status.json`, `resources.jsonl` and `stages/NAME/{command.json,result.json,stdout.json,stderr.log}`
+record progress and diagnostics. Capture and Trace acceptance have separate receipts. Publication
+failure leaves local inputs intact and yields `trace_complete_backup_failed` after a successful
+local pipeline; inspect `publication.json` for failed backups. A publication timeout remains a
+failure even if its process exits zero while handling the stop signal.
+
+Each stage owns a process group until all live members exit. Failure or cancellation sends SIGTERM,
+allows 60 seconds for the whole group, then sends SIGKILL and waits up to 10 more seconds. A leader
+exiting early cannot release its descendants; a stage exiting zero with live descendants also fails.
+Publication failures clean only their own group while capture continues. After controller cleanup,
+any surviving owned PostgreSQL is stopped with its matching runtime's `pg_ctl`, bounded to 70
+seconds. Existing source databases are never adopted. Cleanup errors are recorded separately from
+the first failure, and groups that remain alive stay in `status.json.active`.
 
 ## Inputs and lifecycle
 
@@ -95,8 +165,9 @@ to 16 MiB; files hold whole transactions and positive int32 `sink.proto.maxRecor
 transactions per file. CDC totals include markers; `businessChanges` excludes marker rows and
 `markers` counts marker transactions. These are not index-operation or distinct-row counts.
 
-Preparation binds CSV descriptors and sizes; CDC hashes materialized copies after loading, and
-Pixels hashes during conversion. Same-filesystem copies may share hard links. CDC needs FULL replica
+Preparation binds CSV descriptors and sizes; CDC hashes retained CSVs before publication, and
+Pixels hashes during conversion. HyBench materializes copies which may share hard links on the same
+filesystem; Sysbench retains its nested baseline directly. CDC needs FULL replica
 identity and rejects primary-key changes. After the workload, preparation waits up to two minutes
 for a committed end marker at the file writer and 60 seconds for normal shutdown. Failure retains
 diagnostics/database; success publishes and deletes the database. A marker proves capture progress
@@ -126,14 +197,14 @@ the Pixels YAML.
 | Setting | Behavior |
 | --- | --- |
 | `updates` | Default true, requires CDC. False rejects CDC, an update prefix and freshness. |
-| `trace` | Default false. True exports baseline reconstruction and actual primary-index calls; rejects queries/freshness. Unsupported index calls fail, and replay cannot request secondary indexes. |
+| `trace` | Public template: true. Exports baseline reconstruction and actual primary-index calls; rejects queries/freshness. Unsupported index calls fail, and replay cannot request secondary indexes. |
 | `max_transactions` | 0 consumes all input; positive values cap a complete prefix including markers, within the input count. |
 | `workload_requests` | Default 0 (disabled). A positive exported-request target stops admission at transaction boundaries; requires updates and Trace. |
-| `minimum_workload_requests` | Default 0 (disabled). Requires the complete CDC input to export at least this many requests before Trace publication; requires updates and Trace. |
+| `minimum_workload_requests` | Public template: 100000000; omitted: 0 (disabled). Requires the complete CDC input to export at least this many requests before Trace publication; requires updates and Trace. |
 | `max_in_flight_transactions` | Default 64, range 1–65,536. With a request budget, bounds admitted CDC transactions awaiting complete Trace projection, including markers. |
 | `queries.enabled` | Default false; `timing` is `after` updates or `during` application. |
 | `freshness.enabled` | Default false; requires updates and is independent of business queries. |
-| `timeout_seconds` | Bounds target operations and application/drain. Preparation, individual queries and cleanup have separate bounds. |
+| `timeout_seconds` | Public template: 172800 seconds (48 hours). Positive timeout, at most 259200 seconds (72 hours), for target operations and application/drain. Configuration and the local/remote host protocol share this limit. Preparation, individual queries and cleanup have separate bounds. |
 
 ### Request budget
 
@@ -160,8 +231,9 @@ to be zero; it never cuts a stage short or repeats source transactions to fill a
 
 | Capture intent | `workload_requests` | `minimum_workload_requests` | `max_transactions` |
 | --- | ---: | ---: | ---: |
-| HyBench: retain complete TP and AT stages, require at least 10 million requests | 0 | 10000000 | 0 |
-| Sysbench: stop at 10 million requests and drain admitted transactions | 10000000 | 0 | 0 |
+| Default HyBench: retain complete TP and AT stages, require at least 100 million requests | 0 | 100000000 | 0 |
+| Default Sysbench: retain complete CDC input, require at least 100 million requests | 0 | 100000000 | 0 |
+| Optional Sysbench prefix: stop at 100 million requests and drain admitted transactions | 100000000 | 0 | 0 |
 
 These are alternative controls. A stopping target follows source order and can stop before a later
 HyBench stage. Use the full-input minimum when all selected stages must appear in the Trace.
@@ -169,7 +241,8 @@ Neither mode promises an exact request count or equal index-request shares betwe
 
 ### Static queries
 
-Set `updates: false`, `queries.enabled: true`, a SQL directory and [Trino](#trino-deployment):
+Set `updates: false`, `trace: false`, `minimum_workload_requests: 0`, `queries.enabled: true`,
+a SQL directory and [Trino](#trino-deployment):
 
 ```bash
 java -jar build/sibench/sibench.jar pixels-experiment config/sibench.yaml \

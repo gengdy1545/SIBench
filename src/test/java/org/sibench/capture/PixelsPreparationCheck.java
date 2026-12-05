@@ -15,6 +15,7 @@ public class PixelsPreparationCheck {
         var runtime = ConfigValues.parse(Files.readString(work.resolve("runtime.yaml")));
         var experiment = org.sibench.config.ConfigValues.object(org.sibench.config.SibenchConfig.read(java.nio.file.Path.of("config/sibench.yaml")), "pixels_experiment");
         experiment.put("updates", false); experiment.put("trace", true);
+        experiment.put("minimum_workload_requests", 0); experiment.put("timeout_seconds", 600);
         runtime.put("pixels_experiment", experiment);
         Path config = Files.writeString(work.resolve("restore.json"), new com.google.gson.Gson().toJson(runtime));
         Path restored = work.resolve("restored");

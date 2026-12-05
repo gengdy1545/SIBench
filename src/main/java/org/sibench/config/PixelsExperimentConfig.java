@@ -1,11 +1,15 @@
 package org.sibench.config;
 
 import static org.sibench.config.ConfigValues.*;
+import java.time.Duration;
 import java.util.Map;
 import java.util.Set;
 
 /** Independent switches for finite Pixels experiments over one published CDC input. */
 public final class PixelsExperimentConfig {
+    /** Shared bound for experiment configuration and local/remote host requests. */
+    public static final Duration MAX_TIMEOUT = Duration.ofHours(72);
+
     private PixelsExperimentConfig() {}
 
     public static Map<String, Object> settings(Map<String, Object> runtime) {
@@ -28,7 +32,7 @@ public final class PixelsExperimentConfig {
                 "Pixels minimum_workload_requests requires trace and updates");
         require(minimum == 0 || integer(settings, "workload_requests") == 0 && integer(settings, "max_transactions") == 0,
                 "Pixels minimum_workload_requests requires complete CDC input without a request or transaction cutoff");
-        require(positive(settings, "timeout_seconds") <= 86400, "Pixels experiment timeout exceeds 24 hours");
+        require(positive(settings, "timeout_seconds") <= MAX_TIMEOUT.toSeconds(), "Pixels experiment timeout exceeds 72 hours");
         var queries = object(settings, "queries");
         SibenchConfig.keys(queries, Set.of("enabled", "timing", "directory", "rounds"), "Pixels queries");
         bool(queries, "enabled");

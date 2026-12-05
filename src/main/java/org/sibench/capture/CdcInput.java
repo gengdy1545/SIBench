@@ -82,14 +82,21 @@ public final class CdcInput {
     }
 
     /**
-     * Binds the materialized CSV copies by the sealed CSV descriptors. Validation hashes and counts them once, after
-     * PostgreSQL has loaded them, so a changed copy (or its hard-linked original) prevents publication.
+     * Binds retained CSVs by their sealed descriptors. A nested baseline is referenced without copying its payloads.
+     * Validation hashes and counts every CSV before publication, including nested and materialized inputs.
      */
     static Map<String, Object> publish(Path output, CsvInput.Verified csv, Counts expected,
             Map<String, Object> evidence) throws Exception {
         var document = new JsonObject();
         for (String field : java.util.List.of("baseline_rows", "schema", "source_ddl", "baseline_files"))
             document.add(field, csv.manifest().get(field).deepCopy());
+        if (csv.directory().startsWith(output) && !csv.directory().equals(output)) {
+            Path prefix = output.relativize(csv.directory());
+            for (var entry : document.getAsJsonObject("baseline_files").entrySet()) {
+                var file = entry.getValue().getAsJsonObject();
+                file.addProperty("path", prefix.resolve(file.get("path").getAsString()).toString());
+            }
+        }
         document.addProperty("kind", "pixels_cdc_input");
         document.addProperty("status", "complete");
         var inventory = JsonParser.parseString(Files.readString(output.resolve("cdc/files.json"))).getAsJsonArray();
@@ -110,6 +117,29 @@ public final class CdcInput {
         Files.writeString(output.resolve("manifest.json"), new GsonBuilder().setPrettyPrinting().create().toJson(document),
                 StandardOpenOption.CREATE_NEW);
         return new Gson().fromJson(document, Map.class);
+    }
+
+    /** Mounted remote stores may expose the writer's closed file length to another process later.
+     * This barrier only waits for the recorded lengths; publish still verifies every byte and transaction. */
+    static void awaitClosedFileSizes(Path output, java.time.Duration timeout) throws Exception {
+        var inventory = JsonParser.parseString(Files.readString(output.resolve("cdc/files.json"))).getAsJsonArray();
+        require(!inventory.isEmpty(), "Missing closed CDC files");
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (true) {
+            boolean visible = true;
+            int number = 0;
+            for (var item : inventory) {
+                var file = item.getAsJsonObject();
+                String name = file.get("name").getAsString();
+                require(name.equals(String.format("%08d.proto", number++)), "Invalid closed CDC file name");
+                Path path = output.resolve("cdc").resolve(name);
+                if (!Files.exists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) visible = false;
+                else if (Files.size(resolve(output, "cdc/" + name)) != number(file, "bytes")) visible = false;
+            }
+            if (visible) return;
+            if (System.nanoTime() >= deadline) throw new IOException("Closed CDC file sizes did not become visible before the deadline");
+            Thread.sleep(Math.min(200, Math.max(1, timeout.toMillis())));
+        }
     }
 
     public static Map<String, Object> check(Path directory) throws IOException {

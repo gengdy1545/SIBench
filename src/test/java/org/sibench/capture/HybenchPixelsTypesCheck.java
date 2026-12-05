@@ -68,7 +68,7 @@ public class HybenchPixelsTypesCheck {
                 CdcPreparation.prepareSource(connection, source);
             }
             CdcPreparation.createSlot(database, source);
-            try (var capture = CdcCapture.start(build, settings, work.resolve("sink"), spec, database.port())) {
+            try (var capture = CdcCapture.start(build, settings, work.resolve("sink"), spec, database.port(), work.resolve("cdc"))) {
                 CdcPreparation.awaitSlot(database, capture.process(), capture::check);
                 try (var connection = database.connect("update")) {
                     connection.setAutoCommit(false);

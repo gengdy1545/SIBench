@@ -17,6 +17,7 @@ import org.junit.Test;
 import org.sibench.config.ConfigValues;
 import org.sibench.config.Engine;
 import org.sibench.config.PixelsConfig;
+import org.sibench.config.PixelsExperimentConfig;
 import org.sibench.config.SibenchConfig;
 
 public class PixelsHostTest {
@@ -197,6 +198,23 @@ public class PixelsHostTest {
                 {"java":{"jars":{"tracer":"a"},"pixels_commit":"p"},
                  "native":{"pixels_commit":"p","postgresql_commit":"pg","retina_capacity":1024,"native_sources_sha256":"cpp","files":{"retina":"a"}}}
                 """).getAsJsonObject();
+    }
+
+    @Test public void configuredLongTimeoutsReachTheHostAndItsLimitRemainsEnforced() throws Exception {
+        var root = temporary.getRoot().toPath();
+        var runtime = SibenchConfig.read(java.nio.file.Path.of("config/sibench.yaml"));
+        var settings = ConfigValues.object(runtime, "pixels_experiment");
+        assertEquals(172800, ConfigValues.integer(settings, "timeout_seconds"));
+        try (var client = PixelsHost.local(root, root.resolve("run"), identity())) {
+            for (long seconds : new long[] {86401, 172800, 259200}) {
+                settings.put("timeout_seconds", seconds);
+                var checked = PixelsExperimentConfig.settings(Map.of("pixels_experiment", settings));
+                var timeout = Duration.ofSeconds(ConfigValues.integer(checked, "timeout_seconds"));
+                assertTrue(client.call(Map.of("op", "stop"), timeout).getAsJsonObject("exits").isEmpty());
+            }
+            // Send an out-of-range protocol request directly, bypassing configuration validation.
+            assertThrows(IOException.class, () -> client.call(Map.of("op", "stop"), Duration.ofMillis(259200001)));
+        }
     }
 
     @Test public void hostIdentityRejectsDifferentJavaAndNativeSemanticsButRecordsPlatformBinaries() throws Exception {

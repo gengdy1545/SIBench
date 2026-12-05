@@ -27,9 +27,10 @@ final class CdcCapture implements AutoCloseable {
     private boolean ended, finished;
     private long transactions, changes, markerChanges;
 
-    static CdcCapture start(Path build, Map<String, Object> settings, Path root, Path schema, int port) throws Exception {
+    static CdcCapture start(Path build, Map<String, Object> settings, Path root, Path schema, int port,
+            Path output) throws Exception {
         var sink = PixelsSink.start(build, settings, root, PixelsSink.properties(object(settings, "sink_properties"), root, port),
-                List.of(), Map.of(), "org.sibench.pixels.ProtoCapture", schema.toString(), root.getParent().resolve("cdc").toString());
+                List.of(), Map.of(), "org.sibench.pixels.ProtoCapture", schema.toString(), output.toString());
         return new CdcCapture(sink.process(), sink.socket(), sink.reports());
     }
 

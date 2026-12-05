@@ -182,7 +182,7 @@ public class CdcPreparationCheck {
                 CdcPreparation.prepareSource(connection, source);
             }
             CdcPreparation.createSlot(database, source);
-            try (var capture = CdcCapture.start(build, settings, output.resolve("sink"), spec, database.port())) {
+            try (var capture = CdcCapture.start(build, settings, output.resolve("sink"), spec, database.port(), output.resolve("cdc"))) {
                 CdcPreparation.awaitSlot(database, capture.process(), capture::check);
                 if (terminate) {
                     capture.process().destroyForcibly();

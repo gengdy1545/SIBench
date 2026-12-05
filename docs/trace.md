@@ -119,6 +119,10 @@ transactions for Pixels. Statements without index operations stay accounted for.
 transaction resolution and the order within a transaction, so source provenance can differ from
 record order.
 
+An applied Pixels transaction without index facts retains its committed version and work unit,
+reserving one source event so that the next transaction has a distinct origin. It adds no index
+requests to the workload count.
+
 Baseline units group 4096 source rows across tables and keep a row's expanded entries together.
 Transaction headers have no work-unit ID; internal transaction notifications use ID 0. Work-unit
 identity does not bind a transaction or operation to a client. The common [replay scheduler](index-service.md#replay-and-measurement)

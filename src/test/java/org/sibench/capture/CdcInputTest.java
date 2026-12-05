@@ -51,6 +51,27 @@ public class CdcInputTest {
         assertEquals("passed", CdcInput.check(relocated).get("status"));
     }
 
+    @Test public void delayedFileLengthHasABoundedBarrierAndNeverBypassesContentChecks() throws Exception {
+        Path root = fixture(1, 1), file = root.resolve("cdc/00000000.proto");
+        byte[] bytes = Files.readAllBytes(file);
+        Files.writeString(root.resolve("cdc/files.json"), "[{\"name\":\"00000000.proto\",\"bytes\":" + bytes.length + "}]");
+        Files.write(file, java.util.Arrays.copyOf(bytes, bytes.length - 1));
+        assertThrows(IOException.class, () -> CdcInput.awaitClosedFileSizes(root, java.time.Duration.ofMillis(10)));
+        var publisher = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var pending = publisher.submit(() -> { Thread.sleep(50); Files.write(file, bytes); return null; });
+            CdcInput.awaitClosedFileSizes(root, java.time.Duration.ofSeconds(2));
+            pending.get();
+        } finally { publisher.shutdownNow(); }
+        assertEquals("passed", CdcInput.check(root).get("status"));
+        bytes[bytes.length - 1] ^= 1;
+        Files.write(file, bytes);
+        CdcInput.awaitClosedFileSizes(root, java.time.Duration.ofMillis(10));
+        assertThrows(IOException.class, () -> CdcInput.check(root));
+        Files.writeString(root.resolve("cdc/files.json"), "[{\"name\":\"../../outside\",\"bytes\":0}]");
+        assertThrows(IOException.class, () -> CdcInput.awaitClosedFileSizes(root, java.time.Duration.ofSeconds(2)));
+    }
+
     @Test public void replayForwardsWholeTransactionsAndRechecksMutableFileBytes() throws Exception {
         Path root = fixture(1, 1);
         CdcInput.check(root);

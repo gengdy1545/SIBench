@@ -25,8 +25,9 @@ java -jar build/sibench/sibench.jar --help
 ## Generate
 
 Select entries in [config/sibench.yaml](config/sibench.yaml), configure fresh outputs, and enable
-`trace.generate`. No Trace artifacts are bundled. Public profiles use 87,060,000 baseline rows and
-target 10,000,000 workload requests per Trace; use a separate smaller configuration for short runs.
+`trace.generate`. No Trace artifacts are bundled. Public profiles use full-scale inputs; see
+[profile sizes and request targets](docs/generate.md#configure-and-run). Use a separate smaller
+configuration for short runs.
 
 ```bash
 java -jar build/sibench/sibench.jar inspect-scale
