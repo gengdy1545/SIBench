@@ -178,18 +178,6 @@ public final class NativeBuildCheck {
         identity.put("native_stop_patch_sha256", Digests.sha256(stopPatch(build)));
         if (build.benchmark().equals("ycsb")) identity.put("api_binding_sha256",
                 Digests.sha256(build.root().resolve("src/main/native/ycsb/YcsbBinding.java")));
-        if (build.benchmark().equals("sysbench")) {
-            String driver = Digests.sha256(build.root().resolve("src/main/native/sysbench/drv_duckdb.cc"));
-            if (!driver.equals(Digests.sha256(build.directory().resolve("src/drivers/duckdb/drv_duckdb.cc"))))
-                throw new IOException("Built sysbench driver differs from the project source");
-            identity.put("duckdb_driver_sha256", driver);
-            String retry = Digests.sha256(build.root().resolve("src/main/native/sysbench/retryable_error.hpp"));
-            if (!retry.equals(Digests.sha256(build.directory().resolve("src/drivers/duckdb/retryable_error.hpp"))))
-                throw new IOException("Built sysbench retry policy differs from the project source");
-            identity.put("duckdb_retry_policy_sha256", retry);
-            identity.put("duckdb_error_types_sha256", Digests.sha256(build.root().resolve(
-                    "third_party/duckdb/src/include/duckdb/common/exception.hpp")));
-        }
         return identity;
     }
 
@@ -282,23 +270,6 @@ public final class NativeBuildCheck {
         if (!Files.isRegularFile(file)
                 || !com.google.gson.JsonParser.parseString(Files.readString(file)).equals(new com.google.gson.Gson().toJsonTree(actual)))
             throw new IOException(boundary + " differs from the recorded build: " + file);
-    }
-
-    private static java.util.Map<String, String> engineArtifacts(Path build) throws IOException {
-        var hashes = new java.util.TreeMap<String, String>();
-        for (String name : List.of("duckdb_host", "src/libduckdb.so", "duckdb", "CMakeCache.txt",
-                "compile_commands.json", "compiler-version.txt", "source-files.json"))
-            hashes.put(name, Digests.sha256(build.resolve(name)));
-        if (!Files.isExecutable(build.resolve("duckdb_host"))) throw new IOException("DuckDB host is not executable");
-        return hashes;
-    }
-
-    /** Generation verifies immutable build inputs and the artifacts it will actually execute. */
-    static java.util.Map<String, Object> verifyEngine(Path root, Path build) throws IOException {
-        var artifacts = engineArtifacts(build);
-        var identity = java.util.Map.<String, Object>of("inputs", engineInputs(root, "duckdb", "duckdb"), "artifacts", artifacts);
-        requireRecord(build.resolve("engine-build.json"), identity, "DuckDB engine");
-        return identity;
     }
 
     private static java.util.Map<String,Object> postgresIdentity(Path root,Path build)throws IOException {

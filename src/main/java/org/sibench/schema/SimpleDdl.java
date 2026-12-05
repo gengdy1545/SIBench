@@ -215,7 +215,7 @@ final class SimpleDdl {
         String type = next();
         return switch (type) {
             case "int", "integer" -> "integer";
-            case "real", "date", "text" -> type;
+            case "bigint", "real", "date", "text" -> type;
             case "timestamp" -> "timestamp without time zone";
             case "varchar" -> "character varying";
             case "char" -> {

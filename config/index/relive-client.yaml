@@ -1,12 +1,32 @@
 # Relive client settings (index/relive/README.md). cfs_root must be on a cached NFSv4 mount.
-cfs_root: /mnt/cfs/sibench/relive/RUN-ID
+cfs_root: /mnt/efs/sibench/relive/RUN-ID
 index: sibench
 shards: [default]
+# Rotate after a complete record reaches either limit; preparation includes a 5200 ms confirmation wait.
+segment_rows: 1200000
+segment_bytes: 268435456
+prepare_timeout_ms: 30000
 metastore:
   backend: dynamodb
-  endpoint: http://127.0.0.1:8000
+  endpoint: https://dynamodb.us-east-1.amazonaws.com
   region: us-east-1
   table: relive_metadata
   namespace: RUN-ID
   access_key_env: AWS_ACCESS_KEY_ID
   secret_key_env: AWS_SECRET_ACCESS_KEY
+# Level-1 SSTs. Without object_store, the maintenance job only flushes sealed segments to level 0 on CFS.
+object_store:
+  endpoint: https://s3.us-east-1.amazonaws.com
+  region: us-east-1
+  bucket: replace-with-your-bucket
+  prefix: sibench/work/index/relive/RUN-ID
+  access_key_env: AWS_ACCESS_KEY_ID
+  secret_key_env: AWS_SECRET_ACCESS_KEY
+# Layouts are shared within a process and expire after 5000 ms; their refresh period is fixed by the index format.
+# Read paths (index/relive/README.md). same_mount: page_cache is an explicit deployment choice for readers that share
+# one NFS client cache with writers in other processes: it applies only to segments whose writer recorded the reader's
+# kernel boot ID and mount superblock device, and takes their tail from this host's page cache. Writers on another host,
+# on a nosharecache mount of this host (its own superblock) or of unknown topology are read uncached. Never inferred from
+# hostnames or paths; the default is direct. Writers in this process are always read through their durable end.
+# reads:
+#   same_mount: direct

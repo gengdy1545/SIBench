@@ -96,7 +96,7 @@ public final class HybenchInputs {
         Files.createDirectory(output);
         try {
             Path load = Files.createDirectory(output.resolve("load"));
-            Generation.hybench(plan, input, load, true, null, Engine.POSTGRES, "", null, () -> {});
+            Generation.hybench(plan, input, load, true, "", null, () -> {});
             Path data = output.resolve("native/Data_" + string(input.nativeConfig(), "sf"));
             HybenchInputs.record(data, input.source().source().resolve("conf/load_data_pg.sql"), load.resolve("inputs.json"));
             Files.copy(input.source().source().resolve("conf/ddl_pg.sql"), output.resolve("schema.sql"));

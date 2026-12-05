@@ -71,7 +71,7 @@ public class CommittedTraceTest {
     }
 
     @Test public void incompleteTransactionsAndBrokenGroupsAreRejected() throws Exception {
-        var projection=new CommittedOperations(ignored->{});
+        var projection=new CommittedOperations(ignored->{}, (version, operations)->{});
         projection.accept(transaction(0,TRANSACTION_BEGIN,1,1,0));
         assertThrows(IOException.class,projection::finish);
         projection.accept(search(10,1,0,Range.equal(IndexKey.ofInt(1)),null,0,1,
@@ -116,7 +116,7 @@ public class CommittedTraceTest {
         assertEquals(30, decoded.get(5).rowId());
         assertEquals(2, decoded.get(5).mutationOrdinal());
         assertEquals(0, decoded.get(6).expectedCount());
-        try (var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0, "operation", 1, 4096, 60, 1), true, ignored -> {})) {
+        try (var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), true, ignored -> {})) {
             for (var operation : decoded) replay.accept(operation);
             replay.finish();
             assertEquals(6L, replay.describe().get("effective_requests"));
@@ -152,7 +152,7 @@ public class CommittedTraceTest {
             }
             assertEquals(commit ? 1L : 0L, manifest.get("last_resolved_version"));
             assertEquals(commit ? 1L : 2L, manifest.get("aborted_transactions"));
-            var checked = org.sibench.replay.ReplayInput.check(directory, new ReplayConfig(true, 0, 0, 0, 0, "operation", 1, 4096, 60, 1));
+            var checked = org.sibench.replay.ReplayInput.check(directory, new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20));
             assertEquals(1L, ((Map<?, ?>) checked.get("workload")).get("effective_requests"));
         }
     }

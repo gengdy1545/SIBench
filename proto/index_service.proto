@@ -7,7 +7,8 @@ option java_package = "org.sibench.adapters.proto";
 
 // Versioned KV operations over opaque byte keys and values.
 // Timestamps are caller-assigned, nonnegative int64 values.
-// Write success guarantees same-instance visibility.
+// Write success guarantees same-instance visibility: reads see all writes acknowledged by the
+// same service instance before the read is issued, subject to read_ts and version selection.
 // Persistence and storage maintenance are service responsibilities.
 service IndexService {
   rpc Get(GetRequest) returns (GetResponse);
@@ -22,6 +23,8 @@ message GetRequest {
   uint64 read_ts = 2;
   // Ordered, unique private writes at timestamp zero; never published to the store.
   repeated Mutation local_writes = 3;
+  reserved 4;
+  reserved "after";
 }
 
 message GetResponse {
@@ -36,6 +39,8 @@ message PutRequest {
 }
 
 message PutResponse {
+  reserved 1;
+  reserved "dependency";
 }
 
 message DeleteRequest {
@@ -44,6 +49,8 @@ message DeleteRequest {
 }
 
 message DeleteResponse {
+  reserved 1;
+  reserved "dependency";
 }
 
 // Unsigned byte range [start_key, end_key). Absent bounds are unbounded.
@@ -55,6 +62,8 @@ message ScanRequest {
   uint64 limit = 4;
   bool reverse = 5;
   repeated Mutation local_writes = 6;
+  reserved 7;
+  reserved "after";
 }
 
 message ScanResponse {
@@ -76,4 +85,6 @@ message WriteBatchRequest {
 }
 
 message WriteBatchResponse {
+  reserved 1;
+  reserved "dependency";
 }

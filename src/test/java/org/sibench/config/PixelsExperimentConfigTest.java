@@ -6,6 +6,32 @@ import java.util.*;
 import org.junit.Test;
 
 public class PixelsExperimentConfigTest {
+    @Test public void pixelsRequestBudgetIsIndependentAndRequiresUpdatesAndTrace() throws Exception {
+        var settings = published();
+        settings.remove("workload_requests");
+        settings.remove("max_in_flight_transactions");
+        var disabled = PixelsExperimentConfig.settings(Map.of("pixels_experiment", settings));
+        assertEquals(0, integer(disabled, "workload_requests"));
+        assertEquals(64, integer(disabled, "max_in_flight_transactions"));
+        settings.put("workload_requests", 100000000L);
+        assertThrows(IllegalArgumentException.class, () -> PixelsExperimentConfig.settings(Map.of("pixels_experiment", settings)));
+        settings.put("trace", true);
+        var enabled = PixelsExperimentConfig.settings(Map.of("pixels_experiment", settings));
+        assertEquals(100000000L, integer(enabled, "workload_requests"));
+        settings.put("updates", false);
+        assertThrows(IllegalArgumentException.class, () -> PixelsExperimentConfig.settings(Map.of("pixels_experiment", settings)));
+        settings.put("updates", true);
+        for (Object bad : List.of(-1, 1.5, "100", true)) {
+            settings.put("workload_requests", bad);
+            assertThrows(IllegalArgumentException.class, () -> PixelsExperimentConfig.settings(Map.of("pixels_experiment", settings)));
+        }
+        settings.put("workload_requests", 1);
+        for (Object bad : List.of(0, -1, 65537, 1.5, "64")) {
+            settings.put("max_in_flight_transactions", bad);
+            assertThrows(IllegalArgumentException.class, () -> PixelsExperimentConfig.settings(Map.of("pixels_experiment", settings)));
+        }
+    }
+
     private static Map<String, Object> published() throws Exception {
         return object(SibenchConfig.read(java.nio.file.Path.of("config/sibench.yaml")), "pixels_experiment");
     }

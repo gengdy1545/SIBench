@@ -37,10 +37,11 @@ public final class VersionedIndexBackend implements IndexBackend {
     }
 
     /** A new, empty rocksdb-cloud index: local files in {@code path}, objects in the store. */
-    static VersionedIndexBackend cloud(Path path, ValueKind valueKind, ObjectStore objects, boolean wal)
+    static VersionedIndexBackend cloud(Path path, ValueKind valueKind, ObjectStore objects, boolean wal,
+            CloudEngineOptions.RocksDbCloud options)
             throws IOException {
         prepare(path, valueKind);
-        return created(CloudRocksStore.create(path, objects, wal), valueKind);
+        return created(CloudRocksStore.create(path, objects, wal, options), valueKind);
     }
 
     /** An index this class created in {@code path}, reopened, e.g. after a restart. */
@@ -53,20 +54,19 @@ public final class VersionedIndexBackend implements IndexBackend {
      * A rocksdb-cloud index reopened from its local files, or, when {@code path} does not exist,
      * from the bucket alone (a cold start).
      */
-    static VersionedIndexBackend openCloud(Path path, ValueKind valueKind, ObjectStore objects, boolean wal)
+    static VersionedIndexBackend openCloud(Path path, ValueKind valueKind, ObjectStore objects, boolean wal,
+            CloudEngineOptions.RocksDbCloud options)
             throws IOException {
         Files.createDirectories(path.getParent());
-        return reopened(CloudRocksStore.open(path, objects, wal), valueKind);
+        return reopened(CloudRocksStore.open(path, objects, wal, options), valueKind);
     }
 
-    static VersionedIndexBackend slate(Path path, ValueKind valueKind, ObjectStore objects,
-            boolean reopen, boolean wal) throws IOException {
-        if (reopen) {
-            Files.createDirectories(path.getParent());
-            return reopened(SlateDbStore.open(path, objects, wal), valueKind);
-        }
-        prepare(path, valueKind);
-        return created(SlateDbStore.create(path, objects, wal), valueKind);
+    static VersionedIndexBackend slate(ValueKind valueKind, ObjectStore objects,
+            boolean reopen, boolean wal, CloudEngineOptions.SlateDb options) throws IOException {
+        if (valueKind != ValueKind.LOCATOR && valueKind != ValueKind.ROW_ID)
+            throw new IOException("Unknown value kind");
+        return reopen ? reopened(SlateDbStore.open(objects, wal, options), valueKind)
+                : created(SlateDbStore.create(objects, wal, options), valueKind);
     }
 
     private static void prepare(Path path, ValueKind valueKind) throws IOException {
@@ -217,20 +217,25 @@ public final class VersionedIndexBackend implements IndexBackend {
         }
     }
 
+    /** A stored value's bytes, or null for a deletion. */
+    private static ByteString stored(byte[] value) throws IOException {
+        if (value.length == 0 || (value[0] != 0 && value[0] != 1) || value[0] == 0 && value.length != 1)
+            throw new IOException("Invalid stored KV value");
+        return value[0] == 0 ? null : ByteString.copyFrom(value, 1, value.length - 1);
+    }
+
     private static boolean sameEntry(byte[] key, byte[] entry) {
         return key.length == entry.length + VERSION && Arrays.equals(key, 0, entry.length, entry, 0, entry.length);
     }
 
     private ByteString visibleAt(OrderedStore.Cursor cursor, byte[] entry) throws IOException {
         if (!cursor.valid() || !sameEntry(cursor.key(), entry)) return null;
-        byte[] value = cursor.value();
-        if (value.length == 0 || (value[0] != 0 && value[0] != 1) || value[0] == 0 && value.length != 1)
-            throw new IOException("Invalid stored KV value");
-        if (value[0] == 0) return null;
+        var value = stored(cursor.value());
+        if (value == null) return null;
         ByteBuffer input = ByteBuffer.wrap(entry, 1, entry.length - 1);
         ByteKeys.decode(input);
         if (input.hasRemaining()) throw new IOException("Invalid stored KV key");
-        return ByteString.copyFrom(value, 1, value.length - 1);
+        return value;
     }
 
     private static byte[] entry(ByteString key) {
@@ -252,27 +257,13 @@ public final class VersionedIndexBackend implements IndexBackend {
         store.flush();
     }
 
-    private static final List<String> ENGINE_PROPERTIES =
-            List.of(
-                    "rocksdb.estimate-num-keys",
-                    "rocksdb.total-sst-files-size",
-                    "rocksdb.live-sst-files-size",
-                    "rocksdb.estimate-pending-compaction-bytes",
-                    "rocksdb.num-running-compactions",
-                    "rocksdb.num-running-flushes",
-                    "rocksdb.num-immutable-mem-table",
-                    "rocksdb.num-files-at-level0",
-                    "rocksdb.is-write-stopped",
-                    "rocksdb.actual-delayed-write-rate",
-                    "rocksdb.stats",
-                    "slatedb.metrics");
-
     @Override
     public java.util.Map<String, Object> statistics() throws IOException {
         var line = new java.util.LinkedHashMap<String, Object>();
         line.put("engine", store.name());
-        for (String name : ENGINE_PROPERTIES) line.put(name, store.property(name));
+        line.putAll(store.properties());
         var requests = store.objectRequests();
+        line.put("object_request_measurement", store.objectRequestMeasurement());
         if (requests == null) line.put("object_requests", "N/A");
         else {
             var byType = new java.util.LinkedHashMap<String, Object>();

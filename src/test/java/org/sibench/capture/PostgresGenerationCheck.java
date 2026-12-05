@@ -42,14 +42,14 @@ public class PostgresGenerationCheck {
         assertTrue(((Number)object(object(statistics,"index_operations"),"primary").get("get")).longValue()>0);
         assertTrue(((Number)object(object(statistics,"index_operations"),"secondary").get("put")).longValue()>0);
         assertEquals("passed",org.sibench.replay.ReferenceReplay.run(output.resolve("trace"),
-                new org.sibench.replay.ReplayConfig(true,0,0,0,0, "operation", 1, 4096, 60, 1),output.resolve("reference.json")).get("status"));
+                new org.sibench.replay.ReplayConfig(true,0,0,0,0, 1, 4096, 60, 1, 1 << 20),output.resolve("reference.json")).get("status"));
         assertFalse(Files.exists(output.resolve("generated/oltp_read_write/database/data")));
     }
     @Test(timeout=360000) public void hybenchTpAndXpPublishIndependentTracesAndReplay() throws Exception {
         Path root=Path.of("").toRealPath();
         Path output=Files.createTempDirectory(root.resolve("results/capture"),"hybench-query-stages-");
         Path configuration=settings(root,output);
-        var document=DuckDbGenerationTest.profile("hybench");var n=object(document,"native");
+        var document=GenerationConfigTest.profile("hybench");var n=object(document,"native");
         String client=System.getProperty("sibench.hybench.build");assertNotNull("Set sibench.hybench.build",client);
         n.put("build_directory",client);n.put("sf","1x");n.put("timeout_minutes",2);
         n.put("duration_minutes",1);n.remove("phase_duration_minutes");
@@ -79,13 +79,45 @@ public class PostgresGenerationCheck {
                     ((Number)object(object(coverage,"iq"),"IQ-"+i).get("successful_queries")).longValue()>0);
             Path generated=output.resolve("generated").resolve(phase);
             assertEquals("passed",org.sibench.replay.ReferenceReplay.run(output.resolve("traces/hybench-"+phase),
-                    new org.sibench.replay.ReplayConfig(true,0,0,0,0, "operation", 1, 4096, 60, 1),generated.resolve("reference.json")).get("status"));
+                    new org.sibench.replay.ReplayConfig(true,0,0,0,0, 1, 4096, 60, 1, 1 << 20),generated.resolve("reference.json")).get("status"));
             assertFalse(Files.exists(generated.resolve("database/data")));
             var properties=new java.util.Properties();
             try(var file=Files.newInputStream(generated.resolve("workload/batch-0/resolved.props"))){properties.load(file);}
             assertEquals(phase,properties.getProperty("sibench.phase"));
         }
     }
+    @Test(timeout=120000) public void configuredXpWithoutIqUsesTheRealClientAndStopsAtACompleteTransaction() throws Exception {
+        Path root = Path.of("").toRealPath();
+        Path output = Files.createTempDirectory(root.resolve("results/capture"), "hybench-xp-no-iq-");
+        Path configuration = settings(root, output);
+        var document = GenerationConfigTest.profile("hybench");
+        var n = object(document, "native");
+        n.put("build_directory", System.getProperty("sibench.hybench.build"));
+        n.put("sf", "1x"); n.put("clients", 1); n.put("xp_transaction_clients", 1);
+        n.put("xp_query_clients", 0); n.put("timeout_minutes", 1);
+        n.put("duration_minutes", 1); n.remove("phase_duration_minutes");
+        n.put("parameters", Map.of("customer_number", 300, "company_number", 2, "transfer_number", 6000,
+                "checking_number", 600, "loanapps_number", 600, "loantrans_number", 600));
+        document.put("native", n);
+        document.put("trace", Map.of("secondary_indexes", false, "workload_requests", 300));
+        document.put("artifacts", Map.of("directory", root.relativize(output.resolve("generated")).toString()));
+        Path profile = output.resolve("profile.yaml");
+        var yaml = new org.yaml.snakeyaml.Yaml(); Files.writeString(profile, yaml.dump(document));
+        var runtime = parse(Files.readString(configuration));
+        runtime.put("benchmarks", Map.of("hybench-xp", org.sibench.config.BenchmarkFixtures.entry(
+                profile, "postgres", output.resolve("trace"), "xp")));
+        Files.writeString(configuration, yaml.dump(runtime));
+        var result = Generation.run(root, configuration).get(0);
+        var coverage = object(object(result, "query_coverage"), "iq");
+        for (int q=1; q<=6; q++)
+            assertEquals(0L, ((Number) object(coverage, "IQ-" + q).get("successful_queries")).longValue());
+        var budget = object(object(result, "source_evidence"), "request_budget");
+        assertTrue(((Number) budget.get("effective_requests")).longValue() >= 300);
+        assertEquals("passed", org.sibench.replay.ReferenceReplay.run(output.resolve("trace"),
+                new org.sibench.replay.ReplayConfig(false,0,0,0,0,1,4096,60,1, 1 << 20),
+                output.resolve("reference.json")).get("status"));
+    }
+
     private void sharedOutputBudget() throws Exception {
         Path root=Path.of("").toRealPath();
         Path output=Files.createTempDirectory(root.resolve("results/capture"),"postgres-budget-");
@@ -104,7 +136,7 @@ public class PostgresGenerationCheck {
         assertTrue(((Number)budget.get("target_requests")).longValue()>0);
         assertTrue(Files.isRegularFile(output.resolve("generated/oltp_point_select/workload/batch-0/summary.json")));
         assertEquals("passed",org.sibench.replay.ReferenceReplay.run(output.resolve("trace"),
-                new org.sibench.replay.ReplayConfig(false,0,0,0,0,"operation", 1, 4096, 60, 1),output.resolve("reference.json")).get("status"));
+                new org.sibench.replay.ReplayConfig(false,0,0,0,0, 1, 4096, 60, 1, 1 << 20),output.resolve("reference.json")).get("status"));
     }
     @Test public void failedPublicationRetainsTheClosedDatabase() throws Exception {
         Path root=Path.of("").toRealPath();
@@ -127,7 +159,7 @@ public class PostgresGenerationCheck {
     private static Path settings(Path root,Path output) throws Exception {
         String runtime=System.getProperty("sibench.postgres.runtime"),client=System.getProperty("sibench.sysbench.build");
         assertNotNull(runtime);assertNotNull(client);
-        var document=DuckDbGenerationTest.profile("sysbench");var config=object(document,"native");
+        var document=GenerationConfigTest.profile("sysbench");var config=object(document,"native");
         config.put("tables",2);config.put("table-size",512);config.put("threads",2);config.put("prepare_threads",2);
         config.put("build_directory",client);
         config.put("rand-type","uniform");
@@ -148,7 +180,7 @@ public class PostgresGenerationCheck {
         String runtime=System.getProperty("sibench.postgres.runtime"),client=System.getProperty("sibench.sysbench.build");
         assertNotNull(runtime);assertNotNull(client);
         Path root=Path.of("").toRealPath(),output=temporary.getRoot().toPath(),sockets=Files.createTempDirectory("pg-generation-");
-        var document=DuckDbGenerationTest.profile("sysbench");var config=object(document,"native");
+        var document=GenerationConfigTest.profile("sysbench");var config=object(document,"native");
         config.put("tables",2L);config.put("table-size",512L);config.put("threads",2L);config.put("prepare_threads",2L);
         config.put("timeout_minutes",1L);
         var workloads=new LinkedHashMap<String,Object>();
@@ -182,7 +214,7 @@ public class PostgresGenerationCheck {
             var manifest=trace.publish(Map.of("stages",stages));
             assertEquals(1024L,manifest.get("baseline_rows"));assertEquals(secondaryIndexes?2048L:1024L,manifest.get("baseline_operations"));assertEquals(256L,manifest.get("committed_transactions"));
             assertFalse(Files.exists(output.resolve("trace/INCOMPLETE")));
-            org.sibench.replay.ReferenceReplay.run(output.resolve("trace"),new org.sibench.replay.ReplayConfig(secondaryIndexes,0,0,0,0,"operation", 1, 4096, 60, 1),output.resolve("reference.json"));
+            org.sibench.replay.ReferenceReplay.run(output.resolve("trace"),new org.sibench.replay.ReplayConfig(secondaryIndexes,0,0,0,0, 1, 4096, 60, 1, 1 << 20),output.resolve("reference.json"));
             assertFalse(Files.exists(output.resolve("trace/data")));
         }finally{executor.shutdownNow();Files.deleteIfExists(sockets.resolve("capture.sock"));Files.delete(sockets);}
     }

@@ -4,9 +4,9 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.Message;
 import org.sibench.adapters.proto.Mutation;
 import org.sibench.adapters.proto.PutRequest;
+import org.sibench.adapters.proto.DeleteRequest;
 import org.sibench.adapters.proto.TraceOperation;
 import org.sibench.adapters.proto.WriteBatchRequest;
-import org.sibench.capture.IndexOperationTrace;
 import org.sibench.capture.IndexOperationTrace.Operation;
 import org.sibench.replay.ReplayTarget;
 
@@ -19,17 +19,13 @@ import java.util.function.Consumer;
 
 /**
  * Forwards stored Trace requests. Read-group calls retain individual business completion times;
- * their combined validation gates completion. Only baseline writes are batched.
+ * their combined validation gates completion. Write batches arrive complete from the global sender.
  */
 abstract class ServiceClient implements ReplayTarget {
     private final TraceRequests requests;
     private final List<CompletableFuture<List<ByteString>>> groupResults = new ArrayList<>();
     private TraceOperation groupRequest;
     private CompletableFuture<Void> groupResponse;
-    private final List<PutRequest> batch = new ArrayList<>();
-    private long batchWorkUnit;
-    private CompletableFuture<Void> batchResponse;
-
     private static final Consumer<IndexResponse> NO_CHUNKS = chunk -> {
         throw new IllegalStateException("Chunked response to a request without results");
     };
@@ -46,53 +42,36 @@ abstract class ServiceClient implements ReplayTarget {
     abstract CompletableFuture<Void> localSend();
 
     @Override
-    public final void flush() throws IOException {
-        sendBatch();
-    }
-
-    private void sendBatch() throws IOException {
-        if (batch.isEmpty()) return;
-        var request = WriteBatchRequest.newBuilder();
-        for (PutRequest put : batch) request.addMutations(Mutation.newBuilder().setPut(put));
-        var response = batchResponse;
-        batch.clear();
-        batchResponse = null;
-        transmit(request.build(), NO_CHUNKS).whenComplete((result, error) -> {
-            Throwable failure = error;
-            if (failure == null) {
-                try {
-                    requests.checkBatch(result);
-                } catch (IOException mismatch) {
-                    failure = mismatch;
-                }
-            }
-            if (failure == null) response.complete(null);
-            else response.completeExceptionally(failure);
+    public final SendHandle sendBatch(long dispatchSequence, List<Operation> operations, List<TraceOperation> stored)
+            throws IOException {
+        if (groupRequest != null) throw new IOException("Read group interrupted on its client");
+        if (operations.size() < 2 || operations.size() != stored.size()) throw new IOException("Invalid write batch");
+        var batch = WriteBatchRequest.newBuilder();
+        for (int i = 0; i < operations.size(); i++) {
+            if (stored.get(i) == null) throw new IOException("Service replay requires a stored Trace operation");
+            var request = requests.forward(stored.get(i), operations.get(i));
+            var mutation = Mutation.newBuilder();
+            if (request instanceof PutRequest put) mutation.setPut(put);
+            else if (request instanceof DeleteRequest delete) mutation.setDelete(delete);
+            else throw new IOException("Only writes may enter a write batch");
+            batch.addMutations(mutation);
+        }
+        var answer = transmit(batch.build(), NO_CHUNKS);
+        var response = answer.thenApply(result -> {
+            try { requests.checkBatch(result); return (Void) null; }
+            catch (IOException error) { throw new CompletionException(error); }
         });
+        return new SendHandle(localSend(), response);
     }
 
     @Override
     public final SendHandle send(long dispatchSequence, Operation operation, TraceOperation stored) throws IOException {
         if (stored == null) throw new IOException("Service replay requires a stored Trace operation");
         if (operation.grouped()) {
-            sendBatch();
             return sendGroup(operation, stored);
         }
         if (groupRequest != null) throw new IOException("Read group interrupted on its client");
         var request = requests.forward(stored, operation);
-        int limit = requests.baselineBatch();
-        if (limit > 1 && IndexOperationTrace.isBaselineInsert(operation)) {
-            if (!batch.isEmpty() && batchWorkUnit != operation.workUnitId()) sendBatch();
-            if (batch.isEmpty()) {
-                batchWorkUnit = operation.workUnitId();
-                batchResponse = new CompletableFuture<>();
-            }
-            var response = batchResponse;
-            batch.add((PutRequest) request);
-            if (batch.size() == limit) sendBatch();
-            return new SendHandle(localSend(), response);
-        }
-        sendBatch();
         var received = requests.receive(operation, dispatchSequence);
         var answer = transmit(request, received.partial());
         CompletableFuture<Void> response = answer.thenApply(result -> {

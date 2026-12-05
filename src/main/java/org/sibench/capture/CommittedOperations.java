@@ -15,6 +15,12 @@ import static org.sibench.capture.IndexOperationTrace.*;
 final class CommittedOperations {
     static final int MAX_TRANSACTION_OPERATIONS = 1_000_000;
     private final Consumer output;
+    @FunctionalInterface
+    interface TransactionConsumer {
+        /** The list is valid only for the duration of this call and must not be retained or changed. */
+        void accept(long version, java.util.List<Operation> operations) throws IOException;
+    }
+    private final TransactionConsumer transactions;
     private final ArrayList<Operation> pending = new ArrayList<>();
     private record Entry(int table, int index, IndexKey indexedValue, IndexKey primaryKey) {
         Entry(Operation operation) { this(operation.table(), operation.index(), operation.indexedValue(), operation.key()); }
@@ -22,15 +28,16 @@ final class CommittedOperations {
     private record LastWrite(Operation operation, int slot) {}
     private final Map<Entry, LastWrite> lastWrites = new HashMap<>();
     private long transaction, lastVersion, lastCommittedVersion, ordinal, lastSource, sourceOperations, superseded;
-    private Operation begin, mutation, previousExpansion, searchGroup;
+    private Operation mutation, previousExpansion, searchGroup;
     private int expansionMembers, searchMembers;
     private long abortedTransactions, abortedWrites, coalescedWrites, peakBuffered;
     private boolean knownAbort;
     private long retainedAbortReads;
     private long localSearches, pendingContextEntries;
 
-    CommittedOperations(Consumer output) {
+    CommittedOperations(Consumer output, TransactionConsumer transactions) {
         this.output = output;
+        this.transactions = transactions;
     }
 
     void expectAbort() throws IOException {
@@ -111,7 +118,6 @@ final class CommittedOperations {
             ordinal = lastSource = sourceOperations = superseded = pendingContextEntries = 0;
             mutation = previousExpansion = null;
             expansionMembers = 0;
-            begin = operation;
             return;
         }
         if (transaction == 0 || operation.transactionId() != transaction || operation.version() != transaction
@@ -123,22 +129,20 @@ final class CommittedOperations {
         if (aborted) {
             abortedTransactions++;
             abortedWrites += superseded;
-        } else {
-            coalescedWrites += superseded;
-            output.accept(begin);
-        }
+        } else coalescedWrites += superseded;
+        int retained = 0;
         for (Operation member : pending) {
             if (member == null) continue;
             if (aborted) {
                 if (member.kind() == SEARCH) retainAbortRead(member);
                 else abortedWrites++;
-            } else output.accept(member.kind() == SEARCH ? member : member.withExpansion(0, 1));
+            } else pending.set(retained++, member.kind() == SEARCH ? member : member.withExpansion(0, 1));
         }
         if (!aborted) {
-            output.accept(operation);
+            pending.subList(retained, pending.size()).clear();
+            transactions.accept(transaction, pending);
             lastCommittedVersion = transaction;
         }
-        begin = null;
         pending.clear();
         lastWrites.clear();
         lastVersion = transaction;

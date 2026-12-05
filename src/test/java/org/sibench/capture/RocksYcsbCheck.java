@@ -98,6 +98,6 @@ public class RocksYcsbCheck {
             trace.close();var manifest=trace.publish(Map.of("input","hand-controlled API"));
             assertEquals(1L,manifest.get("aborted_transactions"));
         }
-        org.sibench.replay.ReferenceReplay.run(root.resolve("trace"),new org.sibench.replay.ReplayConfig(true,0,0,0,0,"operation", 1, 4096, 60, 1),root.resolve("reference.json"));
+        org.sibench.replay.ReferenceReplay.run(root.resolve("trace"),new org.sibench.replay.ReplayConfig(true,0,0,0,0, 1, 4096, 60, 1, 1 << 20),root.resolve("reference.json"));
     }
 }

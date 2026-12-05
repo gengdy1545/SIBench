@@ -23,7 +23,7 @@ public class IndexCatalogTest {
         assertEquals(
                 IndexKey.parse("timestamp", "2024-01-01T00:00"),
                 catalog.named("idx_loanapps_2").encode("2024-01-01 00:00:00"));
-        // DuckDB CHAR is a VARCHAR alias; trailing spaces remain significant.
+        // Generic string encoding preserves trailing spaces; PostgreSQL CHAR normalization is separate.
         assertEquals(IndexKey.ofText("value   "), catalog.named("idx_transfer_3").encode("value   "));
         assertEquals(
                 IndexKey.ofText("value\t "), catalog.named("idx_transfer_3").encode("value\t "));

@@ -74,7 +74,7 @@ public class BenchmarkSelectionTest {
 
     @Test public void engineDeterminesTheSupportedGenerationMode() throws Exception {
         profiles();var root = temporary.getRoot().toPath();
-        for (String engine : List.of("postgres", "duckdb", "pixels")) {
+        for (String engine : List.of("postgres", "pixels")) {
             var ycsb = entry("ycsb.yaml", engine, "a"); ycsb.put("workload", "workloada");
             assertThrows(IllegalArgumentException.class, () -> BenchmarkSelection.read(root, runtime(Map.of("a", ycsb))));
         }

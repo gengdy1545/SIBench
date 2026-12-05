@@ -43,11 +43,6 @@ public final class SibenchConfig {
         Path file = root.resolve(string(engines, name));
         var settings = engineDocument(file, engine);
         switch (engine) {
-            case DUCKDB -> {
-                keys(settings, Set.of("build_directory", "memory_limit", "threads"), name);
-                require(string(settings, "memory_limit").matches("[1-9][0-9]*(KiB|MiB|GiB)"), "Invalid DuckDB memory_limit");
-                require(positive(settings, "threads") <= 256, "DuckDB threads exceeds 256");
-            }
             case POSTGRES -> {
                 keys(settings, Set.of("build_directory", "settings"), name);
                 postgresSettings(object(settings, "settings"));

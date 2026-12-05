@@ -4,7 +4,7 @@ import java.util.Locale;
 
 /** The database owning source rows, transactions and native capture facts. */
 public enum Engine {
-    DUCKDB, POSTGRES, ROCKSDB, PIXELS;
+    POSTGRES, ROCKSDB, PIXELS;
 
     /** The lowercase name used in selections and engine configuration files. */
     public String configName() {

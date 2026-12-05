@@ -3,10 +3,10 @@
 from graph.config.global_config import BACKGROUND_COLOR, SINGLE_COLUMN_WIDTH
 
 FIGURE_SIZE = (SINGLE_COLUMN_WIDTH, 2.6)
-OPERATION_ORDER = ("get", "scan", "update", "insert")
+OPERATION_ORDER = ("get", "scan", "put", "delete")
 LEGEND_FONT_SIZE = 8
 ANNOTATION_FONT_SIZE = 7
-X_LABEL = "Share of replay operations"
+X_LABEL = "Share of exported requests"
 X_TICKS = (0, 0.2, 0.4, 0.6, 0.8, 1)
 BAR_HEIGHT = 0.7
 BAR_STYLE = {"edgecolor": BACKGROUND_COLOR, "linewidth": 0.4}

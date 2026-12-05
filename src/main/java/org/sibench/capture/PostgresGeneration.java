@@ -104,10 +104,10 @@ final class PostgresGeneration {
             }catch(Exception cleanup){if(primary!=null)primary.addSuppressed(cleanup);else throw cleanup;}
         }
     }
-    /** Upstream CSVs are generated once and loaded with the same native DDL/COPY as DuckDB. */
+    /** Upstream CSVs are generated once and loaded with the same native DDL/COPY as PostgreSQL. */
     private static void loadHybench(Generation.Plan plan,Generation.Input input,PostgresDatabase database,Path output,String url)throws Exception {
         Path load=Files.createDirectory(output.resolve("load"));
-        Generation.hybench(plan,input,load,true,null,Engine.POSTGRES,url,null,()->{});
+        Generation.hybench(plan,input,load,true,url,null,()->{});
         Path data=output.resolve("native/Data_"+string(input.nativeConfig(),"sf"));
         Path script=input.source().source().resolve("conf/load_data_pg.sql"),manifest=load.resolve("inputs.json");
         HybenchInputs.record(data,script,manifest);
@@ -120,7 +120,7 @@ final class PostgresGeneration {
     private static Map<String,Object> runHybench(Generation.Plan plan,Generation.Input input,PostgresDatabase database,
             PostgresCapture capture,Path batch,String phase,String url,Path stop)throws Exception {
         Files.createDirectory(batch);var previous=capture.completedSessions();
-        Generation.hybench(plan,input,batch,false,phase,Engine.POSTGRES,url,stop,capture::check);
+        Generation.hybench(plan,input,batch,false,url,stop,capture::check);
         try(var control=database.connect("source-counts")){capture.awaitSources(control);}
         var sessions=new java.util.ArrayList<>(capture.completedSessions());sessions.removeAll(previous);
         if(sessions.isEmpty())throw new java.io.IOException("HyBench window opened no captured PG session: "+batch);

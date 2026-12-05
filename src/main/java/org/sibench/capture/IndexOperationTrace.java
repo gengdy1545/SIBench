@@ -418,14 +418,16 @@ public final class IndexOperationTrace {
     public interface Consumer {
         void accept(Operation operation) throws IOException;
 
-        /** Keeps the stored service payload beside the views used by semantic validators. */
+        /** Keeps a stored request or transaction header beside its semantic views.
+         * Transaction completion is derived from the header count and delivered through {@link #accept(Operation)}. */
         default void accept(org.sibench.adapters.proto.TraceRecord record, java.util.List<Operation> views)
                 throws IOException {
             for (Operation operation : views) accept(operation);
         }
     }
 
-    /** A stream of operations: a trace file, or one derived when it is read. Returns the count. */
+    /** A stream of operations: a trace file, or one derived when it is read.
+     * Returns the primitive request count, excluding transaction metadata and derived boundary notifications. */
     @FunctionalInterface
     public interface Source {
         long read(Consumer consumer) throws IOException;

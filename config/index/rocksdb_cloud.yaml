@@ -3,14 +3,29 @@ purpose: index_service
 # SIBench service budgets; independent of engine worker counts.
 execution:
   read_threads: 16
-  write_threads: 8
+  write_threads: 32
   statistics: build/services/index/rocksdb_cloud.stats.jsonl
-# Use a fresh local path and object prefix for each run. Configure object_storage in the runtime CONFIG first.
+# Mount EFS at /mnt/efs. Use a fresh database path and object prefix for each run. Configure object_storage in the runtime CONFIG first.
 service:
   backend: rocksdb_cloud
-  path: build/services/index/rocksdb_cloud
+  path: /mnt/efs/sibench/rocksdb_cloud/RUN-ID
   port: 50551
   value: row_id
-  storage: cos://replace-with-your-bucket-APPID/sibench/work/index/rocksdb_cloud/RUN-ID/
-  # Required: also record every write in the engine WAL. false acknowledges from memory; true is the WAL comparison.
-  wal: false
+  storage: s3://replace-with-your-bucket/sibench/work/index/rocksdb_cloud/RUN-ID/
+  # Required: false acknowledges from memory; true waits for WAL synchronization at the database path.
+  wal: true
+engine:
+  # Native options; bytes are binary sizes. Retention follows the upstream cloud default.
+  keep_local_sst_files: false
+  compression: lz4
+  block_cache_bytes: 1073741824
+  block_size_bytes: 4096
+  write_buffer_size_bytes: 67108864
+  max_write_buffer_number: 2
+  min_write_buffer_number_to_merge: 1
+  max_background_jobs: 5
+  # -1 delegates allocation to max_background_jobs.
+  max_background_flushes: -1
+  max_background_compactions: -1
+  pipelined_write: false
+  bottommost_compression: inherit

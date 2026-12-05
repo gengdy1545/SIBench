@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plot load and workload throughput and read/write latency per Trace and backend from replay reports."""
+"""Plot load and workload throughput and read/write RPC latency per Trace and backend from replay reports."""
 
 import argparse
 import csv
@@ -26,6 +26,7 @@ def load_results(results, traces, backends, metrics):
     """Returns {(trace, backend): (values by metric name, report SHA-256)}; rejects missing or unpassed reports."""
     table = {}
     for trace in traces:
+        comparable = None
         for backend in backends:
             path = results / trace["name"] / backend["name"] / "report.json"
             if not path.is_file():
@@ -34,6 +35,20 @@ def load_results(results, traces, backends, metrics):
             report = json.loads(data)
             if report.get("status") != "passed":
                 raise ValueError(f"Replay did not pass: {path}")
+            manifest_path = path.with_name(path.name + ".index-manifest.json")
+            manifest = json.loads(manifest_path.read_text())
+            # These are emitted by the common replay path, not inferred from directory labels.
+            fields = ("index_binding", "workload_trace_sha256", "baseline_trace_sha256",
+                      "last_source_version", "value_kind", "write_ack", "wal", "replay_configuration")
+            identity = {key: manifest[key] for key in fields}
+            if any(identity[key] is None for key in fields):
+                raise ValueError(f"Incomplete comparison identity: {manifest_path}")
+            if comparable is not None and identity != comparable:
+                raise ValueError(f"Incomparable Trace, replay configuration or ACK policy: {manifest_path}")
+            comparable = identity
+            for phase in ("baseline", "workload"):
+                if report["result"][phase]["dispatch"].get("latency_unit") != "rpc":
+                    raise ValueError(f"Replay latency must be measured per RPC: {path}")
             values = {}
             for metric in metrics:
                 node = report["result"]

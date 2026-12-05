@@ -18,7 +18,7 @@ public class SysbenchInputsTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
     @Test public void querySwitchesAreExplicitValidatedAndPassedToBothDrivers() throws Exception {
-        var document = DuckDbGenerationTest.profile("sysbench");
+        var document = GenerationConfigTest.profile("sysbench");
         var n = object(document, "native");
         var workload = new LinkedHashMap<String,Object>(Map.of("script", "oltp_read_write", "events", 10,
                 "rand-zipfian-exp", 0.99, "point-selects", 0, "range-selects", false));

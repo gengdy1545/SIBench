@@ -78,7 +78,7 @@ public class CsvInputTest {
         assertThrows(java.io.IOException.class, () -> CsvInput.open(fixture.output()));
     }
 
-    @Test public void benchmarkIdentityMustBeExplicitOrBoundToRetainedHybenchDdl() throws Exception {
+    @Test public void benchmarkIdentityMustBeExplicitAndMatchTheInput() throws Exception {
         var fixture = fixture();
         var document = CsvInput.open(fixture.output()).manifest();
         var evidence = document.getAsJsonObject("source_evidence");
@@ -87,13 +87,17 @@ public class CsvInputTest {
         Path manifest = fixture.output().resolve("manifest.json");
         Files.writeString(manifest, document.toString());
         assertThrows(java.io.IOException.class, () -> CsvInput.open(fixture.output()));
-        // The retained SF10 artifact has no benchmark tag, but binds the original HyBench DDL.
+        // Even an exact source DDL fingerprint cannot substitute for the benchmark identity.
         evidence.remove("benchmark");
         Files.writeString(manifest, document.toString());
-        assertEquals("hybench", CsvInput.source(fixture.output(), CsvInput.open(fixture.output()).manifest()).benchmark());
-        evidence.getAsJsonObject("benchmark_source").getAsJsonObject("files").addProperty("conf/ddl_pg.sql", "0".repeat(64));
+        var missing = assertThrows(java.io.IOException.class, () -> CsvInput.open(fixture.output()));
+        assertEquals("Missing input benchmark identity", missing.getMessage());
+        evidence.addProperty("benchmark", "unknown");
         Files.writeString(manifest, document.toString());
         assertThrows(java.io.IOException.class, () -> CsvInput.open(fixture.output()));
+        evidence.addProperty("benchmark", "hybench");
+        Files.writeString(manifest, document.toString());
+        assertEquals("hybench", CsvInput.source(fixture.output(), CsvInput.open(fixture.output()).manifest()).benchmark());
     }
 
     @Test public void anUnpublishedDirectoryIsNotAnInput() throws Exception {

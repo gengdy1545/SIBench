@@ -251,7 +251,7 @@ public final class UpdateLocality {
                         config,
                         committed(org.sibench.capture.ProtoTrace.source(trace, manifest, "workload")),
                         output);
-        long encoded = ((Number) report.get("encoded_records")).longValue();
+        long encoded = ((Number) report.get("read_operations")).longValue();
         long expected = manifest.get("workload_operations").getAsLong();
         if (encoded != expected)
             throw new IOException(
@@ -289,7 +289,7 @@ public final class UpdateLocality {
         return consumer -> {
             var pending = new LinkedHashMap<RowKey, List<Operation>>();
             try (var validation = new org.sibench.replay.ReplayProjection(
-                    new org.sibench.replay.ReplayConfig(true, 0, 0, 0, 0, "operation", 1, 4096, 60, 1), true, ignored -> {})) {
+                    new org.sibench.replay.ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), true, ignored -> {})) {
                 long records = source.read(operation -> {
                     validation.accept(operation);
                     if (IndexOperationTrace.isMutation(operation))
@@ -330,7 +330,7 @@ public final class UpdateLocality {
         long encoded = workload.read(windows::accept);
         windows.finish();
         var report = new LinkedHashMap<String, Object>();
-        report.put("encoded_records", encoded);
+        report.put("read_operations", encoded);
         Map<String, Object> business = windows.businessByKind(), secondary = windows.secondaryByKind();
         report.put("business_changes", business);
         report.put("secondary_index_maintenance_operations", secondary);
@@ -344,7 +344,7 @@ public final class UpdateLocality {
                         "delete",
                         ((Long) business.get("delete")) + ((Long) secondary.get("delete"))));
         report.put("searched_accesses", windows.searches);
-        report.put("transaction_control_records", windows.controls);
+        report.put("committed_transactions", windows.transactions);
         report.put("windows", windows.windows);
         report.put("last_window_business_changes", windows.lastWindowBusiness);
         report.put("l0_batch_rule",
@@ -372,7 +372,7 @@ public final class UpdateLocality {
         private final Map<Long, BitSet> cumulativeBlocks = new LinkedHashMap<>();
         private final Map<Long, BitSet> cumulativeBlocksBusiness = new LinkedHashMap<>();
         private final long[] businessKinds = new long[3], secondaryKinds = new long[3];
-        private long searches, controls, businessCount, windows, lastWindowBusiness, cumulativeBusiness;
+        private long searches, transactions, businessCount, windows, lastWindowBusiness, cumulativeBusiness;
         private Window current;
         private int currentWindow;
 
@@ -406,7 +406,7 @@ public final class UpdateLocality {
 
         void accept(Operation operation) throws IOException {
             if (IndexOperationTrace.isControl(operation)) {
-                controls++;
+                if (operation.kind() == IndexOperationTrace.TRANSACTION_COMMIT) transactions++;
                 return;
             }
             if (operation.kind() == IndexOperationTrace.SEARCH) {

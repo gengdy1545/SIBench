@@ -292,6 +292,36 @@ public class IndexServerTest {
         }
     }
 
+    @Test(timeout=10000) public void unknownReadFieldsAreRejectedBeforeBackendExecution() throws Exception {
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        try (var backend=VersionedIndexBackend.create(temporary.getRoot().toPath().resolve("unsupported-read-fields"),ValueKind.ROW_ID)) {
+            var observed = (IndexBackend) java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[]{IndexBackend.class}, (proxy, method, args) -> {
+                        if (method.getName().equals("get") || method.getName().equals("scan")) reads.incrementAndGet();
+                        try { return method.invoke(backend, args); }
+                        catch (java.lang.reflect.InvocationTargetException error) { throw error.getCause(); }
+                    });
+            try (var server=IndexTestSupport.start(0,observed)) {
+                var channel=channel(server.port());
+                try {
+                    var api=stub(channel);
+                    // Unknown length-delimited fields must be rejected even when their payload is empty.
+                    var invalidGet=GetRequest.parseFrom(new byte[]{0x22,0});
+                    var invalidScan=ScanRequest.parseFrom(new byte[]{0x3a,0});
+                    assertTrue(invalidGet.getUnknownFields().hasField(4));
+                    assertTrue(invalidScan.getUnknownFields().hasField(7));
+                    var getError=assertThrows(StatusRuntimeException.class,()->api.get(invalidGet));
+                    var scanError=assertThrows(StatusRuntimeException.class,()->api.scan(invalidScan).hasNext());
+                    for (var error:List.of(getError,scanError)) {
+                        assertEquals(io.grpc.Status.Code.INVALID_ARGUMENT,error.getStatus().getCode());
+                        assertTrue(error.getStatus().getDescription().contains("Unsupported fields"));
+                    }
+                    assertEquals(0, reads.get());
+                } finally { channel.shutdownNow(); }
+            }
+        }
+    }
+
     @Test public void oneBatchReachesTheBackendInOneCall() throws Exception {
         var sizes=new ArrayList<Integer>();
         try(var backend=VersionedIndexBackend.create(temporary.getRoot().toPath().resolve("one-call"),ValueKind.ROW_ID)) {

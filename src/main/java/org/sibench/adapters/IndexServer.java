@@ -12,8 +12,12 @@ import java.util.function.Function;
 public final class IndexServer implements AutoCloseable {
     private final Server server;
     private final IndexExecutor executor;
+    private final IndexBackend backend;
+    private boolean backendClosed;
 
-    private IndexServer(Server server, IndexExecutor executor) { this.server = server; this.executor = executor; }
+    private IndexServer(Server server, IndexExecutor executor, IndexBackend backend) {
+        this.server = server; this.executor = executor; this.backend = backend;
+    }
 
     public static IndexServer start(int port, IndexBackend backend, ServiceConfig.Execution execution) throws IOException {
         var description = backend.describe();
@@ -98,7 +102,7 @@ public final class IndexServer implements AutoCloseable {
         });
         try {
             return new IndexServer(ServerBuilder.forPort(port).addService(bound)
-                    .maxInboundMessageSize(IndexExecution.MAX_MESSAGE_BYTES).build().start(), executor);
+                    .maxInboundMessageSize(IndexExecution.MAX_MESSAGE_BYTES).build().start(), executor, backend);
         } catch (IOException | RuntimeException failure) {
             try { executor.close(); } catch (IOException close) { failure.addSuppressed(close); }
             throw failure;
@@ -117,6 +121,26 @@ public final class IndexServer implements AutoCloseable {
     }
     public int port() { return server.getPort(); }
     public void awaitTermination() throws InterruptedException { server.awaitTermination(); }
+
+    /** Owner shutdown: release backend handles only after transport, storage and maintenance exit. */
+    public synchronized void closeWithBackend() throws IOException {
+        if (backendClosed) return;
+        IOException failure = null;
+        try { close(); } catch (IOException error) { failure = error; }
+        if (server.isTerminated() && executor.backendMayClose()) {
+            backendClosed = true;
+            try { backend.close(); }
+            catch (IOException | RuntimeException error) {
+                if (failure == null) throw error;
+                if (failure instanceof IndexExecutor.StatisticsFailure) {
+                    error.addSuppressed(failure);
+                    throw error;
+                }
+                failure.addSuppressed(error);
+            }
+        }
+        if (failure != null) throw failure;
+    }
     @Override public void close() throws IOException {
         server.shutdownNow();
         try {

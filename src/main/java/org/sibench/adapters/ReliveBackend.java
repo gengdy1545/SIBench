@@ -9,7 +9,6 @@ import org.sibench.adapters.proto.Mutation;
 import org.sibench.adapters.proto.ScanRequest;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HexFormat;
@@ -17,30 +16,30 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.LongAdder;
 
 /**
  * SIBench's backend over embedded Relive clients in this process. Each of the {@code clients}
- * instances owns its metadata connection and manifest cache, as independent callers would; requests
+ * instances owns its metadata connection and segments, as independent callers would; requests
  * rotate among them. The index uses one shard; every write is durable when its future completes.
  */
 public final class ReliveBackend implements IndexBackend {
     private static final int MAX_ROWS = 10_000;
-    // Leave room for the request envelope below Relive's 8 MiB payload limit.
-    private static final int MAX_WRITE_BYTES = 7 << 20;
     private static final String DATA_PREFIX = "00";
-    // Outside the "00" data namespace: the Trace binding, written once at timestamp zero.
-    private static final String BINDING_KEY = "01";
-    private static final Protocol.Scan BINDING_SCAN = point(BINDING_KEY);
+    // Scans of the whole data namespace end before this key.
+    private static final String DATA_END = "01";
 
     private final List<ReliveClient> clients;
     private final String shard;
     private final String location;
     private final ValueKind valueKind;
+    // A batch part's estimated size stays below the client's record limit, leaving room for the record envelope.
+    private final long maxWriteBytes;
     private final AtomicInteger next = new AtomicInteger();
     private volatile String binding;
+    private final LongAdder writeParts = new LongAdder();
 
     public ReliveBackend(Path clientConfig, int count, ValueKind value) throws IOException {
         if (count < 1) throw new IllegalArgumentException("Relive needs at least one client");
@@ -49,6 +48,7 @@ public final class ReliveBackend implements IndexBackend {
         if (config.shards().size() != 1) throw new IOException("The Relive backend serves a single-shard index");
         shard = config.shards().get(0);
         location = config.cfsRoot() + " " + config.metastore().endpoint() + "/" + config.metastore().table();
+        maxWriteBytes = config.maxRecordBytes() / 8L * 7;
         ReliveClient.initialize(config);
         var opened = new ArrayList<ReliveClient>();
         try {
@@ -63,7 +63,7 @@ public final class ReliveBackend implements IndexBackend {
     private ReliveClient client() { return clients.get(Math.floorMod(next.getAndIncrement(), clients.size())); }
 
     @Override public IndexDescription describe() {
-        return new IndexDescription("relive", valueKind, Acknowledgement.ACK_WAL, true, "cfs_fsync_metadata_commit", location);
+        return new IndexDescription("relive", valueKind, Acknowledgement.ACK_WAL, true, "cfs_segment_append_fsync", location);
     }
 
     @Override public void bind(String supplied) throws IOException {
@@ -73,19 +73,12 @@ public final class ReliveBackend implements IndexBackend {
         synchronized (this) {
             if (selected.equals(binding)) return;
             if (binding != null) throw new IOException("Relive index belongs to another input");
-            byte[] identity = selected.getBytes(StandardCharsets.UTF_8);
-            String value = HexFormat.of().formatHex(identity);
-            var client = client();
             try {
-                // A deterministic request ID makes concurrent binders of the same input one commit.
-                client.write(shard, UUID.nameUUIDFromBytes(identity),
-                        new Protocol.Write(List.of(new Protocol.Mutation(BINDING_KEY, 0, value))));
+                // The catalog records one binding; every client and process must name the same input.
+                client().bind(selected);
             } catch (ReliveClient.Conflict other) {
                 throw new IOException("Relive index holds another input than " + selected, other);
             }
-            String[] stored = {null};
-            client.stream(shard, new Protocol.Read(0, List.of(BINDING_SCAN)), sink((key, found) -> stored[0] = found));
-            if (!value.equals(stored[0])) throw new IOException("Relive index holds another input than " + selected);
             binding = selected;
         }
     }
@@ -94,7 +87,7 @@ public final class ReliveBackend implements IndexBackend {
         if (binding == null) bind("ordinary-callers");
     }
 
-    /** The common backend interface permits synchronous work before returning a completed future. */
+    /** Acknowledges a split batch only after every part is durable. */
     @Override public CompletableFuture<Void> writeBatchAsync(List<Mutation> writes) throws IOException {
         requireBinding();
         var rows = new ArrayList<Protocol.Mutation>(Math.min(writes.size(), MAX_ROWS));
@@ -103,7 +96,7 @@ public final class ReliveBackend implements IndexBackend {
         for (var write : writes) {
             var row = encodeMutation(write);
             long size = row.key().length() + (row.value() == null ? 0 : row.value().length()) + 64L;
-            if (rows.size() == MAX_ROWS || bytes + size > MAX_WRITE_BYTES) {
+            if (!rows.isEmpty() && (rows.size() == MAX_ROWS || bytes + size > maxWriteBytes)) {
                 commit(client, rows);
                 rows.clear();
                 bytes = 0;
@@ -116,8 +109,9 @@ public final class ReliveBackend implements IndexBackend {
     }
 
     private void commit(ReliveClient client, List<Protocol.Mutation> rows) throws IOException {
-        var ack = client.write(shard, UUID.randomUUID(), new Protocol.Write(rows));
+        var ack = client.write(shard, new Protocol.Write(rows));
         if (ack.rows() != rows.size()) throw new IOException("Incomplete Relive write acknowledgement");
+        writeParts.increment();
     }
 
     private static Protocol.Mutation encodeMutation(Mutation mutation) {
@@ -133,6 +127,7 @@ public final class ReliveBackend implements IndexBackend {
     @Override public ByteString get(GetRequest get) throws IOException {
         requireBinding();
         if (get.getLocalWritesCount() != 0) {
+            // A private write of the key decides the answer without a store read.
             var local = get.getLocalWrites(0);
             return local.hasPut() ? local.getPut().getValue() : null;
         }
@@ -145,7 +140,7 @@ public final class ReliveBackend implements IndexBackend {
     @Override public void scan(ScanRequest scan, ValueSink sink) throws IOException {
         requireBinding();
         String start = scan.hasStartKey() ? encodeKey(scan.getStartKey()) : DATA_PREFIX;
-        String end = scan.hasEndKey() ? encodeKey(scan.getEndKey()) : BINDING_KEY;
+        String end = scan.hasEndKey() ? encodeKey(scan.getEndKey()) : DATA_END;
         if (start.compareTo(end) >= 0) return;
         var merge = new PrivateScan(scan, sink, ByteString::toByteArray);
         long limit = scan.getLocalWritesCount() == 0 ? scan.getLimit() : 0;
@@ -183,29 +178,56 @@ public final class ReliveBackend implements IndexBackend {
         return HexFormat.of().parseHex(key, DATA_PREFIX.length(), key.length());
     }
 
+    /** Sums of every client's counters and read counters; each timing histogram is merged across clients and described like CallTimes. */
     @Override public Map<String, Object> statistics() {
-        var totals = new LinkedHashMap<String, Object>();
-        long requests = 0, retries = 0, metadataNanos = 0, casNanos = 0, stageNanos = 0, readNanos = 0;
+        var counts = new LinkedHashMap<String, Long>();
+        var reads = new LinkedHashMap<String, Long>();
+        var timings = new LinkedHashMap<String, long[]>();
         for (var client : clients) {
             var stats = client.stats();
-            requests += stats.databaseRequests();
-            retries += stats.casRetries();
-            metadataNanos += stats.metadataNanos();
-            casNanos += stats.casNanos();
-            stageNanos += stats.stageNanos();
-            readNanos += stats.readNanos();
+            counts.merge("metadata_requests", stats.databaseRequests(), Long::sum);
+            counts.merge("publications", stats.publications(), Long::sum);
+            counts.merge("publication_retries", stats.publicationRetries(), Long::sum);
+            counts.merge("queries", stats.queries(), Long::sum);
+            counts.merge("writes", stats.writes(), Long::sum);
+            counts.merge("written_rows", stats.writtenRows(), Long::sum);
+            counts.merge("appended_bytes", stats.appendedBytes(), Long::sum);
+            counts.merge("prepared_segments", stats.preparedSegments(), Long::sum);
+            counts.merge("preparation_failures", stats.preparationFailures(), Long::sum);
+            counts.merge("rotations", stats.rotations(), Long::sum);
+            counts.merge("rotation_failures", stats.rotationFailures(), Long::sum);
+            counts.merge("spare_waits_in_flight", stats.spareWaitsInFlight(), Long::sum);
+            counts.merge("spare_waits_after_failure", stats.spareWaitsAfterFailure(), Long::sum);
+            counts.merge("activation_waiting_writes", stats.activationWaitingWrites(), Long::sum);
+            counts.merge("sealed_segments", stats.sealedSegments(), Long::sum);
+            counts.merge("seal_failures", stats.sealFailures(), Long::sum);
+            counts.merge("metadata_nanos", stats.metadataNanos(), Long::sum);
+            counts.merge("segment_read_nanos", stats.segmentReadNanos(), Long::sum);
+            counts.merge("query_nanos", stats.queryNanos(), Long::sum);
+            counts.merge("run_opens", stats.runOpens(), Long::sum);
+            stats.reads().forEach((name, count) -> reads.merge(name, count, Long::sum));
+            stats.timings().forEach((name, histogram) -> timings.merge(name, histogram, ReliveBackend::sum));
         }
+        var totals = new LinkedHashMap<String, Object>();
         totals.put("clients", clients.size());
-        totals.put("metadata_requests", requests);
-        totals.put("cas_retries", retries);
-        totals.put("metadata_nanos", metadataNanos);
-        totals.put("cas_nanos", casNanos);
-        totals.put("stage_nanos", stageNanos);
-        totals.put("read_nanos", readNanos);
+        totals.putAll(counts);
+        totals.put("reads", reads);
+        var described = new LinkedHashMap<String, Object>();
+        timings.forEach((name, histogram) -> described.put(name, CallTimes.describe(histogram)));
+        totals.put("timings", described);
+        totals.put("write_parts", writeParts.sum());
+        // Shared by every client of this process: layout cache, metadata and I/O counters.
+        totals.put("process", ReliveClient.processStats());
         return totals;
     }
 
-    // Each successful write already forced its files and committed its metadata.
+    private static long[] sum(long[] first, long[] second) {
+        var total = first.clone();
+        for (int i = 0; i < total.length; i++) total[i] += second[i];
+        return total;
+    }
+
+    // Each successful write already forced its segment record.
     @Override public void flush() {}
 
     @Override public void close() { clients.forEach(ReliveClient::close); }

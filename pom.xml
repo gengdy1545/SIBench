@@ -12,7 +12,7 @@
     <sibench.build.directory>${project.basedir}/build/sibench</sibench.build.directory>
     <grpc.version>1.74.0</grpc.version>
     <protobuf.version>3.25.5</protobuf.version>
-    <duckdb.build.directory>${project.basedir}/build/services/duckdb</duckdb.build.directory>
+    <postgres.build.directory>${project.basedir}/build/services/postgres</postgres.build.directory>
     <rocksdb.build.directory>${project.basedir}/build/services/rocksdb</rocksdb.build.directory>
   </properties>
   <dependencies>
@@ -147,8 +147,8 @@
         <version>3.2.5</version>
         <configuration>
           <systemPropertyVariables>
-            <!-- Default DuckDB tests exercise the instrumented engine through its socket host. -->
-            <sibench.duckdb.host>${duckdb.build.directory}/duckdb_host</sibench.duckdb.host>
+            <!-- Shared SQL correctness tests use the pinned, instrumented PostgreSQL runtime. -->
+            <sibench.postgres.runtime>${postgres.build.directory}/runtime</sibench.postgres.runtime>
           </systemPropertyVariables>
         </configuration>
       </plugin>

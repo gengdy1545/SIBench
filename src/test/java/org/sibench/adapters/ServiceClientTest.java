@@ -120,7 +120,6 @@ public class ServiceClientTest {
     @Test
     public void anInterruptedGroupIsRefused() throws IOException {
         var requests = new TraceRequests(ValueKind.ROW_ID);
-        requests.baselineBatch(2);
         var client = new Recorder(requests);
         var members = List.of(member(0, 2, 1, IndexOperationTrace.UNION_GROUP),
                 member(1, 2, 1, IndexOperationTrace.UNION_GROUP));
@@ -138,46 +137,41 @@ public class ServiceClientTest {
                 .withWorkUnitId(unit);
     }
 
+    private static org.sibench.replay.ReplayTarget.SendHandle batch(ServiceClient client, long sequence, Operation... operations)
+            throws IOException {
+        var stored = new ArrayList<TraceOperation>();
+        for (var operation : operations) stored.add(TraceRequestsTest.stored(operation));
+        return client.sendBatch(sequence, List.of(operations), stored);
+    }
+
     @Test
-    public void baselineInsertsTravelInBatchesFlushedByUnitOtherRequestsAndFlush() throws IOException {
-        var requests = new TraceRequests(ValueKind.ROW_ID);
-        requests.baselineBatch(3);
-        var client = new Recorder(requests);
-        var responses = new ArrayList<java.util.concurrent.CompletableFuture<Void>>();
-        for (long key = 1; key <= 3; key++)
-            responses.add(send(client, key, insert(key, key, 1)).response().toCompletableFuture());
+    public void completeMixedWriteBatchesAreTransmittedImmediately() throws IOException {
+        var client = new Recorder(new TraceRequests(ValueKind.ROW_ID));
+        var put = IndexOperationTrace.write(1, IndexOperationTrace.UPSERT, 3, 0, IndexKey.ofInt(7), 11, 1, 2, 7);
+        var delete = IndexOperationTrace.write(2, IndexOperationTrace.LOGICAL_DELETE, 4, 0, IndexKey.ofInt(8), 11, 0, 0, 8);
+        batch(client, 1, put, delete).response().toCompletableFuture().join();
         assertEquals(1, client.sent.size());
-        assertEquals(3, ((WriteBatchRequest) client.sent.get(0)).getMutationsCount());
-        assertTrue(responses.stream().allMatch(java.util.concurrent.CompletableFuture::isDone));
-        // A new work unit sends the held part of the previous one first.
-        send(client, 4, insert(4, 4, 1));
-        send(client, 5, insert(5, 5, 2));
+        var wire = (WriteBatchRequest) client.sent.get(0);
+        assertEquals(2, wire.getMutationsCount());
+        assertEquals(11, wire.getMutations(0).getPut().getTs());
+        assertEquals(11, wire.getMutations(1).getDelete().getTs());
+        assertEquals(new IndexEntry(4, 0, null, IndexKey.ofInt(8)).bytes(), wire.getMutations(1).getDelete().getKey());
+        // A following ordinary request is sent directly, with no client-local batch to flush.
+        send(client, 2, insert(3, 9, 1));
         assertEquals(2, client.sent.size());
-        assertEquals(1, ((WriteBatchRequest) client.sent.get(1)).getMutationsCount());
-        // Any other request sends the held inserts before it.
-        send(client, 6, IndexOperationTrace.write(6, IndexOperationTrace.UPSERT, 3, 0, IndexKey.ofInt(6), 1, 1, 6, 6));
-        assertEquals(4, client.sent.size());
-        assertEquals(1, ((WriteBatchRequest) client.sent.get(2)).getMutationsCount());
-        assertTrue(client.sent.get(3) instanceof PutRequest);
-        send(client, 7, insert(7, 7, 3));
-        assertEquals(4, client.sent.size());
-        client.flush();
-        assertEquals(5, client.sent.size());
-        assertEquals(1, ((WriteBatchRequest) client.sent.get(4)).getMutationsCount());
+        assertTrue(client.sent.get(1) instanceof PutRequest);
     }
 
     @Test
     public void storedPayloadsReachTheTransportWithoutReconstruction() throws Exception {
         var encoded = new TraceRequests(ValueKind.ROW_ID);
         var requests = new TraceRequests(ValueKind.ROW_ID);
-        requests.baselineBatch(2);
         var client = new Recorder(requests);
         var first = insert(1, 1, 1);
         var second = insert(2, 2, 1);
         var a = TraceOperation.newBuilder().setPut((PutRequest) encoded.request(first)).build();
         var b = TraceOperation.newBuilder().setPut((PutRequest) encoded.request(second)).build();
-        client.send(1, first, a);
-        client.send(2, second, b).response().toCompletableFuture().join();
+        client.sendBatch(1, List.of(first, second), List.of(a, b)).response().toCompletableFuture().join();
         assertSame(a.getPut(), ((WriteBatchRequest) client.sent.get(0)).getMutations(0).getPut());
         assertSame(b.getPut(), ((WriteBatchRequest) client.sent.get(0)).getMutations(1).getPut());
         var update = IndexOperationTrace.write(3, IndexOperationTrace.UPSERT, 3, 0, IndexKey.ofInt(1),
@@ -209,10 +203,8 @@ public class ServiceClientTest {
     public void baselineBatchesPreserveKeysVersionsAndSelectedValues() throws IOException {
         for (var kind : List.of(ValueKind.ROW_ID, ValueKind.LOCATOR)) {
             var requests = new TraceRequests(kind);
-            requests.baselineBatch(2);
-            var client = new Recorder(requests);
-            send(client, 1, insert(1, 7, 1));
-            send(client, 2, insert(2, 8, 1)).response().toCompletableFuture().join();
+                var client = new Recorder(requests);
+            batch(client, 1, insert(1, 7, 1), insert(2, 8, 1)).response().toCompletableFuture().join();
             var batch = (WriteBatchRequest) client.sent.get(0);
             assertEquals(2, batch.getMutationsCount());
             for (int i = 0; i < 2; i++) {
@@ -226,9 +218,8 @@ public class ServiceClientTest {
     }
 
     @Test
-    public void aFailedBatchFailsEveryInsertInIt() throws IOException {
+    public void aFailedBatchHasNoSuccessfulResponse() throws IOException {
         var requests = new TraceRequests(ValueKind.ROW_ID);
-        requests.baselineBatch(2);
         var client = new ServiceClient(requests) {
             @Override
             java.util.concurrent.CompletableFuture<IndexResponse> transmit(
@@ -240,9 +231,7 @@ public class ServiceClientTest {
                 return java.util.concurrent.CompletableFuture.completedFuture(null);
             }
         };
-        var first = send(client, 1, insert(1, 1, 1)).response().toCompletableFuture();
-        var second = send(client, 2, insert(2, 2, 1)).response().toCompletableFuture();
-        assertTrue(first.isCompletedExceptionally());
-        assertTrue(second.isCompletedExceptionally());
+        var response = batch(client, 1, insert(1, 1, 1), insert(2, 2, 1)).response().toCompletableFuture();
+        assertTrue(response.isCompletedExceptionally());
     }
 }

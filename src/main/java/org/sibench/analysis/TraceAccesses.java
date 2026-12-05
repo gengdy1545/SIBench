@@ -59,7 +59,7 @@ public final class TraceAccesses {
         String identity = Digests.sha256(trace.resolve("manifest.json"));
         TraceManifest.requireValue(manifest, ValueKind.ROW_ID);
         var input = ReplayInput.prepare(trace, manifest,
-                new ReplayConfig(TraceManifest.secondaryIndexes(manifest), 0, 0, 0, 0, "operation", 1, 4096, 60, 1));
+                new ReplayConfig(TraceManifest.secondaryIndexes(manifest), 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20));
         Files.createDirectories(output);
         Files.deleteIfExists(output.resolve("summary.json"));
         var workingRoot = Path.of("build/sibench/analysis");
@@ -103,7 +103,8 @@ public final class TraceAccesses {
     private static IndexOperationTrace.Consumer records(Handler handler) {
         return new IndexOperationTrace.Consumer() {
             @Override public void accept(Operation operation) throws IOException {
-                throw new IOException("Access analysis requires stored Trace payloads");
+                if (!IndexOperationTrace.isControl(operation))
+                    throw new IOException("Access analysis requires stored Trace payloads");
             }
             @Override public void accept(TraceRecord record, List<Operation> views) throws IOException {
                 if (record.hasOperation()) handler.accept(record.getOperation(), views);

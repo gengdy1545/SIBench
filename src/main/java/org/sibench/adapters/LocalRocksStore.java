@@ -168,12 +168,14 @@ final class LocalRocksStore implements OrderedStore {
     }
 
     @Override
-    public String property(String name) throws IOException {
-        try {
-            return db.getProperty(name);
-        } catch (RocksDBException error) {
-            return null;
-        }
+    public java.util.Map<String, String> properties() {
+        return RocksDbStatistics.read(name -> {
+            try {
+                return db.getProperty(name);
+            } catch (RocksDBException error) {
+                return null;
+            }
+        });
     }
 
     @Override

@@ -47,12 +47,20 @@ public final class CdcPreparation {
         Path build = NativeBuildCheck.engineDirectory(root, settings, "pixels").toRealPath();
         var plan = Generation.inputs(root, runtime, List.of(selection),
                 Map.of(Engine.PIXELS, new Generation.NativeBuild(build, PixelsBuild.verifySource(root, build), settings)), null);
-        if (selected.benchmark().equals("sysbench")) SysbenchInputs.requireWorkload(plan.inputs().get(0));
+        requireWorkload(plan.inputs().get(0));
         return plan;
+    }
+
+    static void requireWorkload(Generation.Input input) {
+        if (input.selection().benchmark().equals("sysbench")) SysbenchInputs.requireWorkload(input);
+        else if (input.selection().workload().equals("xp"))
+            require(integer(input.nativeConfig(), "xp_query_clients") == 0,
+                    "Pixels CDC requires HyBench native.xp_query_clients: 0; configure the upstream workload explicitly");
     }
 
     static Map<String, Object> generate(Generation.Plan plan, CsvInput.Verified csv) throws Exception {
         var input = plan.inputs().get(0);
+        requireWorkload(input);
         var build = plan.engines().get(Engine.PIXELS);
         boolean sysbench = input.selection().benchmark().equals("sysbench");
         if (!sysbench) HybenchInputs.requireCompatible(csv, input);
@@ -95,16 +103,14 @@ public final class CdcPreparation {
                 try (var capture = CdcCapture.start(build.directory(), build.settings(), output.resolve("sink"), spec, database.port())) {
                     awaitSlot(database, capture.process(), capture::check);
                     var stages = new LinkedHashMap<String, Object>();
-                    int marker = 0;
-                    for (String phase : sysbench ? List.of(input.selection().workload()) : List.of("tp", "xp")) {
-                        Path stage = Files.createDirectory(output.resolve(phase));
-                        long phaseStart = System.nanoTime();
-                        if (sysbench) PostgresSysbench.cdc(plan, input, database, stage, false, capture::check);
-                        else Generation.hybench(plan, input, stage, false, phase, Engine.POSTGRES, url, null, capture::check);
-                        String id = marker(database, capture, ++marker);
-                        stages.put(phase, Map.of("marker_transaction", id, "counts", capture.counts(),
-                                "seconds", seconds(phaseStart), "summary_sha256", Digests.sha256(stage.resolve("summary.json"))));
-                    }
+                    String workload = input.selection().workload();
+                    Path stage = Files.createDirectory(output.resolve(workload));
+                    long workloadStart = System.nanoTime();
+                    if (sysbench) PostgresSysbench.cdc(plan, input, database, stage, false, capture::check);
+                    else Generation.hybench(plan, input, stage, false,  url, null, capture::check);
+                    String id = marker(database, capture, 1);
+                    stages.put(workload, Map.of("marker_transaction", id, "counts", capture.counts(),
+                            "seconds", seconds(workloadStart), "summary_sha256", Digests.sha256(stage.resolve("summary.json"))));
                     capture.finish();
                     if (sysbench) {
                         long events = positive(object(object(input.nativeConfig(), "workloads"), input.selection().workload()), "events");
@@ -119,9 +125,10 @@ public final class CdcPreparation {
                     Path core = NativeProcess.self();
                     evidence.put("core_sha256", Files.isDirectory(core) ? PixelsBuild.treeSha256(core) : Digests.sha256(core));
                     evidence.put("benchmark", input.selection().benchmark());
+                    evidence.put("workload", input.selection().workload());
                     evidence.put("workload_scope", sysbench
                             ? "Sysbench oltp_read_write; point/range SELECTs disabled; configured transaction events, no Index Trace request budget"
-                            : "HyBench TP/AT; AP and IQ disabled; configured phase durations, no Index Trace request budget");
+                            : "HyBench " + input.selection().workload() + "; AP and IQ disabled; configured duration, no Index Trace request budget");
                     evidence.put("stages", stages);
                     evidence.put("effective_config_sha256", Digests.sha256(output.resolve("effective-config.json")));
                     if (!sysbench) evidence.put("parameters_sha256", Digests.sha256(output.resolve("native/parameters/parameters.toml")));

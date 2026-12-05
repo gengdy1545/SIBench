@@ -118,10 +118,13 @@ JNIEXPORT jstring JNICALL Java_org_sibench_adapters_CloudRocksStore_version(JNIE
   return env->NewStringUTF(version.c_str());
 }
 
-JNIEXPORT jlong JNICALL Java_org_sibench_adapters_CloudRocksStore_openStore(
+JNIEXPORT jlong JNICALL Java_org_sibench_adapters_CloudRocksStore_openWithStorageOptions(
     JNIEnv* env, jclass, jstring path, jstring bucket, jstring object_path, jstring region,
     jstring endpoint, jboolean virtual_addressing, jstring access_key, jstring secret_key,
-    jstring session_token, jboolean create, jboolean wal) {
+    jstring session_token, jboolean create, jboolean wal, jlong block_cache_bytes,
+    jint block_size_bytes, jlong write_buffer_size_bytes, jint max_write_buffer_number,
+    jint min_write_buffer_number_to_merge, jint max_background_jobs, jint max_background_flushes,
+    jint max_background_compactions, jboolean pipelined_write, jstring bottommost_compression, jstring compression, jboolean keep_local_sst_files) {
   InitAws();
   auto store = std::make_unique<Store>();
   Requests* requests = &store->requests;
@@ -139,7 +142,7 @@ JNIEXPORT jlong JNICALL Java_org_sibench_adapters_CloudRocksStore_openStore(
     options->SetObjectPath(Text(env, object_path));
     options->SetRegion(Text(env, region));
   }
-  cloud.keep_local_sst_files = true;
+  cloud.keep_local_sst_files = keep_local_sst_files;
   cloud.keep_local_log_files = true;
   cloud.create_bucket_if_missing = false;
   std::string host = Text(env, endpoint);
@@ -175,12 +178,21 @@ JNIEXPORT jlong JNICALL Java_org_sibench_adapters_CloudRocksStore_openStore(
   store->env = CloudFileSystemEnv::NewCompositeEnv(Env::Default(), store->fs);
   Options options;
   options.env = store->env.get();
-  // Comparison settings shared with the SlateDB binding: LZ4 blocks, a 1 GiB data block cache and
-  // four concurrent compactions (one flush job plus four compaction jobs).
-  options.compression = kLZ4Compression;
-  options.max_background_jobs = 5;
+  // Java validates the selected service YAML before entering the native library.
+  options.compression = Text(env, compression) == "lz4" ? kLZ4Compression : kNoCompression;
+  const auto bottommost = Text(env, bottommost_compression);
+  options.bottommost_compression = bottommost == "zstd" ? kZSTD
+      : bottommost == "lz4" ? kLZ4Compression : kDisableCompressionOption;
+  options.write_buffer_size = static_cast<size_t>(write_buffer_size_bytes);
+  options.max_write_buffer_number = max_write_buffer_number;
+  options.min_write_buffer_number_to_merge = min_write_buffer_number_to_merge;
+  options.max_background_jobs = max_background_jobs;
+  options.max_background_flushes = max_background_flushes;
+  options.max_background_compactions = max_background_compactions;
+  options.enable_pipelined_write = pipelined_write;
   BlockBasedTableOptions table;
-  table.block_cache = NewLRUCache(size_t{1} << 30);
+  table.block_cache = NewLRUCache(static_cast<size_t>(block_cache_bytes));
+  table.block_size = static_cast<uint64_t>(block_size_bytes);
   options.table_factory.reset(NewBlockBasedTableFactory(table));
   // Reopening may start from the bucket alone; the caller refuses a database it did not create.
   options.create_if_missing = true;
@@ -191,6 +203,7 @@ JNIEXPORT jlong JNICALL Java_org_sibench_adapters_CloudRocksStore_openStore(
     return 0;
   }
   store->write.disableWAL = !wal;
+  store->write.sync = wal;
   return reinterpret_cast<jlong>(store.release());
 }
 

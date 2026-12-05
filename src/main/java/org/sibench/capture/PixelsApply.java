@@ -15,6 +15,7 @@ final class PixelsApply implements AutoCloseable {
     private final Socket socket;
     private final DataOutputStream frames;
     private final PixelsCapture capture;
+    private final PixelsRequestBudget budget;
     private final Path freshnessReport;
     private final Map<Long, Long> pending = new HashMap<>();
     private final Thread reader;
@@ -23,7 +24,7 @@ final class PixelsApply implements AutoCloseable {
     private boolean ended, finished;
 
     static PixelsApply start(Path build, Map<String, Object> settings, Path root, Path pixelsConfig,
-            PixelsCapture capture, Map<String, Object> freshness, Map<String, Object> trino) throws Exception {
+            PixelsCapture capture, PixelsRequestBudget budget, Map<String, Object> freshness, Map<String, Object> trino) throws Exception {
         // File application never connects to PostgreSQL; it gets no Debezium source settings.
         String properties = PixelsSink.properties(object(settings, "sink_properties"), root, null);
         var options = new ArrayList<String>();
@@ -43,14 +44,15 @@ final class PixelsApply implements AutoCloseable {
         }
         var sink = PixelsSink.start(build, settings, root, properties, options, Map.of("PIXELS_CONFIG", pixelsConfig.toString()),
                 "org.sibench.pixels.ProtoApply");
-        return new PixelsApply(sink.process(), sink.socket(), sink.reports(), capture,
+        return new PixelsApply(sink.process(), sink.socket(), sink.reports(), capture, budget,
                 bool(freshness, "enabled") ? root.resolve("freshness.csv") : null);
     }
 
-    private PixelsApply(Process process, Socket socket, BufferedReader lines, PixelsCapture capture, Path freshnessReport) {
+    PixelsApply(Process process, Socket socket, BufferedReader lines, PixelsCapture capture, PixelsRequestBudget budget, Path freshnessReport) {
         this.process = process;
         this.socket = socket;
         this.capture = capture;
+        this.budget = budget;
         this.freshnessReport = freshnessReport;
         frames = new DataOutputStream(new BufferedOutputStream(process.getOutputStream(), 1 << 20));
         reader = new Thread(() -> {
@@ -116,6 +118,22 @@ final class PixelsApply implements AutoCloseable {
         frames.writeInt(table);
         frames.writeInt(bytes.length);
         frames.write(bytes);
+    }
+
+    /** Budget-free runs retain their existing streaming behavior. */
+    boolean admit() throws Exception {
+        if (budget == null) return true;
+        while (true) {
+            check();
+            switch (budget.admit()) {
+                case ACCEPT: return true;
+                case STOP: return false;
+                case WAIT:
+                    // Small transactions may still be in the pipe buffer when the window fills.
+                    frames.flush();
+                    budget.awaitProgress();
+            }
+        }
     }
 
     void finish(CdcInput.Counts expected, Duration timeout) throws Exception {

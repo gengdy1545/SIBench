@@ -16,10 +16,10 @@ public class ReplayConfigTest {
               secondary_indexes: {enabled: false}
               service: {endpoint: 'test-host:50599', value: row_id}
             replay:
-              dispatch_mode: operation
               client_count: 64
               max_in_flight: 4096
-              baseline_batch_operations: 64
+              write_batch_operations: 64
+              write_batch_bytes: 1048576
               request_timeout_seconds: 600
             """;
 
@@ -41,8 +41,8 @@ public class ReplayConfigTest {
         assertEquals(4096, simple.maxInFlight());
         assertEquals(600, simple.requestTimeoutSeconds());
         // An omitted dispatch setting would otherwise replay with a different client count or timeout.
-        for (String key : java.util.List.of("dispatch_mode", "client_count", "max_in_flight",
-                "request_timeout_seconds", "baseline_batch_operations")) {
+        for (String key : java.util.List.of("client_count", "max_in_flight",
+                "request_timeout_seconds", "write_batch_operations", "write_batch_bytes")) {
             var omitted = parse(template);
             var replay = object(omitted, "replay");
             replay.remove(key);
@@ -52,28 +52,22 @@ public class ReplayConfigTest {
         }
         for (int clients : new int[] {64, 128})
             assertEquals(clients, ReplayConfig.from(parse(template.replace("client_count: 64", "client_count: " + clients)
-                    .replace("baseline_batch_operations: 64", "baseline_batch_operations: " + 4096 / clients))).clientCount());
-        assertEquals(64, simple.baselineBatchOperations());
-        // Every client holding a partial batch must still leave an in-flight slot.
-        for (String invalid : new String[] {"0", "66", "\"64\""})
+                    .replace("write_batch_operations: 64", "write_batch_operations: " + 4096 / clients))).clientCount());
+        assertEquals(64, simple.writeBatchOperations());
+        assertEquals(1048576, simple.writeBatchBytes());
+        for (String invalid : new String[] {"0", "4097", "\"64\""})
             assertThrows(invalid, IllegalArgumentException.class, () -> ReplayConfig.from(parse(
-                    template.replace("baseline_batch_operations: 64", "baseline_batch_operations: " + invalid))));
-        assertThrows(IllegalArgumentException.class, () -> ReplayConfig.from(parse(template.replace("client_count: 64", "client_count: 128"))));
-        assertEquals("operation", simple.dispatchMode());
-        assertEquals(
-                "transaction",
-                ReplayConfig.from(
-                                parse(
-                                        template
-                                                .replace(
-                                                        "dispatch_mode: operation",
-                                                        "dispatch_mode: transaction")))
-                        .dispatchMode());
+                    template.replace("write_batch_operations: 64", "write_batch_operations: " + invalid))));
+        for (int invalid : new int[] {0, -1, 33554433})
+            assertThrows(IllegalArgumentException.class, () -> ReplayConfig.from(parse(
+                    template.replace("write_batch_bytes: 1048576", "write_batch_bytes: " + invalid))));
+        // Complete batches are assembled centrally; the cap does not depend on the client count.
+        assertEquals(128, ReplayConfig.from(parse(template.replace("client_count: 64", "client_count: 128"))).clientCount());
         assertEquals(0, simple.requiredOperations());
         var longDocument = parse(template);
         var replay = object(longDocument, "replay");
         replay.put("client_count", 128);
-        replay.put("baseline_batch_operations", 32);
+        replay.put("write_batch_operations", 32);
         replay.put("trace_budget", Map.of("duration_seconds", 1800,
                 "planned_operations_per_second", 300000,
                 "warmup_operations", 18000000, "reserve_percent", 20));
@@ -81,14 +75,14 @@ public class ReplayConfigTest {
         var longRun = ReplayConfig.from(longDocument);
         assertEquals(666000000, longRun.requiredOperations());
         assertEquals(128, longRun.clientCount());
-        assertEquals(2, new ReplayConfig(false, 1, 1, 0, 1, "operation", 1, 4096, 60, 1).requiredOperations());
-        assertEquals(120, new ReplayConfig(false, 1, 100, 0, 20, "operation", 1, 4096, 60, 1).requiredOperations());
+        assertEquals(2, new ReplayConfig(false, 1, 1, 0, 1, 1, 4096, 60, 1, 1 << 20).requiredOperations());
+        assertEquals(120, new ReplayConfig(false, 1, 100, 0, 20, 1, 4096, 60, 1, 1 << 20).requiredOperations());
         assertThrows(
                 ArithmeticException.class,
-                () -> new ReplayConfig(true, Long.MAX_VALUE, 2, 0, 0, "operation", 1, 4096, 60, 1));
+                () -> new ReplayConfig(true, Long.MAX_VALUE, 2, 0, 0, 1, 4096, 60, 1, 1 << 20));
         assertThrows(
                 ArithmeticException.class,
-                () -> new ReplayConfig(true, 1, Long.MAX_VALUE, 0, 100, "operation", 1, 4096, 60, 1));
+                () -> new ReplayConfig(true, 1, Long.MAX_VALUE, 0, 100, 1, 4096, 60, 1, 1 << 20));
     }
 
     @Test
@@ -99,7 +93,8 @@ public class ReplayConfigTest {
                     text.replace("target:", "target:\n  value: locator"),
                     text.replace("replay:", "replay:\n  repeat: 2"),
                     text.replace("enabled: false", "enabled: 'false'"),
-                    text.replace("dispatch_mode: operation", "dispatch_mode: parallel"),
+                    text.replace("replay:", "replay:\n  dispatch_mode: operation"),
+                    text.replace("replay:", "replay:\n  baseline_batch_operations: 64"),
                     text.replace("client_count: 64", "client_count: 0"),
                     text.replace("max_in_flight: 4096", "max_in_flight: 0"),
                     text.replace("request_timeout_seconds: 600", "request_timeout_seconds: 86401"),
@@ -116,8 +111,8 @@ public class ReplayConfigTest {
         assertThrows(IllegalArgumentException.class, () -> ReplayConfig.from(serviceless));
         assertThrows(
                 IllegalArgumentException.class,
-                () -> new ReplayConfig(true, 0, 300000, 0, 0, "operation", 1, 4096, 60, 1));
+                () -> new ReplayConfig(true, 0, 300000, 0, 0, 1, 4096, 60, 1, 1 << 20));
         assertThrows(
-                IllegalArgumentException.class, () -> new ReplayConfig(true, 1, 1, -1, 0, "operation", 1, 4096, 60, 1));
+                IllegalArgumentException.class, () -> new ReplayConfig(true, 1, 1, -1, 0, 1, 4096, 60, 1, 1 << 20));
     }
 }

@@ -37,38 +37,38 @@ final class SlateDbStore implements OrderedStore {
         loaded = true;
     }
 
-    static SlateDbStore create(Path path, ObjectStore store, boolean wal) throws IOException {
-        load();
-        Path absolute = path.toAbsolutePath();
-        Files.createDirectories(absolute.getParent());
-        Files.createDirectory(absolute);
-        return open(absolute, store, true, wal);
+    static SlateDbStore create(ObjectStore store, boolean wal, CloudEngineOptions.SlateDb options) throws IOException {
+        return open(store, true, wal, options);
     }
 
-    static SlateDbStore open(Path path, ObjectStore store, boolean wal) throws IOException {
-        load();
-        Files.createDirectories(path.toAbsolutePath());
-        return open(path.toAbsolutePath(), store, false, wal);
+    static SlateDbStore open(ObjectStore store, boolean wal, CloudEngineOptions.SlateDb options) throws IOException {
+        return open(store, false, wal, options);
     }
 
-    /** The local path mirrors the compacted SSTs, as rocksdb-cloud keeps its SST files locally. */
-    private static SlateDbStore open(Path mirror, ObjectStore store, boolean create, boolean wal) throws IOException {
-        return new SlateDbStore(nativeOpenStore(store.bucket(), store.objectPath(), store.region(),
+    /** WAL, SSTs and manifests use object storage; the caches remain in memory. */
+    private static SlateDbStore open(ObjectStore store, boolean create, boolean wal,
+            CloudEngineOptions.SlateDb options) throws IOException {
+        if (!store.profile().equals("aws"))
+            throw new IllegalArgumentException("SlateDB requires s3:// storage with native conditional writes");
+        load();
+        return new SlateDbStore(nativeOpenS3Configured(store.bucket(), store.objectPath(), store.region(),
                 store.endpoint(), store.virtualHosted(), store.accessKey(), store.secretKey(),
-                store.sessionToken(), mirror.toString(), create, wal), store, wal);
+                store.sessionToken(), create, wal, options.blockCacheBytes(),
+                options.metadataCacheBytes(), options.blockSizeBytes(), options.flushIntervalMillis(),
+                options.l0SstSizeBytes(), options.maxUnflushedBytes(), options.maxConcurrentCompactions(),
+                options.objectStoreMaxRetries(), options.compression(), options.cacheScanBlocks()), store, wal);
     }
 
     @Override public String name() { return nativeVersion(); }
     @Override public String location() { return location; }
     @Override public boolean wal() { return wal; }
-    // Writes return before the object store holds them, with or without the WAL.
-    @Override public Acknowledgement writeAck() { return Acknowledgement.ACK_MEMORY; }
     @Override public String durability() {
         return "acknowledged writes are visible through the same SlateDB instance's memory read path;"
-                + (wal ? " the WAL buffer is uploaded to the object store at SlateDB's flush interval and Flush waits for it;"
-                        : " the WAL is disabled, so Flush writes the memtable as an L0 SST and a process failure loses"
-                                + " writes after the last persistence cycle;")
-                + " compacted SSTs are also mirrored to the local path; independent readers may lag";
+                + (wal ? " each write also waits for its WAL to become durable in the object store;"
+                        : " the WAL is disabled, so writes remain volatile until an engine-triggered or explicit"
+                                + " memtable flush writes an L0 SST;")
+                + " WAL, SSTs and manifests use S3 with native conditional writes and no local disk mirror;"
+                + " independent readers may lag";
     }
 
     @Override public void put(byte[] key, byte[] value) throws IOException {
@@ -82,14 +82,21 @@ final class SlateDbStore implements OrderedStore {
     }
     @Override public byte[] get(byte[] key) throws IOException { requireOpen(); return nativeGet(handle, key); }
     @Override public void flush() throws IOException { requireOpen(); nativeFlush(handle); }
-    /** {@code slatedb.metrics}: the engine's registered metrics as text; no other property exists. */
-    @Override public String property(String name) throws IOException {
+    @Override public Map<String, String> properties() throws IOException {
         requireOpen();
-        return name.equals("slatedb.metrics") ? nativeMetrics(handle) : null;
+        return Map.of("slatedb.metrics", nativeMetrics(handle));
     }
     @Override public Map<String, long[]> objectRequests() throws IOException {
         requireOpen();
         return OrderedStore.parseRequests(nativeRequests(handle));
+    }
+    @Override public Map<String, Object> objectRequestMeasurement() {
+        return Map.of("scope", "object_store_logical_operations", "http_requests", "N/A",
+                "http_latency_micros", "N/A", "stream_unit", "one consumed GET, LIST or DELETE stream",
+                "duration", "through stream exhaustion or drop, including consumer waits",
+                "failed", "errored or abandoned operations; expected HEAD NotFound is included",
+                "read_bytes", "bytes delivered to the consumer, including partial failed reads",
+                "write_bytes", "payload bytes of successful writes; not wire bytes");
     }
 
     @Override public Cursor cursor(byte[] lower, byte[] upper) throws IOException {
@@ -115,10 +122,11 @@ final class SlateDbStore implements OrderedStore {
 
     private void requireOpen() throws IOException { if (closed) throw new IOException("SlateDB store is closed"); }
     private static native String nativeVersion();
-    // Renamed with the WAL setting, so a library built before it fails to link instead of ignoring the argument.
-    private static native long nativeOpenStore(String bucket, String prefix, String region, String endpoint,
-            boolean virtualHosted, String access, String secret, String token, String mirror, boolean create,
-            boolean wal) throws IOException;
+    private static native long nativeOpenS3Configured(String bucket, String prefix, String region, String endpoint,
+            boolean virtualHosted, String access, String secret, String token, boolean create,
+            boolean wal, long blockCacheBytes, long metadataCacheBytes, int blockSizeBytes,
+            long flushIntervalMillis, long l0SstSizeBytes, long maxUnflushedBytes, int maxConcurrentCompactions,
+            int objectStoreMaxRetries, String compression, boolean cacheScanBlocks) throws IOException;
     private static native String nativeRequests(long handle) throws IOException;
     private static native String nativeMetrics(long handle) throws IOException;
     private static native void nativePut(long handle, byte[] key, byte[] value) throws IOException;

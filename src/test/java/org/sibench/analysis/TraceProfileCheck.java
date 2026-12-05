@@ -59,15 +59,14 @@ public final class TraceProfileCheck {
             }
         }
         @Override public void accept(IndexOperationTrace.Operation operation) throws IOException {
-            throw new IOException("Profile requires canonical service payloads");
+            if (!IndexOperationTrace.isControl(operation)) throw new IOException("Profile requires canonical service payloads");
         }
         @Override public void accept(TraceRecord record, List<IndexOperationTrace.Operation> views) {
-            if (record.hasTransactionBegin()) {
-                count("transaction_begin", 1);
-                firstSource = Math.min(firstSource, record.getTransactionBegin());
-                lastSource = Math.max(lastSource, record.getTransactionBegin());
-            } else if (record.hasTransactionCommit()) count("transaction_commit", 1);
-            else {
+            if (record.hasTransaction()) {
+                count("committed_transactions", 1);
+                firstSource = Math.min(firstSource, record.getTransaction().getCommitVersion());
+                lastSource = Math.max(lastSource, record.getTransaction().getCommitVersion());
+            } else {
                 operation(record.getOperation(), views.get(0).transactionId());
                 for (var view : views) count("namespace_" + view.table() + "_" + view.index(), 1);
             }
@@ -77,7 +76,7 @@ public final class TraceProfileCheck {
             result.put("counts", counts);
             result.put("write_ts_range", counts.containsKey("put") || counts.containsKey("delete") ? List.of(minWrite, maxWrite) : List.of());
             result.put("read_ts_range", counts.containsKey("get") || counts.containsKey("scan") ? List.of(minRead, maxRead) : List.of());
-            result.put("source_ts_range", counts.containsKey("transaction_begin") ? List.of(firstSource, lastSource) : List.of());
+            result.put("source_ts_range", counts.containsKey("committed_transactions") ? List.of(firstSource, lastSource) : List.of());
             result.put("full_encoded_key_hash_bins", Map.of("get", getKeys, "write", writeKeys, "scan_start", scanStarts));
             result.put("scope", "Complete workload stream, preserving each request read_ts and source write ts. Hash bins include full encoded namespaces and collide; they are not exact key frequencies, PK ranges, unique-key counts or cache hit rates. Scan bins describe starts, not returned rows or I/O. Private context entries count each appearance, never shared writes. Baseline and native source completeness are not rechecked here; no service RPC is sent.");
             return result;

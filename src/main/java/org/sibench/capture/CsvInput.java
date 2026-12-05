@@ -74,20 +74,13 @@ public final class CsvInput {
         }
     }
 
-    /** Retained HyBench CSV/baseline artifacts omit benchmark; their source DDL fingerprint identifies them. */
     static String benchmark(JsonObject document) throws IOException {
         var evidence = document.getAsJsonObject("source_evidence");
         require(evidence != null, "Missing input source evidence");
-        if (evidence.has("benchmark")) {
-            String benchmark = evidence.get("benchmark").getAsString();
-            require(java.util.Set.of("hybench", "sysbench").contains(benchmark), "Unsupported input benchmark");
-            return benchmark;
-        }
-        var source = evidence.getAsJsonObject("benchmark_source");
-        var files = source == null ? null : source.getAsJsonObject("files");
-        require(files != null && document.getAsJsonObject("source_ddl").get("sha256").equals(files.get("conf/ddl_pg.sql")),
-                "Missing input benchmark identity");
-        return "hybench";
+        require(evidence.has("benchmark"), "Missing input benchmark identity");
+        String benchmark = evidence.get("benchmark").getAsString();
+        require(java.util.Set.of("hybench", "sysbench").contains(benchmark), "Unsupported input benchmark");
+        return benchmark;
     }
 
     static SourceSchema source(Path directory, JsonObject document) throws IOException {

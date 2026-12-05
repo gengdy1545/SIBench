@@ -18,7 +18,9 @@ import org.sibench.adapters.proto.GetRequest;
 import org.sibench.adapters.proto.Mutation;
 import org.sibench.adapters.proto.ScanRequest;
 
-/** Explicit acceptance bridge; reference work is included in its latency, never backend performance. */
+/**
+ * Explicit acceptance bridge; reference work is included in its latency, never backend performance.
+ */
 public final class ServiceValueCheck implements IndexTestSupport.BlockingBackend {
     private final IndexBackend actual, reference;
     private final AtomicReference<IOException> failure = new AtomicReference<>();
@@ -100,8 +102,7 @@ public final class ServiceValueCheck implements IndexTestSupport.BlockingBackend
         checked(() -> {
             timed(actualGets, () -> answer[0] = actual.get(request));
             timed(referenceGets, () -> answer[1] = reference.get(request));
-            if (!Objects.equals(answer[0], answer[1]))
-                throw new IOException("Get value differs from reference");
+            if (!Objects.equals(answer[0], answer[1])) throw new IOException("Get value differs from reference");
             gets.incrementAndGet();
         });
         return answer[0];
@@ -127,7 +128,10 @@ public final class ServiceValueCheck implements IndexTestSupport.BlockingBackend
     @Override public void scan(ScanRequest request, ValueSink sink) throws IOException {
         checked(() -> {
             var returned = new Values();
-            timed(actualScans, () -> actual.scan(request, value -> { returned.add(value); sink.accept(value); }));
+            timed(actualScans, () -> actual.scan(request, value -> {
+                returned.add(value);
+                sink.accept(value);
+            }));
             var expected = new Values();
             timed(referenceScans, () -> reference.scan(request, expected::add));
             if (returned.count != expected.count || !Arrays.equals(returned.digest.digest(), expected.digest.digest()))
@@ -148,14 +152,15 @@ public final class ServiceValueCheck implements IndexTestSupport.BlockingBackend
 
     Map<String, Object> observations() {
         var error = failure.get();
-        return Map.of("status", error == null ? "no_mismatch_observed" : "failed",
-                "successful_mutations", writes.get(), "verified_gets", gets.get(), "verified_scans", scans.get(),
-                "first_error", error == null ? "" : error.toString(),
-                "call_timing", Map.of(
+        return Map.ofEntries(Map.entry("status", error == null ? "no_mismatch_observed" : "failed"),
+                Map.entry("successful_mutations", writes.get()), Map.entry("verified_gets", gets.get()),
+                Map.entry("verified_scans", scans.get()),
+                Map.entry("first_error", error == null ? "" : error.toString()),
+                Map.entry("call_timing", Map.of(
                         "actual", Map.of("write", actualWrites.describe(), "get", actualGets.describe(), "scan", actualScans.describe()),
                         "reference", Map.of("write", referenceWrites.describe(), "get", referenceGets.describe(), "scan", referenceScans.describe()),
-                        "scope", "Attempted backend calls, including failures; concurrent call durations overlap. Actual calls include adapter/network/server work; actual Scan includes downstream delivery. Excludes setup, bind, flush, shutdown and comparison outside the calls; not isolated backend throughput or client ACK latency"),
-                "scope", "Get exact equality and Scan ordered length-framed SHA-256 plus count; replay completion and input coverage must be checked separately; end-to-end replay timings include reference work");
+                        "scope", "Attempted backend calls, including failures; concurrent call durations overlap. Actual calls include adapter/network/server work; actual Scan includes downstream delivery. Excludes setup, bind, flush, shutdown and comparison outside the calls; not isolated backend throughput or client ACK latency")),
+                Map.entry("scope", "Get exact equality and Scan ordered length-framed SHA-256 plus count; replay completion and input coverage must be checked separately; end-to-end replay timings include reference work"));
     }
 
     /** Runs the ordinary replay through a value-checking service against the configured gRPC target. */
@@ -189,7 +194,11 @@ public final class ServiceValueCheck implements IndexTestSupport.BlockingBackend
             actual = new GrpcIndexCheck(service, binding, replay.requestTimeoutSeconds());
             reference = VersionedIndexBackend.create(referencePath, service.value());
             checker = new ServiceValueCheck(actual, reference);
-            server = IndexTestSupport.start(0, checker);
+            // The validation bridge must admit every replay client independently. The fixture
+            // default (two writers) otherwise throttles a backend configured with more writers,
+            // especially when each native write waits for durable WAL acknowledgement.
+            server = IndexServer.start(0, checker,
+                    IndexTestSupport.execution(replay.clientCount(), replay.clientCount()));
             var checkedService = new ServiceTarget("127.0.0.1:" + server.port(), service.value());
             ServiceReplay.run(trace, replay, checkedService, report);
         } catch (Exception | Error error) {
@@ -197,9 +206,9 @@ public final class ServiceValueCheck implements IndexTestSupport.BlockingBackend
             throw error;
         } finally {
             try {
-                // A failed server shutdown may leave native calls alive; retain their reference handles.
-                if (server != null) server.close();
-                try (var closingActual = actual; var closingReference = reference) {}
+                // Owner cleanup distinguishes incomplete measurements from still-active storage.
+                if (server != null) server.closeWithBackend();
+                else try (var closingActual = actual; var closingReference = reference) {}
             } catch (Exception | Error error) {
                 if (failure != null) failure.addSuppressed(error);
                 else { failure = error; throw error; }

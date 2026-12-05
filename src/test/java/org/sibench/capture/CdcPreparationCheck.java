@@ -31,7 +31,7 @@ public class CdcPreparationCheck {
         String build = System.getProperty("sibench.pixels.build"), client = System.getProperty("sibench.hybench.build");
         assertNotNull("Set sibench.pixels.build", build);assertNotNull("Set sibench.hybench.build", client);
         Path work = Files.createTempDirectory(root.resolve("results/capture"), "cdc-hybench-check-");
-        var profile = DuckDbGenerationTest.profile("hybench");
+        var profile = GenerationConfigTest.profile("hybench");
         var nativeConfig = object(profile, "native");
         nativeConfig.put("build_directory", client);nativeConfig.put("sf", "1x");nativeConfig.put("timeout_minutes", 3);
         nativeConfig.put("clients", 2);nativeConfig.put("xp_transaction_clients", 2);
@@ -88,11 +88,14 @@ public class CdcPreparationCheck {
             }
         }
         assertTrue(document.getAsJsonObject("counts").get("businessChanges").getAsLong() > 0);
-        assertEquals(2, document.getAsJsonObject("counts").get("markers").getAsInt());
-        for (String phase : List.of("tp", "xp")) {
-            var properties = new java.util.Properties();try (var file = Files.newInputStream(work.resolve("input/" + phase + "/resolved.props"))) { properties.load(file); }
-            assertEquals("0", properties.getProperty("apclient"));assertEquals("0", properties.getProperty("xapclient"));
-        }
+        assertEquals(1, document.getAsJsonObject("counts").get("markers").getAsInt());
+        assertEquals("xp", document.getAsJsonObject("source_evidence").get("workload").getAsString());
+        assertEquals(java.util.Set.of("xp"), document.getAsJsonObject("source_evidence").getAsJsonObject("stages").keySet());
+        assertFalse("XP must not prepend a TP workload", Files.exists(work.resolve("input/tp")));
+        var properties = new java.util.Properties();
+        try (var file = Files.newInputStream(work.resolve("input/xp/resolved.props"))) { properties.load(file); }
+        assertEquals("xp", properties.getProperty("sibench.phase"));
+        assertEquals("0", properties.getProperty("apclient")); assertEquals("0", properties.getProperty("xapclient"));
         Files.writeString(work.resolve("acceptance.json"), new com.google.gson.GsonBuilder().setPrettyPrinting().create().toJson(
                 Map.of("status", "passed", "input", work.resolve("input").toString(), "counts", document.getAsJsonObject("counts"))));
         return work;

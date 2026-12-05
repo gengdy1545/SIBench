@@ -19,6 +19,31 @@ import org.junit.rules.TemporaryFolder;
 public class CdcInputTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test public void admissionStopsBeforeBeginAndStillHashesTheUnreadTail() throws Exception {
+        Path root = fixture(1, 1), file = root.resolve("cdc/00000000.proto");
+        byte[] original = Files.readAllBytes(file);
+        try (var output = Files.newOutputStream(file, java.nio.file.StandardOpenOption.APPEND)) { output.write(original); }
+        var document = read(root);
+        var entry = InputFiles.file(root, file); entry.addProperty("transactions", 2);
+        var files = new JsonArray(); files.add(entry); document.add("cdc_files", files);
+        var frames = new java.util.ArrayList<Integer>();
+        int[] admissions = {0};
+        assertEquals(new CdcInput.Counts(1, 1, 1, 0), CdcInput.stream(root, document, 2,
+                () -> ++admissions[0] == 1, (table, bytes) -> frames.add(table)));
+        assertEquals(java.util.List.of(-1, 1, -1), frames);
+        assertEquals(2, admissions[0]);
+        byte[] changed = Files.readAllBytes(file); changed[changed.length - 1] ^= 1; Files.write(file, changed);
+        admissions[0] = 0;
+        assertTrue(assertThrows(IOException.class, () -> CdcInput.stream(root, document, 0,
+                () -> ++admissions[0] == 1, (table, bytes) -> {})).getMessage().contains("changed during replay"));
+    }
+
+    @Test public void rejectingFirstAdmissionSendsNoPartialTransaction() throws Exception {
+        Path root = fixture(1, 1);
+        assertEquals(new CdcInput.Counts(0, 0, 0, 0), CdcInput.stream(root, read(root), 0,
+                () -> false, (table, bytes) -> fail("No frame should be forwarded")));
+    }
+
     @Test public void portableInputChecksWithoutAnEngineOrSourceCheckout() throws Exception {
         Path root = fixture(1, 1);
         Path relocated = root.resolveSibling("relocated");

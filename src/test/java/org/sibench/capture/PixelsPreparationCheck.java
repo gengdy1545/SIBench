@@ -32,7 +32,7 @@ public class PixelsPreparationCheck {
                 int table = 1 + tables.indexOf(file.get("table").getAsString());
                 try (var lines = Files.lines(csv.directory().resolve(file.get("path").getAsString()))) {
                     for (String line : (Iterable<String>) lines::iterator) {
-                        int key = Integer.parseInt(line.substring(0, line.indexOf(',')));
+                        long key = Long.parseLong(line.substring(0, line.indexOf(',')));
                         assertNotNull("Missing baseline key " + table + ":" + key, index.lookupPrimary(table, IndexKey.ofInt(key), 0));
                     }
                 }

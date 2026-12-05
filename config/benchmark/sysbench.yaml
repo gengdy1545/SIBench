@@ -15,13 +15,13 @@ native:
   prepare_threads: 8
   timeout_minutes: 720
   build_directory: build/benchmarks/sysbench
-  # One Trace per workload: a named run of one script with its own zipfian exponent (0.8 is sysbench's default, 0.99 YCSB's).
+  # Both runs use the upstream script and the same skew; only SELECT options differ.
   workloads:
-    oltp_read_write_zipf080:
+    oltp_read_write:
       script: oltp_read_write
       events: 10000000
-      rand-zipfian-exp: 0.8
-    oltp_read_write_zipf099:
+      rand-zipfian-exp: 0.99
+    oltp_read_write_no_selects:
       script: oltp_read_write
       events: 10000000
       rand-zipfian-exp: 0.99

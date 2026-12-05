@@ -1,4 +1,9 @@
 //! JNI byte storage only. Java owns index keys, versions, Trace semantics and result validation.
+mod conditional;
+mod observed_stream;
+#[cfg(test)]
+mod request_stats_tests;
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{stream::BoxStream, StreamExt, TryStreamExt};
@@ -8,20 +13,19 @@ use jni::{
     JNIEnv,
 };
 use slatedb::{
-    config::{CompressionCodec, ScanOptions, Settings},
+    config::{CompactionWorkerOptions, CompactorOptions, CompressionCodec, ScanOptions, Settings, SstBlockSize},
     db_cache::{
         foyer::{FoyerCache, FoyerCacheOptions},
-        DbCache, SplitCache, DEFAULT_META_CACHE_CAPACITY,
+        DbCache, SplitCache,
     },
     object_store::{
-        aws::AmazonS3Builder, path::Path, CopyOptions, GetOptions, GetResult, ListResult,
+        aws::AmazonS3Builder, path::Path, CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult,
         MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions,
         PutOptions, PutPayload, PutResult, UploadPart,
     },
-    Db, DbIterator, DbSnapshot, IterationOrder, SlateDbMirrorPolicy, WriteBatch,
+    Db, DbIterator, DbSnapshot, IterationOrder, WriteBatch,
 };
 use slatedb_common::metrics::{DefaultMetricsRecorder, MetricValue};
-use slatedb_mirror::ObjectStoreMirror;
 use std::{
     collections::HashMap,
     ops::Bound,
@@ -111,8 +115,10 @@ fn install_log() {
 }
 
 struct Store {
+    cache_scan_blocks: bool,
     runtime: Runtime,
     db: Db,
+    wal: bool,
     requests: Arc<Requests>,
     metrics: Arc<DefaultMetricsRecorder>,
 }
@@ -175,13 +181,11 @@ impl Requests {
     }
 }
 
-/// Counts every request that reaches the remote store, below SlateDB and its local mirror.
-/// Also serializes conditional PUTs: see `put_opts`.
+/// Counts logical operations reaching object_store; SDK requests/pages/retries are not observable here.
 #[derive(Debug)]
 struct Counted {
     inner: Arc<dyn ObjectStore>,
     requests: Arc<Requests>,
-    conditional: futures::lock::Mutex<()>,
 }
 
 impl std::fmt::Display for Counted {
@@ -192,7 +196,7 @@ impl std::fmt::Display for Counted {
 
 impl Counted {
     fn new(inner: Arc<dyn ObjectStore>, requests: Arc<Requests>) -> Self {
-        Self { inner, requests, conditional: futures::lock::Mutex::new(()) }
+        Self { inner, requests }
     }
     async fn put_counted(
         &self,
@@ -269,34 +273,7 @@ impl ObjectStore for Counted {
         payload: PutPayload,
         opts: PutOptions,
     ) -> slatedb::object_store::Result<PutResult> {
-        if matches!(opts.mode, PutMode::Overwrite) {
-            return self.put_counted(location, payload, opts).await;
-        }
-        // COS accepts If-None-Match/If-Match but does not enforce them, so SlateDB's memtable flusher and
-        // compactor could both create manifest N and one commit was silently lost, stalling writes. Check
-        // under one lock: exact among this process's writers, the single-writer limit COS runs already have.
-        // The original mode is still forwarded, so a store that enforces it also rejects other processes.
-        let _serial = self.conditional.lock().await;
-        let started = Instant::now();
-        let existing = match self.inner.head(location).await {
-            Ok(meta) => Ok(Some(meta)),
-            Err(slatedb::object_store::Error::NotFound { .. }) => Ok(None),
-            Err(error) => Err(error),
-        };
-        let existing = self.track(INFO, |_| 0, started, existing)?;
-        let conflict = match (&opts.mode, &existing) {
-            (PutMode::Create, Some(_)) => Some("object already exists"),
-            (PutMode::Update(_), None) => Some("object to update does not exist"),
-            (PutMode::Update(expected), Some(meta))
-                if expected.e_tag.is_some() && expected.e_tag != meta.e_tag => Some("object changed"),
-            _ => None,
-        };
-        let path = location.to_string();
-        match (conflict, &opts.mode) {
-            (Some(why), PutMode::Create) => Err(slatedb::object_store::Error::AlreadyExists { path, source: why.into() }),
-            (Some(why), _) => Err(slatedb::object_store::Error::Precondition { path, source: why.into() }),
-            (None, _) => self.put_counted(location, payload, opts).await,
-        }
+        self.put_counted(location, payload, opts).await
     }
     async fn put_multipart_opts(
         &self,
@@ -318,33 +295,37 @@ impl ObjectStore for Counted {
     ) -> slatedb::object_store::Result<GetResult> {
         let (started, head) = (Instant::now(), options.head);
         let result = self.inner.get_opts(location, options).await;
-        self.track(
-            if head { INFO } else { READ },
-            |r: &GetResult| if head { 0 } else { r.range.end - r.range.start },
-            started,
-            result,
-        )
+        if head || result.is_err() {
+            return self.track(if head { INFO } else { READ }, |_| 0, started, result);
+        }
+        let response = result?;
+        // Preserve metadata and lazy consumption. Completion, actual delivered bytes and late errors
+        // belong to the body stream, not receipt of the response headers.
+        Ok(GetResult {
+            meta: response.meta.clone(),
+            range: response.range.clone(),
+            attributes: response.attributes.clone(),
+            extensions: response.extensions.clone(),
+            payload: GetResultPayload::Stream(observed_stream::ObservedStream::new(
+                response.into_stream(), self.requests.clone(), READ, Some(started), |bytes| bytes.len() as u64,
+            ).boxed()),
+        })
     }
     fn delete_stream(
         &self,
         locations: BoxStream<'static, slatedb::object_store::Result<Path>>,
     ) -> BoxStream<'static, slatedb::object_store::Result<Path>> {
-        let requests = self.requests.clone();
-        self.inner
-            .delete_stream(locations)
-            .map(move |result| {
-                requests.record(DELETE, 0, Instant::now(), result.is_ok());
-                result
-            })
-            .boxed()
+        // One delete-stream operation, potentially many objects/HTTP batches. Do not manufacture
+        // per-object network latency from the time each result is delivered.
+        observed_stream::ObservedStream::new(self.inner.delete_stream(locations),
+            self.requests.clone(), DELETE, None, |_| 0).boxed()
     }
     fn list(
         &self,
         prefix: Option<&Path>,
     ) -> BoxStream<'static, slatedb::object_store::Result<ObjectMeta>> {
-        // A paged listing is counted once when it starts; its pages are not timed.
-        self.requests.record(LIST, 0, Instant::now(), true);
-        self.inner.list(prefix)
+        observed_stream::ObservedStream::new(self.inner.list(prefix),
+            self.requests.clone(), LIST, None, |_| 0).boxed()
     }
     async fn list_with_delimiter(
         &self,
@@ -418,7 +399,7 @@ fn string(env: &mut JNIEnv, value: &JString) -> Result<String> {
     env.get_string(value).map(|v| v.into()).map_err(error)
 }
 
-/// object_store expects a virtual-hosted endpoint to name the bucket already, as COS requires.
+/// object_store expects an explicit virtual-hosted endpoint to include the bucket name.
 fn s3_endpoint(endpoint: &str, bucket: &str, virtual_hosted: bool) -> String {
     match endpoint.split_once("://") {
         Some((scheme, host)) if virtual_hosted && !host.starts_with(&format!("{bucket}.")) => {
@@ -443,17 +424,87 @@ fn call<T: Default>(mut env: JNIEnv, body: impl FnOnce(&mut JNIEnv) -> Result<T>
     }
 }
 
-const BLOCK_CACHE_BYTES: u64 = 1 << 30;
+#[derive(Clone, Copy)]
+struct EngineOptions {
+    block_cache_bytes: u64,
+    metadata_cache_bytes: u64,
+    block_size: SstBlockSize,
+    flush_interval_millis: u64,
+    l0_sst_size_bytes: usize,
+    max_unflushed_bytes: usize,
+    max_concurrent_compactions: usize,
+    object_store_max_retries: u32,
+    compression: Option<CompressionCodec>,
+    cache_scan_blocks: bool,
+}
+
+impl EngineOptions {
+    fn from_java(block_cache_bytes: jlong, metadata_cache_bytes: jlong, block_size_bytes: jint,
+        flush_interval_millis: jlong, l0_sst_size_bytes: jlong, max_unflushed_bytes: jlong,
+        max_concurrent_compactions: jint, object_store_max_retries: jint, compression: &str, cache_scan_blocks: bool) -> Result<Self> {
+        if block_cache_bytes <= 0 || metadata_cache_bytes <= 0 || flush_interval_millis <= 0
+            || l0_sst_size_bytes <= 0 || max_unflushed_bytes <= l0_sst_size_bytes
+            || max_concurrent_compactions <= 0 || object_store_max_retries < 0 {
+            return Err("Invalid SlateDB engine budgets".into());
+        }
+        let block_size = match block_size_bytes {
+            1024 => SstBlockSize::Block1Kib,
+            2048 => SstBlockSize::Block2Kib,
+            4096 => SstBlockSize::Block4Kib,
+            8192 => SstBlockSize::Block8Kib,
+            16384 => SstBlockSize::Block16Kib,
+            32768 => SstBlockSize::Block32Kib,
+            65536 => SstBlockSize::Block64Kib,
+            _ => return Err("Invalid SlateDB block size".into()),
+        };
+        Ok(Self {
+            block_cache_bytes: block_cache_bytes as u64,
+            metadata_cache_bytes: metadata_cache_bytes as u64,
+            block_size,
+            flush_interval_millis: flush_interval_millis as u64,
+            l0_sst_size_bytes: usize::try_from(l0_sst_size_bytes).map_err(error)?,
+            max_unflushed_bytes: usize::try_from(max_unflushed_bytes).map_err(error)?,
+            max_concurrent_compactions: max_concurrent_compactions as usize,
+            object_store_max_retries: object_store_max_retries as u32,
+            compression: match compression {
+                "none" => None,
+                "lz4" => Some(CompressionCodec::Lz4),
+                _ => return Err("Invalid SlateDB compression".into()),
+            },
+            cache_scan_blocks,
+        })
+    }
+
+    fn settings(self, wal: bool) -> Settings {
+        Settings {
+            object_store_max_retries: Some(self.object_store_max_retries),
+            wal_enabled: wal,
+            compression_codec: self.compression,
+            flush_interval: Some(std::time::Duration::from_millis(self.flush_interval_millis)),
+            l0_sst_size_bytes: self.l0_sst_size_bytes,
+            max_unflushed_bytes: self.max_unflushed_bytes,
+            compactor_options: Some(CompactorOptions {
+                max_concurrent_compactions: self.max_concurrent_compactions,
+                worker: Some(CompactionWorkerOptions {
+                    max_concurrent_compactions: self.max_concurrent_compactions,
+                    ..CompactionWorkerOptions::default()
+                }),
+                ..CompactorOptions::default()
+            }),
+            ..Settings::default()
+        }
+    }
+}
 
 impl Store {
-    /// `mirror` keeps the compacted SSTs on local disk, as rocksdb-cloud keeps its SST files.
+    /// WAL, SSTs and manifests use object storage without a local disk mirror.
     /// Without `wal`, writes go straight to the memtable and become durable only when it is flushed.
     fn open(
         objects: Arc<dyn ObjectStore>,
         prefix: &str,
-        mirror: Option<&std::path::Path>,
         create: bool,
         wal: bool,
+        options: EngineOptions,
     ) -> Result<Self> {
         install_log();
         let requests = Arc::new(Requests::default());
@@ -479,6 +530,7 @@ impl Store {
                 {
                     return Err("SlateDB object prefix already exists".into());
                 }
+                conditional::verify_native(objects.as_ref(), &prefix).await?;
                 objects
                     .put_opts(
                         &owner,
@@ -501,38 +553,23 @@ impl Store {
                 if existing.as_ref() != OWNER {
                     return Err("Invalid SlateDB object-prefix owner".into());
                 }
+                conditional::verify_native(objects.as_ref(), &prefix).await?;
             }
-            let main: Arc<dyn ObjectStore> = match mirror {
-                Some(mirror) => ObjectStoreMirror::builder(
-                    mirror,
-                    objects,
-                    SlateDbMirrorPolicy::builder().build(),
-                )
-                .build()
-                .await
-                .map_err(error)?,
-                None => objects,
-            };
-            // Comparison settings shared with the rocksdb-cloud binding: LZ4 blocks and a 1 GiB data block cache.
             let block_cache: Arc<dyn DbCache> = Arc::new(FoyerCache::new_with_opts(FoyerCacheOptions {
-                max_capacity: BLOCK_CACHE_BYTES,
+                max_capacity: options.block_cache_bytes,
                 ..Default::default()
             }));
             let meta_cache: Arc<dyn DbCache> = Arc::new(FoyerCache::new_with_opts(FoyerCacheOptions {
-                max_capacity: DEFAULT_META_CACHE_CAPACITY,
+                max_capacity: options.metadata_cache_bytes,
                 ..Default::default()
             }));
             let cache = SplitCache::new()
                 .with_block_cache(Some(block_cache))
                 .with_meta_cache(Some(meta_cache))
                 .build();
-            Db::builder(prefix, main)
-                .with_settings(Settings {
-                    object_store_max_retries: Some(3),
-                    wal_enabled: wal,
-                    compression_codec: Some(CompressionCodec::Lz4),
-                    ..Settings::default()
-                })
+            Db::builder(prefix, objects)
+                .with_settings(options.settings(wal))
+                .with_sst_block_size(options.block_size)
                 .with_db_cache(Arc::new(cache), 0)
                 .with_metrics_recorder(metrics.clone())
                 .build()
@@ -540,8 +577,10 @@ impl Store {
                 .map_err(error)
         })?;
         Ok(Self {
+            cache_scan_blocks: options.cache_scan_blocks,
             runtime,
             db,
+            wal,
             requests,
             metrics,
         })
@@ -564,8 +603,13 @@ impl Store {
 
     fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
         self.runtime
-            .block_on(self.db.put(key, value))
-            .map(|_| ())
+            .block_on(async {
+                let write = self.db.put(key, value).await?;
+                if self.wal {
+                    write.await_durable().await?;
+                }
+                Ok::<(), slatedb::Error>(())
+            })
             .map_err(error)
     }
     fn put_all(&self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> {
@@ -574,8 +618,13 @@ impl Store {
             batch.put(key, value);
         }
         self.runtime
-            .block_on(self.db.write(batch))
-            .map(|_| ())
+            .block_on(async {
+                let write = self.db.write(batch).await?;
+                if self.wal {
+                    write.await_durable().await?;
+                }
+                Ok::<(), slatedb::Error>(())
+            })
             .map_err(error)
     }
     fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
@@ -667,9 +716,9 @@ impl Cursor {
         {
             return Ok(());
         }
-        // Index lookups are short seeks that revisit hot blocks, unlike SlateDB's long-scan default.
+        // Cache admission is an explicit native scan option.
         let options = ScanOptions::default()
-            .with_cache_blocks(true)
+            .with_cache_blocks(self.store.cache_scan_blocks)
             .with_order(if reverse {
                 IterationOrder::Descending
             } else {
@@ -729,7 +778,7 @@ pub extern "system" fn Java_org_sibench_adapters_SlateDbStore_nativeVersion(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_sibench_adapters_SlateDbStore_nativeOpenStore(
+pub extern "system" fn Java_org_sibench_adapters_SlateDbStore_nativeOpenS3Configured(
     env: JNIEnv,
     _: JClass,
     bucket: JString,
@@ -740,11 +789,23 @@ pub extern "system" fn Java_org_sibench_adapters_SlateDbStore_nativeOpenStore(
     access: JString,
     secret: JString,
     token: JString,
-    mirror: JString,
     create: jboolean,
     wal: jboolean,
+    block_cache_bytes: jlong,
+    metadata_cache_bytes: jlong,
+    block_size_bytes: jint,
+    flush_interval_millis: jlong,
+    l0_sst_size_bytes: jlong,
+    max_unflushed_bytes: jlong,
+    max_concurrent_compactions: jint,
+    object_store_max_retries: jint,
+    compression: JString,
+    cache_scan_blocks: jboolean,
 ) -> jlong {
     call(env, |env| {
+        let options = EngineOptions::from_java(block_cache_bytes, metadata_cache_bytes, block_size_bytes,
+            flush_interval_millis, l0_sst_size_bytes, max_unflushed_bytes, max_concurrent_compactions,
+            object_store_max_retries, &string(env, &compression)?, cache_scan_blocks != 0)?;
         let bucket = string(env, &bucket)?;
         let endpoint = s3_endpoint(&string(env, &endpoint)?, &bucket, virtual_hosted != 0);
         let mut builder = AmazonS3Builder::new()
@@ -762,9 +823,9 @@ pub extern "system" fn Java_org_sibench_adapters_SlateDbStore_nativeOpenStore(
         let db = Store::open(
             Arc::new(builder.build().map_err(error)?),
             &string(env, &prefix)?,
-            Some(std::path::Path::new(&string(env, &mirror)?)),
             create != 0,
             wal != 0,
+            options,
         )?;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         stores()
@@ -956,9 +1017,52 @@ pub extern "system" fn Java_org_sibench_adapters_SlateDbStore_nativeCloseCursor(
 
 #[cfg(test)]
 mod tests {
+    fn options() -> super::EngineOptions {
+        super::EngineOptions::from_java(1 << 30, 128 << 20, 4096, 100,
+            64 << 20, 1 << 30, 4, 3, "lz4", true).unwrap()
+    }
+
     use super::*;
     use slatedb::config::{FlushOptions, FlushType};
     use slatedb::object_store::memory::InMemory;
+
+    #[test]
+    fn native_compression_and_scan_cache_are_explicit() {
+        let configured = EngineOptions::from_java(1 << 20, 1 << 20, 4096, 20,
+            16 << 10, 1 << 20, 1, 0, "none", false).unwrap();
+        assert!(configured.settings(true).compression_codec.is_none());
+        let store = Store::open(Arc::new(InMemory::new()), "cache-policy", true, true, configured).unwrap();
+        assert!(!store.cache_scan_blocks);
+        store.runtime.block_on(store.db.close()).unwrap();
+        assert!(EngineOptions::from_java(1 << 20, 1 << 20, 4096, 20,
+            16 << 10, 1 << 20, 1, 0, "unknown", false).is_err());
+    }
+
+    #[test]
+    fn configured_l0_budget_flushes_before_the_default_threshold() {
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let small = EngineOptions::from_java(1 << 20, 1 << 20, 1024, 20,
+            16 << 10, 1 << 20, 1, 0, "none", false).unwrap();
+        let store = Store::open(objects.clone(), "configured-budget", true, true, small).unwrap();
+        store.put_all((0u32..128).map(|n| (n.to_be_bytes().to_vec(), vec![7; 1024])).collect()).unwrap();
+        // No explicit flush: 128 KiB must cross the configured 16 KiB threshold,
+        // but would remain in memory with the old hardcoded 64 MiB setting.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut published = false;
+        while Instant::now() < deadline {
+            published = store.runtime.block_on(async {
+                objects.list(Some(&Path::from("configured-budget/compacted")))
+                    .try_next().await.unwrap().is_some()
+            });
+            if published { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        store.close().unwrap();
+        assert!(published, "configured L0 threshold was not applied");
+        let reopened = Store::open(objects, "configured-budget", false, true, small).unwrap();
+        assert_eq!(reopened.get(&0u32.to_be_bytes()).unwrap(), Some(Bytes::from(vec![7; 1024])));
+        reopened.close().unwrap();
+    }
 
     /// Backpressure warns per waiting write; each site prints once per interval and then reports its repeats.
     #[test]
@@ -973,20 +1077,29 @@ mod tests {
         assert_eq!(log.admit(site, start + LOG_INTERVAL), None);
     }
 
-    fn temporary(name: &str) -> std::path::PathBuf {
-        let path =
-            std::env::temp_dir().join(format!("sibench-slatedb-{}-{}", name, std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        path
-    }
-
     /// Counts remote GETs of compacted SSTs only; background manifest and WAL reads are not lookups.
-    /// `cos_like` accepts conditional PUTs without enforcing them, as Tencent COS does.
+    /// Fault injection can silently ignore conditions to test startup rejection.
     #[derive(Debug)]
     struct SstGets {
         inner: Arc<dyn ObjectStore>,
         count: AtomicU64,
-        cos_like: bool,
+        ignore_conditions: bool,
+        ignore_updates: bool,
+        wal_fault: Option<Arc<WalFault>>,
+        wal_gate: Option<Arc<WalGate>>,
+    }
+
+    #[derive(Debug)]
+    struct WalFault {
+        failures: AtomicU64,
+        attempts: AtomicU64,
+    }
+
+    #[derive(Debug)]
+    struct WalGate {
+        enabled: std::sync::atomic::AtomicBool,
+        entered: AtomicU64,
+        permits: tokio::sync::Semaphore,
     }
 
     impl std::fmt::Display for SstGets {
@@ -1003,7 +1116,23 @@ mod tests {
             payload: PutPayload,
             mut opts: PutOptions,
         ) -> slatedb::object_store::Result<PutResult> {
-            if self.cos_like {
+            if let Some(gate) = &self.wal_gate {
+                if location.as_ref().contains("/wal/") && gate.enabled.load(Ordering::SeqCst) {
+                    gate.entered.fetch_add(1, Ordering::SeqCst);
+                    gate.permits.acquire().await.unwrap().forget();
+                }
+            }
+            if location.as_ref().contains("/wal/") {
+                if let Some(fault) = &self.wal_fault {
+                    fault.attempts.fetch_add(1, Ordering::SeqCst);
+                    if fault.failures.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                        return Err(slatedb::object_store::Error::Generic {
+                            store: "injected WAL upload failure", source: "transient failure".into(),
+                        });
+                    }
+                }
+            }
+            if self.ignore_conditions || (self.ignore_updates && matches!(opts.mode, PutMode::Update(_))) {
                 opts.mode = PutMode::Overwrite;
             }
             self.inner.put_opts(location, payload, opts).await
@@ -1057,48 +1186,61 @@ mod tests {
         Arc::new(SstGets {
             inner: Arc::new(InMemory::new()),
             count: AtomicU64::new(0),
-            cos_like: false,
+            ignore_conditions: false, ignore_updates: false, wal_fault: None,
+            wal_gate: None,
         })
     }
 
-    /// The 2026-11 COS stall: SlateDB's flusher and compactor both created manifest N, COS kept the
-    /// later PUT, and the lost commit left writers waiting forever. The adapter must keep one winner.
     #[test]
-    fn conditional_puts_hold_on_a_store_that_ignores_them() {
-        use slatedb::object_store::{Error, UpdateVersion};
-        let cos = Arc::new(SstGets { inner: Arc::new(InMemory::new()), count: AtomicU64::new(0), cos_like: true });
-        let create = || PutOptions { mode: PutMode::Create, ..Default::default() };
-        let update = |put: &PutResult| PutOptions {
-            mode: PutMode::Update(UpdateVersion { e_tag: put.e_tag.clone(), version: put.version.clone() }),
-            ..Default::default()
-        };
-        let manifest = Path::from("db/manifest/00000000000000000069.manifest");
-        let rt = tokio::runtime::Runtime::new().unwrap();
+    fn ignored_conditions_are_rejected_before_creating_database_state() {
+        for (ignore_conditions, ignore_updates, expected) in [(true, false, "conditional create"), (false, true, "conditional update")] {
+            let objects = Arc::new(SstGets { inner: Arc::new(InMemory::new()), count: AtomicU64::new(0),
+                ignore_conditions, ignore_updates, wal_fault: None, wal_gate: None });
+            let error = Store::open(objects.clone(), "rejected-native", true, true, options()).err().unwrap();
+            assert!(error.contains(expected), "{error}");
+            let rt = Runtime::new().unwrap();
+            assert!(rt.block_on(objects.list(None).try_collect::<Vec<_>>()).unwrap().is_empty(),
+                "the probe is removed and no owner/manifest/WAL is created");
+        }
+    }
+
+    #[test]
+    fn request_counting_preserves_native_conditions_without_extra_head_requests() {
+        let rt = Runtime::new().unwrap();
         rt.block_on(async {
-            // The defect: directly on the COS-like store both creators succeed.
-            assert!(cos.put_opts(&manifest, "flusher".into(), create()).await.is_ok());
-            assert!(cos.put_opts(&manifest, "compactor".into(), create()).await.is_ok());
-            let objects = Counted::new(cos.clone(), Arc::new(Requests::default()));
-            let next = Path::from("db/manifest/00000000000000000070.manifest");
-            let (a, b) = futures::join!(
-                objects.put_opts(&next, "flusher".into(), create()),
-                objects.put_opts(&next, "compactor".into(), create())
-            );
-            assert_eq!(a.is_ok() as u8 + b.is_ok() as u8, 1, "exactly one creator wins");
-            assert!(matches!(a.err().or(b.err()), Some(Error::AlreadyExists { .. })));
-            let boundary = Path::from("db/boundary");
-            let absent = PutOptions {
-                mode: PutMode::Update(UpdateVersion { e_tag: Some("missing".into()), version: None }),
-                ..Default::default()
-            };
-            assert!(matches!(objects.put_opts(&boundary, "1".into(), absent).await,
-                Err(Error::Precondition { .. })), "an absent object cannot be updated");
-            let first = objects.put_opts(&boundary, "1".into(), create()).await.unwrap();
-            let second = objects.put_opts(&boundary, "2".into(), update(&first)).await.unwrap();
-            assert!(matches!(objects.put_opts(&boundary, "3".into(), update(&first)).await,
-                Err(Error::Precondition { .. })), "a stale version is rejected");
-            objects.put_opts(&boundary, "3".into(), update(&second)).await.unwrap();
+            let requests = Arc::new(Requests::default());
+            let objects = Counted::new(Arc::new(InMemory::new()), requests.clone());
+            let key = Path::from("native-requests");
+            let create = || PutOptions { mode: PutMode::Create, ..Default::default() };
+            assert!(objects.put_opts(&key, "one".into(), create()).await.is_ok());
+            assert!(matches!(objects.put_opts(&key, "two".into(), create()).await,
+                Err(slatedb::object_store::Error::AlreadyExists { .. })));
+            assert_eq!(requests.counters[INFO][0].load(Ordering::Relaxed), 0);
+            assert_eq!(requests.counters[WRITE][0].load(Ordering::Relaxed), 2);
+            assert_eq!(requests.counters[WRITE][1].load(Ordering::Relaxed), 1);
         });
+    }
+
+    #[test]
+    fn configured_retry_limit_controls_transient_wal_failures() {
+        for retries in [0, 2] {
+            let fault = Arc::new(WalFault { failures: AtomicU64::new(0), attempts: AtomicU64::new(0) });
+            let objects = Arc::new(SstGets { inner: Arc::new(InMemory::new()), count: AtomicU64::new(0),
+                ignore_conditions: false, ignore_updates: false, wal_fault: Some(fault.clone()), wal_gate: None });
+            let mut configured = options();
+            configured.object_store_max_retries = retries;
+            let store = Store::open(objects, &format!("retry-{retries}"), true, true, configured).unwrap();
+            fault.attempts.store(0, Ordering::SeqCst);
+            fault.failures.store(2, Ordering::SeqCst);
+            let outcome = store.runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    store.db.put(b"key", b"value").await?.await_durable().await
+                }).await
+            }).expect("configured retry limit must finish within the test budget");
+            assert_eq!(outcome.is_ok(), retries == 2);
+            assert_eq!(fault.attempts.load(Ordering::SeqCst), if retries == 0 { 1 } else { 3 });
+            if retries == 2 { store.close().unwrap(); } else { let _ = store.close(); }
+        }
     }
 
     fn reads(objects: &SstGets) -> u64 {
@@ -1106,11 +1248,55 @@ mod tests {
     }
 
     #[test]
-    fn compacted_ssts_are_read_from_the_local_mirror_and_remote_requests_are_counted() {
+    fn wal_writes_wait_for_remote_upload_for_single_and_batch() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        let gate = Arc::new(WalGate {
+            enabled: AtomicBool::new(false),
+            entered: AtomicU64::new(0),
+            permits: tokio::sync::Semaphore::new(0),
+        });
+        let objects = Arc::new(SstGets {
+            inner: Arc::new(InMemory::new()), count: AtomicU64::new(0), ignore_conditions: false, ignore_updates: false, wal_fault: None,
+            wal_gate: Some(gate.clone()),
+        });
+        let store = Arc::new(Store::open(objects, "durable-ack", true, true, options()).unwrap());
+        gate.enabled.store(true, Ordering::SeqCst);
+        for batch in [false, true] {
+            let entered = gate.entered.load(Ordering::SeqCst);
+            let writer = store.clone();
+            let (send, receive) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                send.send(if batch {
+                    writer.put_all(vec![(b"batch".to_vec(), b"value".to_vec())])
+                } else {
+                    writer.put(b"single", b"value")
+                }).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while gate.entered.load(Ordering::SeqCst) == entered && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let upload_started = gate.entered.load(Ordering::SeqCst) > entered;
+            let early = receive.recv_timeout(Duration::from_millis(20));
+            gate.permits.add_permits(1);
+            if early.is_err() {
+                receive.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            }
+            thread.join().unwrap();
+            assert!(upload_started, "the remote WAL upload must be reached");
+            assert!(matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+                "write returned while its remote WAL upload was blocked (batch={batch})");
+        }
+        gate.enabled.store(false, Ordering::SeqCst);
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn cold_reopen_reads_ssts_from_object_storage_and_counts_remote_requests() {
         let gets = sst_store();
         let objects: Arc<dyn ObjectStore> = gets.clone();
-        let mirror = temporary("mirror");
-        let store = Store::open(objects.clone(), "mirror-test", Some(&mirror), true, true).unwrap();
+        let store = Store::open(objects.clone(), "remote-sst-test", true, true, options()).unwrap();
         store.put(b"key", b"value").unwrap();
         store
             .runtime
@@ -1134,31 +1320,29 @@ mod tests {
         );
         store.close().unwrap();
         drop(store);
-        let reopened = Store::open(objects, "mirror-test", Some(&mirror), false, true).unwrap();
+        let reopened = Store::open(objects, "remote-sst-test", false, true, options()).unwrap();
         let opened = reads(&gets);
         let mut cursor = Cursor::new(Arc::new(reopened), None, None).unwrap();
         cursor.seek(Bytes::from_static(b"key")).unwrap();
         assert_eq!(cursor.current.as_ref().unwrap().1.as_ref(), b"value");
-        assert_eq!(
-            reads(&gets),
-            opened,
-            "A mirrored SST must not be fetched remotely"
+        assert!(
+            reads(&gets) > opened,
+            "A cold SST read must fetch data from object storage"
         );
         cursor.store.close().unwrap();
-        let _ = std::fs::remove_dir_all(&mirror);
     }
 
     #[test]
     fn writes_without_a_wal_survive_flush_and_clean_reopen() {
         let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let store = Store::open(objects.clone(), "no-wal-test", None, true, false).unwrap();
+        let store = Store::open(objects.clone(), "no-wal-test", true, false, options()).unwrap();
         store.put(b"a", b"A").unwrap();
         store.flush().unwrap();
         store.put(b"b", b"B").unwrap();
         // Clean close flushes the memtable even without a WAL.
         store.close().unwrap();
         drop(store);
-        let reopened = Store::open(objects, "no-wal-test", None, false, false).unwrap();
+        let reopened = Store::open(objects, "no-wal-test", false, false, options()).unwrap();
         assert_eq!(reopened.get(b"a").unwrap().unwrap().as_ref(), b"A");
         assert_eq!(reopened.get(b"b").unwrap().unwrap().as_ref(), b"B");
         reopened.close().unwrap();
@@ -1167,7 +1351,7 @@ mod tests {
     #[test]
     fn a_baseline_batch_is_one_visible_write() {
         let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let store = Store::open(objects, "batch-test", None, true, true).unwrap();
+        let store = Store::open(objects, "batch-test", true, true, options()).unwrap();
         store
             .put_all(vec![
                 (b"a".to_vec(), b"A".to_vec()),
@@ -1182,12 +1366,12 @@ mod tests {
     #[test]
     fn virtual_hosted_endpoints_name_the_bucket_once() {
         assert_eq!(
-            s3_endpoint("https://cos.example.com", "b-1", true),
-            "https://b-1.cos.example.com"
+            s3_endpoint("https://s3.us-east-1.amazonaws.com", "b-1", true),
+            "https://b-1.s3.us-east-1.amazonaws.com"
         );
         assert_eq!(
-            s3_endpoint("https://b-1.cos.example.com", "b-1", true),
-            "https://b-1.cos.example.com"
+            s3_endpoint("https://b-1.s3.us-east-1.amazonaws.com", "b-1", true),
+            "https://b-1.s3.us-east-1.amazonaws.com"
         );
         assert_eq!(
             s3_endpoint("http://127.0.0.1:8333", "b-1", false),
@@ -1197,7 +1381,7 @@ mod tests {
 
     #[test]
     fn metrics_text_reports_engine_counters() {
-        let store = Store::open(Arc::new(InMemory::new()), "metrics-test", None, true, false).unwrap();
+        let store = Store::open(Arc::new(InMemory::new()), "metrics-test", true, false, options()).unwrap();
         store.put(b"k", b"v").unwrap();
         store.flush().unwrap();
         let text = store.metrics_text();
@@ -1210,10 +1394,11 @@ mod tests {
     fn repeated_cursor_seeks_reuse_cached_blocks() {
         let gets = sst_store();
         let objects: Arc<dyn ObjectStore> = gets.clone();
-        let store = Store::open(objects.clone(), "cache-test", None, true, true).unwrap();
-        for key in 0..20_000u32 {
-            store.put(&key.to_be_bytes(), &[7; 64]).unwrap();
-        }
+        let store = Store::open(objects.clone(), "cache-test", true, true, options()).unwrap();
+        // This test measures read-cache reuse; seed the same keys with one durable batch.
+        store.put_all((0..20_000u32)
+            .map(|key| (key.to_be_bytes().to_vec(), vec![7; 64]))
+            .collect()).unwrap();
         store
             .runtime
             .block_on(store.db.flush_with_options(FlushOptions {
@@ -1222,7 +1407,7 @@ mod tests {
             .unwrap();
         store.close().unwrap();
         drop(store);
-        let store = Arc::new(Store::open(objects, "cache-test", None, false, true).unwrap());
+        let store = Arc::new(Store::open(objects, "cache-test", false, true, options()).unwrap());
         let seek = |key: u32| {
             let mut cursor = Cursor::new(store.clone(), None, None).unwrap();
             cursor
@@ -1249,9 +1434,8 @@ mod tests {
     #[test]
     fn exact_bytes_bounds_directions_and_snapshot_are_independent_of_later_writes() {
         let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let mirror = temporary("native");
         let store =
-            Arc::new(Store::open(objects.clone(), "native-test", Some(&mirror), true, true).unwrap());
+            Arc::new(Store::open(objects.clone(), "native-test", true, true, options()).unwrap());
         for (key, value) in [
             (b"a".as_slice(), b"old".as_slice()),
             (b"b", b"B"),
@@ -1296,15 +1480,15 @@ mod tests {
         assert!(Store::open(
             objects.clone(),
             "native-test",
-            Some(&temporary("second")),
             true,
-            true
+            true,
+            options()
         )
         .is_err());
         store.flush().unwrap();
         store.close().unwrap();
         drop(store);
-        let reopened = Store::open(objects, "native-test", Some(&mirror), false, true).unwrap();
+        let reopened = Store::open(objects, "native-test", false, true, options()).unwrap();
         assert_eq!(reopened.get(b"b").unwrap().unwrap().as_ref(), b"replaced");
         reopened.close().unwrap();
     }

@@ -31,10 +31,6 @@
 	path = third_party/aws-sdk-cpp
 	url = https://github.com/aws/aws-sdk-cpp.git
 	branch = main
-[submodule "third_party/duckdb"]
-	path = third_party/duckdb
-	url = https://github.com/duckdb/duckdb.git
-	branch = main
 [submodule "third_party/pixels"]
 	path = third_party/pixels
 	url = https://github.com/pixelsdb/pixels.git

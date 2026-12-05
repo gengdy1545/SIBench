@@ -1,7 +1,7 @@
 package org.sibench.adapters;
 
 import static org.junit.Assert.*;
-import static org.sibench.adapters.TraceRequestsTest.send;
+import static org.sibench.adapters.TraceRequestsTest.stored;
 import java.nio.file.*;
 import java.util.concurrent.TimeUnit;
 import org.junit.Rule;
@@ -43,14 +43,13 @@ public class BaselineCapacityCheckTest {
             var second=IndexOperationTrace.write(2,IndexOperationTrace.INSERT,1,0,IndexKey.ofInt(7),0,1,0,70)
                     .withIndex(1,IndexKey.ofInt(20),IndexOperationTrace.INSERT);
             expected.operation(first);expected.operation(second);
-            var requests=new TraceRequests(ValueKind.ROW_ID);requests.baselineBatch(2);
+            var requests=new TraceRequests(ValueKind.ROW_ID);
             try(var server=IndexTestSupport.start(0,sink);var remote=new GrpcService("127.0.0.1:"+server.port(),requests, "independent baseline test", 5)) {
               var before=sink.received.summary();
               for(int round=0;round<2;round++) {
                 var client=remote.factory().open(0);
-                var a=send(client, 1,first);var b=send(client, 2,second);
-                a.response().toCompletableFuture().get(5,TimeUnit.SECONDS);
-                b.response().toCompletableFuture().get(5,TimeUnit.SECONDS);
+                var batch=client.sendBatch(1,java.util.List.of(first,second),java.util.List.of(stored(first),stored(second)));
+                batch.response().toCompletableFuture().get(5,TimeUnit.SECONDS);
                 var delta=BaselineCapacityCheck.difference(sink.received.summary(),before);
                 if(drop&&round==0)assertThrows(java.io.IOException.class,()->BaselineCapacityCheck.verify(expected,delta));
                 else BaselineCapacityCheck.verify(expected,delta);

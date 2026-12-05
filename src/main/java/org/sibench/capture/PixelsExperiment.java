@@ -23,6 +23,7 @@ public final class PixelsExperiment {
         output = root.resolve(output).toAbsolutePath();
         var runtime = SibenchConfig.read(root.resolve(configuration));
         var experiment = PixelsExperimentConfig.settings(runtime);
+        runtime.put("pixels_experiment", experiment);
         var inputs = inputs(root, cdcDirectory, baselineDirectory, experiment);
         var columnar = inputs.baseline();
         var verified = inputs.cdc();
@@ -43,6 +44,8 @@ public final class PixelsExperiment {
         var expected = PixelsBaseline.rows(columnar.manifest());
         boolean tracing = bool(experiment, "trace");
         var timeout = Duration.ofSeconds(positive(experiment, "timeout_seconds"));
+        var budget = integer(experiment, "workload_requests") == 0 ? null : new PixelsRequestBudget(
+                integer(experiment, "workload_requests"), positive(experiment, "max_in_flight_transactions"), timeout);
         Path sqlDirectory = root.resolve(string(object(experiment, "queries"), "directory"));
         List<Path> sql = List.of();
         if (bool(object(experiment, "queries"), "enabled")) {
@@ -72,7 +75,7 @@ public final class PixelsExperiment {
         try (var host = deployment.equals("local") ? PixelsHost.local(build, output.resolve("pixels"), new Gson().toJsonTree(identity).getAsJsonObject())
                 : PixelsHost.Client.connect(deployment, hostToken(), new Gson().toJsonTree(identity).getAsJsonObject());
              var listener = tracing ? new ServerSocket(0, 1, InetAddress.getByName(host.localAddress())) : null;
-             var trace = tracing ? new PixelsTrace(output.resolve("trace"), source) : null;
+             var trace = tracing ? new PixelsTrace(output.resolve("trace"), source, budget) : null;
              var capture = tracing ? new PixelsCapture(trace, listener, token) : null) {
             var request = new LinkedHashMap<String, Object>(Map.of("op", "start", "run", deployment.equals("local") ? "pixels" : "pixels-" + UUID.randomUUID(),
                     "overlay", object(settings, "properties"), "memory", object(settings, "memory"), "trace", tracing));
@@ -115,10 +118,11 @@ public final class PixelsExperiment {
                 queryRun = workers.submit(() -> { query(queryFiles, queries, trino, runOutput, answers); return null; });
             CdcInput.Counts selected = new CdcInput.Counts(0, 0, 0, 0);
             long updateStart = System.nanoTime();
+            if (budget != null) budget.begin();
             if (bool(experiment, "updates")) {
-                try (var sink = PixelsApply.start(build, settings, output.resolve("sink"), pixelsConfig, capture, freshness, trino)) {
+                try (var sink = PixelsApply.start(build, settings, output.resolve("sink"), pixelsConfig, capture, budget, freshness, trino)) {
                     var update = workers.submit(() -> {
-                        var counts = CdcInput.stream(verified.directory(), verified.manifest(), integer(experiment, "max_transactions"), sink::frame);
+                        var counts = CdcInput.stream(verified.directory(), verified.manifest(), integer(experiment, "max_transactions"), sink::admit, sink::frame);
                         sink.finish(counts, timeout);
                         return counts;
                     });
@@ -134,16 +138,22 @@ public final class PixelsExperiment {
                 capture.close();
             }
             var stopped = host.call(Map.of("op", "stop"), timeout);
+            if (budget != null) {
+                json(output.resolve("request-budget.json"), budget.report());
+                budget.finish();
+            }
             var result = new LinkedHashMap<String, Object>();
             result.putAll(Map.of("status", "complete",
                     "selected_input", selected, "committed_transactions", selected.transactions(), "committed_changes", selected.changes(),
                     "baseline_manifest_sha256", columnar.sha256(), "trace_enabled", tracing, "pixels_host", pixels.get("address").getAsString(), "stop", stopped));
             if (verified != null) result.put("input_manifest_sha256", verified.manifestSha256());
+            if (budget != null) result.put("request_budget", budget.report());
             if (trace != null) {
                 var evidence = new LinkedHashMap<String, Object>(Map.of("baseline_manifest_sha256", columnar.sha256(),
                         "selected_input", selected, "engine", identity, "runtime", runtimeBuild,
                         "effective_config_sha256", Digests.sha256(output.resolve("effective-config.json"))));
                 if (verified != null) evidence.put("cdc_input", checked);
+                if (budget != null) evidence.put("request_budget", budget.report());
                 result.put("trace", trace.publish(evidence));
             }
             host.call(Map.of("op", "delete"), timeout);
@@ -152,6 +162,10 @@ public final class PixelsExperiment {
             json(output.resolve("result.json"), result);
             return result;
         } catch (Exception | Error failure) {
+            if (budget != null && !Files.exists(output.resolve("request-budget.json"))) {
+                try { json(output.resolve("request-budget.json"), budget.report()); }
+                catch (Exception diagnostic) { failure.addSuppressed(diagnostic); }
+            }
             var stack = new java.io.StringWriter();
             failure.printStackTrace(new java.io.PrintWriter(stack));
             try { Files.writeString(output.resolve("failure.txt"), stack.toString(), StandardOpenOption.CREATE_NEW); }

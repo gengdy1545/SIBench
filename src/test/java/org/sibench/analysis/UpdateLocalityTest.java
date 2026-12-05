@@ -45,7 +45,7 @@ public class UpdateLocalityTest {
         }
         var selected = new ArrayList<Operation>();
         IndexOperationTrace.Source source = export(operations);
-        assertEquals(6, UpdateLocality.committed(source).read(selected::add));
+        assertEquals(4, UpdateLocality.committed(source).read(selected::add)); // Two reads and two final writes.
         assertEquals(2, selected.stream().filter(IndexOperationTrace::isControl).count());
         var reads = selected.stream().filter(operation -> operation.kind() == IndexOperationTrace.SEARCH).toList();
         assertEquals(2, reads.size());
@@ -87,7 +87,7 @@ public class UpdateLocalityTest {
         assertEquals(IndexOperationTrace.LOGICAL_DELETE, encoded.get(1).kind());
         assertEquals(1, encoded.get(1).index()); // Final Trace legitimately starts with secondary A's delete.
         var grouped = new ArrayList<Operation>();
-        assertEquals(9, UpdateLocality.committed(source).read(grouped::add));
+        assertEquals(7, UpdateLocality.committed(source).read(grouped::add)); // Seven final index writes.
         var writes = grouped.stream().filter(IndexOperationTrace::isMutation).toList();
         assertEquals(List.of(1, 1, 1, 1, 2, 2, 2), writes.stream()
                 .map(write -> write.key().equals(IndexKey.ofInt(1)) ? 1 : 2).toList());

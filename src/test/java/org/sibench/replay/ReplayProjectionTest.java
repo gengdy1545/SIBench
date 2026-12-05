@@ -24,13 +24,13 @@ public class ReplayProjectionTest {
             for (var operation : operations) consumer.accept(operation);
             return operations.size();
         };
-        var report = ReplayInput.checkStream(source, new ReplayConfig(false, 1, 1, 0, 0, "operation", 1, 4096, 60, 1), true);
+        var report = ReplayInput.checkStream(source, new ReplayConfig(false, 1, 1, 0, 0, 1, 4096, 60, 1, 1 << 20), true);
         assertEquals(2L, report.get("dispatched_operations"));
         assertEquals(2L, report.get("effective_requests"));
         assertEquals(1L, report.get("search_groups"));
-        ReplayInput.checkStream(source, new ReplayConfig(false, 1, 2, 0, 0, "operation", 1, 4096, 60, 1), true);
+        ReplayInput.checkStream(source, new ReplayConfig(false, 1, 2, 0, 0, 1, 4096, 60, 1, 1 << 20), true);
         assertThrows(IOException.class,
-                () -> ReplayInput.checkStream(source, new ReplayConfig(false, 1, 3, 0, 0, "operation", 1, 4096, 60, 1), true));
+                () -> ReplayInput.checkStream(source, new ReplayConfig(false, 1, 3, 0, 0, 1, 4096, 60, 1, 1 << 20), true));
     }
 
     @Test
@@ -38,9 +38,9 @@ public class ReplayProjectionTest {
         var insert = IndexOperationTrace.write(1, IndexOperationTrace.INSERT, 1, 0, IndexKey.ofInt(1), 0, 0, 0, 1)
                 .withWorkUnitId(1).withExpansion(0, 1);
         IndexOperationTrace.Source source = consumer -> { consumer.accept(insert); return 1; };
-        ReplayInput.checkStream(source, new ReplayConfig(false, 0, 0, 0, 0, "operation", 1, 4096, 60, 1), false);
+        ReplayInput.checkStream(source, new ReplayConfig(false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), false);
         assertTrue(assertThrows(IOException.class,
-                () -> ReplayInput.checkStream(source, new ReplayConfig(false, 0, 0, 0, 0, "operation", 1, 4096, 60, 1), true))
+                () -> ReplayInput.checkStream(source, new ReplayConfig(false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), true))
                 .getMessage().contains("outside a committed source transaction"));
     }
 
@@ -55,8 +55,8 @@ public class ReplayProjectionTest {
         assertThrows(IOException.class, () -> ReplayInput.checkStream(consumer -> {
             for (var operation : operations) consumer.accept(operation);
             return operations.size();
-        }, new ReplayConfig(true, 0, 0, 0, 0, "operation", 1, 4096, 60, 1), true));
-        try (var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0, "operation", 1, 4096, 60, 1), true, op -> fail())) {
+        }, new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), true));
+        try (var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), true, op -> fail())) {
             replay.accept(operations.get(0));
             replay.accept(mutation(3, 1, 1, 10, 1, IndexOperationTrace.UPSERT));
             assertThrows(IOException.class, () -> replay.accept(operations.get(2)));
@@ -91,28 +91,26 @@ public class ReplayProjectionTest {
 
     @Test
     public void finalWritesKeepSourceOrderAndGappedProvenanceWithoutServiceControls() throws Exception {
-        for (String mode : List.of("operation", "transaction")) {
-            var received = new ArrayList<Operation>();
-            try (var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0, mode, 1, 4096, 60, 1), true, received::add)) {
-                replay.accept(IndexOperationTrace.transaction(10, 6, 10, 1, 0));
-                var first = mutation(3, 1, 1, 10, 2, IndexOperationTrace.UPSERT);
-                var last = mutation(3, 2, 1, 10, 5, IndexOperationTrace.LOGICAL_DELETE);
-                replay.accept(first);
-                replay.accept(last);
-                assertTrue(received.isEmpty());
-                replay.accept(IndexOperationTrace.transaction(10, 7, 10, 1, 5));
-                replay.finish();
-                assertEquals(List.of(first, last), received);
-                assertEquals(2L, replay.describe().get("basic_operations"));
-                assertFalse(replay.describe().containsKey("control_calls"));
-                assertEquals(1L, replay.describe().get("last_resolved_version"));
-            }
+        var received = new ArrayList<Operation>();
+        try (var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), true, received::add)) {
+            replay.accept(IndexOperationTrace.transaction(10, 6, 10, 1, 0));
+            var first = mutation(3, 1, 1, 10, 2, IndexOperationTrace.UPSERT);
+            var last = mutation(3, 2, 1, 10, 5, IndexOperationTrace.LOGICAL_DELETE);
+            replay.accept(first);
+            replay.accept(last);
+            assertTrue(received.isEmpty());
+            replay.accept(IndexOperationTrace.transaction(10, 7, 10, 1, 5));
+            replay.finish();
+            assertEquals(List.of(first, last), received);
+            assertEquals(2L, replay.describe().get("basic_operations"));
+            assertFalse(replay.describe().containsKey("control_calls"));
+            assertEquals(1L, replay.describe().get("last_resolved_version"));
         }
     }
 
     @Test
     public void repeatedPhysicalEntriesAreRejectedBeforeSending() throws Exception {
-        try (var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0, "operation", 1, 4096, 60, 1), true, op -> fail())) {
+        try (var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), true, op -> fail())) {
             replay.accept(IndexOperationTrace.transaction(10, 6, 10, 1, 0));
             replay.accept(mutation(3, 1, 1, 10, 1, IndexOperationTrace.UPSERT));
             assertThrows(IOException.class, () -> replay.accept(mutation(3, 1, 1, 10, 3, IndexOperationTrace.LOGICAL_DELETE)));
@@ -122,7 +120,7 @@ public class ReplayProjectionTest {
     @Test
     public void snapshotVerificationSendsOnlySnapshotQueriesInTraceOrder() throws Exception {
         var events = new ArrayList<Long>();
-        try (var replay = ReplayProjection.snapshotSearches(new ReplayConfig(true, 0, 0, 0, 0, "operation", 1, 4096, 60, 1),
+        try (var replay = ReplayProjection.snapshotSearches(new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
                 ReplayTarget.immediate(op -> events.add(op.sourceEvent())))) {
             replay.accept(IndexOperationTrace.transaction(10, 6, 10, 1, 0));
             replay.accept(mutation(3, 1, 1, 10, 1, IndexOperationTrace.UPSERT));
@@ -139,7 +137,7 @@ public class ReplayProjectionTest {
 
     @Test
     public void traceBoundariesDoNotConsumeWarmupOrCreateRequests() throws Exception {
-        var config = new ReplayConfig(true, 0, 0, 1, 0, "operation", 1, 4096, 60, 1);
+        var config = new ReplayConfig(true, 0, 0, 1, 0, 1, 4096, 60, 1, 1 << 20);
         try (var replay = new ReplayProjection(config, true, op -> {})) {
             replay.accept(IndexOperationTrace.transaction(10, 6, 10, 1, 0));
             replay.accept(mutation(3, 1, 1, 10, 1, IndexOperationTrace.UPSERT));
@@ -150,7 +148,7 @@ public class ReplayProjectionTest {
             replay.accept(IndexOperationTrace.transaction(11, 7, 11, 2, 0));
             replay.finish();
             var report = replay.describe();
-            assertEquals(4L, report.get("transaction_control_records"));
+            assertEquals(2L, report.get("committed_transactions"));
             assertEquals(2L, report.get("target_calls"));
             var measurement = (java.util.Map<?, ?>) report.get("measurement");
             assertEquals(1L, measurement.get("warmup_operations"));
@@ -160,7 +158,7 @@ public class ReplayProjectionTest {
 
     @Test
     public void rejectsMalformedBoundariesEvenWhenSecondaryWritesAreFiltered() throws Exception {
-        var config = new ReplayConfig(false, 0, 0, 0, 0, "operation", 1, 4096, 60, 1);
+        var config = new ReplayConfig(false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20);
         var projection = new ReplayProjection(config, true, operation -> {});
         assertThrows(IOException.class, () -> projection.accept(mutation(3, 1, 1, 10, 1, 3)));
         var opened = new ReplayProjection(config, true, operation -> {});
@@ -175,46 +173,41 @@ public class ReplayProjectionTest {
 
     @Test
     public void sourceGroupsPreserveQueriesAndRejectThreadSwitching() throws Exception {
-        for (String mode : new String[] {"operation", "transaction"}) {
-            List<Operation> received = new ArrayList<>();
-            Thread owner = Thread.currentThread();
-            ReplayTarget.Factory target =
-                    clientId ->
-                            (sequence, o, stored) -> {
-                                assertSame(owner, Thread.currentThread());
-                                received.add(o);
-                                return ReplayTarget.SendHandle.completed();
-                            };
-            var replay =
-                    ReplayProjection.withClients(
-                            new ReplayConfig(false, 0, 0, 0, 0, mode, 1, 4096, 60, 1), true, target);
-            replay.accept(IndexOperationTrace.transaction(10, 6, 10, 1, 0));
-            Operation write = mutation(3, 1, 1, 10, 1, 3);
-            Operation search = sourceSearch(IndexOperationTrace.search(2, 3, 0, Range.equal(IndexKey.ofInt(1)), 0, 1, 0), 10, 1);
-            replay.accept(write);
-            replay.accept(search);
-            assertTrue(received.isEmpty());
-            replay.accept(IndexOperationTrace.transaction(10, 7, 10, 1, 1));
-            replay.finish();
-            assertEquals(List.of(write, search), received);
-            assertEquals(
-                    mode.equals("transaction") ? 1L : 0L,
-                    replay.describe().get("source_dispatch_groups"));
-            var error = new java.util.concurrent.atomic.AtomicReference<Throwable>();
-            Thread other =
-                    new Thread(
-                            () -> {
-                                try {
-                                    replay.accept(IndexOperationTrace.search(3, 3, 0, Range.equal(IndexKey.ofInt(1)), 1, 1, 0));
-                                } catch (Throwable e) {
-                                    error.set(e);
-                                }
-                            });
-            other.start();
-            other.join();
-            assertTrue(error.get() instanceof IOException);
-            assertEquals(2, received.size());
-        }
+        List<Operation> received = new ArrayList<>();
+        Thread owner = Thread.currentThread();
+        ReplayTarget.Factory target =
+                clientId ->
+                        (sequence, o, stored) -> {
+                            assertSame(owner, Thread.currentThread());
+                            received.add(o);
+                            return ReplayTarget.SendHandle.completed();
+                        };
+        var replay =
+                ReplayProjection.withClients(
+                        new ReplayConfig(false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), true, target);
+        replay.accept(IndexOperationTrace.transaction(10, 6, 10, 1, 0));
+        Operation write = mutation(3, 1, 1, 10, 1, 3);
+        Operation search = sourceSearch(IndexOperationTrace.search(2, 3, 0, Range.equal(IndexKey.ofInt(1)), 0, 1, 0), 10, 1);
+        replay.accept(write);
+        replay.accept(search);
+        assertTrue(received.isEmpty());
+        replay.accept(IndexOperationTrace.transaction(10, 7, 10, 1, 1));
+        replay.finish();
+        assertEquals(List.of(write, search), received);
+        var error = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        Thread other =
+                new Thread(
+                        () -> {
+                            try {
+                                replay.accept(IndexOperationTrace.search(3, 3, 0, Range.equal(IndexKey.ofInt(1)), 1, 1, 0));
+                            } catch (Throwable e) {
+                                error.set(e);
+                            }
+                        });
+        other.start();
+        other.join();
+        assertTrue(error.get() instanceof IOException);
+        assertEquals(2, received.size());
     }
 
     @Test
@@ -225,12 +218,12 @@ public class ReplayProjectionTest {
                         mutation(3, 1, 1, 11, 1, 3),
                         mutation(3, 1, 2, 10, 1, 3))) {
             List<Operation> received = new ArrayList<>();
-            var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0, "operation", 1, 4096, 60, 1), true, received::add);
+            var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), true, received::add);
             replay.accept(IndexOperationTrace.transaction(10, 6, 10, 1, 0));
             assertThrows(IOException.class, () -> replay.accept(invalid));
             assertTrue(received.isEmpty());
         }
-        var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0, "operation", 1, 4096, 60, 1), true, operation -> fail());
+        var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), true, operation -> fail());
         replay.accept(IndexOperationTrace.transaction(10, 6, 10, 1, 0));
         replay.accept(mutation(3, 1, 1, 10, 1, 3));
         assertThrows(
@@ -244,11 +237,11 @@ public class ReplayProjectionTest {
     public void rejectsLocalQueriesAndUncollapsedExpansionEvenWhenFiltered() throws Exception {
         var invalid = sourceSearch(IndexOperationTrace.search(2, 3, 0, Range.equal(IndexKey.ofInt(1)),
                 0, 1, IndexOperationTrace.TRANSACTION_LOCAL_SEARCH), 10, 1);
-        try (var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0, "operation", 1, 4096, 60, 1), true, op -> fail())) {
+        try (var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), true, op -> fail())) {
             replay.accept(IndexOperationTrace.transaction(10, 6, 10, 1, 0));
             assertThrows(IOException.class, () -> replay.accept(invalid));
         }
-        try (var replay = new ReplayProjection(new ReplayConfig(false, 0, 0, 0, 0, "operation", 1, 4096, 60, 1), true, op -> fail())) {
+        try (var replay = new ReplayProjection(new ReplayConfig(false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), true, op -> fail())) {
             replay.accept(IndexOperationTrace.transaction(10, 6, 10, 1, 0));
             assertThrows(IOException.class, () -> replay.accept(mutation(5, 1, 1, 10, 1, 3).withExpansion(0, 3)));
         }
@@ -257,35 +250,34 @@ public class ReplayProjectionTest {
     @Test
     public void stopsAfterTargetFailureInEitherModeWithoutSendingLaterOperations()
             throws Exception {
-        for (String mode : new String[] {"operation", "transaction"}) {
-            List<Operation> received = new ArrayList<>();
-            var replay =
-                    new ReplayProjection(
-                            new ReplayConfig(true, 0, 0, 0, 0, mode, 1, 4096, 60, 1),
-                            true,
-                            operation -> {
-                                received.add(operation);
-                                throw new IOException("Target failed");
-                            });
-            replay.accept(IndexOperationTrace.transaction(10, 6, 10, 1, 0));
-            replay.accept(mutation(3, 1, 1, 10, 1, 3));
-            replay.accept(mutation(3, 2, 1, 10, 2, 3));
-            assertThrows(
-                    IOException.class,
-                    () -> replay.accept(IndexOperationTrace.transaction(10, 7, 10, 1, 2)));
-            assertThrows(
-                    IOException.class,
-                    () -> replay.accept(IndexOperationTrace.transaction(11, 6, 11, 2, 0)));
-            assertThrows(IOException.class, replay::finish);
-            assertEquals(1, received.size());
-        }
+                List<Operation> received = new ArrayList<>();
+        var replay =
+                new ReplayProjection(
+                        new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                        true,
+                        operation -> {
+                            received.add(operation);
+                            throw new IOException("Target failed");
+                        });
+        replay.accept(IndexOperationTrace.transaction(10, 6, 10, 1, 0));
+        replay.accept(mutation(3, 1, 1, 10, 1, 3));
+        replay.accept(mutation(3, 2, 1, 10, 2, 3));
+        assertThrows(
+                IOException.class,
+                () -> replay.accept(IndexOperationTrace.transaction(10, 7, 10, 1, 2)));
+        assertThrows(
+                IOException.class,
+                () -> replay.accept(IndexOperationTrace.transaction(11, 6, 11, 2, 0)));
+        assertThrows(IOException.class, replay::finish);
+        assertEquals(1, received.size());
+
     }
 
     @Test
     public void emptyFilteredGroupAdvancesReadPointWithoutCallingTarget() throws Exception {
         var replay =
                 new ReplayProjection(
-                        new ReplayConfig(false, 0, 0, 0, 0, "transaction", 1, 4096, 60, 1),
+                        new ReplayConfig(false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
                         true,
                         operation -> fail());
         replay.accept(IndexOperationTrace.transaction(10, 6, 10, 1, 0));
@@ -306,7 +298,7 @@ public class ReplayProjectionTest {
                         IndexOperationTrace.transaction(10, 7, 10, 2, 1),
                         IndexOperationTrace.transaction(10, IndexOperationTrace.TRANSACTION_ABORT, 10, 1, 0),
                         IndexOperationTrace.transaction(11, 6, 11, 2, 0))) {
-            var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0, "operation", 1, 4096, 60, 1), true, operation -> fail());
+            var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), true, operation -> fail());
             replay.accept(IndexOperationTrace.transaction(10, 6, 10, 1, 0));
             replay.accept(mutation(3, 1, 1, 10, 1, 3));
             assertThrows(IOException.class, () -> replay.accept(invalid));
@@ -315,7 +307,7 @@ public class ReplayProjectionTest {
                 List.of(
                         IndexOperationTrace.transaction(11, 6, 11, 1, 0),
                         IndexOperationTrace.transaction(9, 6, 9, 2, 0))) {
-            var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0, "operation", 1, 4096, 60, 1), true, operation -> fail());
+            var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), true, operation -> fail());
             replay.accept(IndexOperationTrace.transaction(10, 6, 10, 1, 0));
             replay.accept(IndexOperationTrace.transaction(10, 7, 10, 1, 0));
             assertThrows(IOException.class, () -> replay.accept(invalid));
@@ -325,7 +317,7 @@ public class ReplayProjectionTest {
     @Test
     public void readOnlySourceTransactionsSendSearchesAndWritesBoundTheBuffer() throws Exception {
         long[] sent = {0};
-        var replay = new ReplayProjection(new ReplayConfig(false, 0, 0, 0, 0, "operation", 1, 4096, 60, 1), true, operation -> sent[0]++);
+        var replay = new ReplayProjection(new ReplayConfig(false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), true, operation -> sent[0]++);
         replay.accept(IndexOperationTrace.transaction(10, 6, 10, 1, 0));
         Operation query = sourceSearch(IndexOperationTrace.search(1, 3, 0, Range.equal(IndexKey.ofInt(10)), 0, 0, 0), 10, 0);
         for (int i = 0; i <= org.sibench.capture.ProtoTrace.MAX_TRANSACTION_OPERATIONS; i++) replay.accept(query);

@@ -12,8 +12,8 @@ import java.util.concurrent.CompletableFuture;
 /**
  * A KV index service implementation behind the SIBench index protocol (proto). It owns
  * its physical layout; the semantics are docs/index-service.md. Implementations may be
- * called concurrently and must be thread-safe; replay establishes required write/read
- * dependencies before dispatch. Requests arrive validated by {@link IndexExecution}.
+ * called concurrently and must be thread-safe; replay waits for the relevant write ACKs
+ * before dispatching a read. Requests arrive validated by {@link IndexExecution}.
  */
 public interface IndexBackend extends AutoCloseable {
     IndexDescription describe();

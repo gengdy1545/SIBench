@@ -73,20 +73,21 @@ public final class DriverCapacityCheck {
 
     static ReplayConfig config(Path trace, int clients) throws IOException {
         boolean secondary = org.sibench.trace.TraceManifest.secondaryIndexes(org.sibench.trace.TraceManifest.read(trace));
-        return new ReplayConfig(secondary, 0, 0, 0, 0, "operation", clients, 4096, 60, 1);
+        return new ReplayConfig(secondary, 0, 0, 0, 0, clients, 4096, 60, 64, 1 << 20);
     }
 
     private static void plan(Path trace, long wanted, Path report) throws Exception {
         var candidates = new ArrayList<Map<String, Object>>();
-        var routing = new ReplayDispatcher(config(trace, 128), client -> { throw new IOException("Planning cannot send"); }, 0);
         var clients = new BitSet();
         long[] records = {0}, queries = {0}, items = {0}, largest = {0};
         long[] next = {1000};
-        try {
-            ProtoTrace.source(trace, org.sibench.trace.TraceManifest.read(trace), "workload").read( operation -> {
+        var targets = ReplayTarget.immediate(operation -> {});
+        try (var projection = ReplayProjection.withClients(config(trace, 128), true, client -> {
+            clients.set(client); return targets.open(client);
+        })) {
+            ProtoTrace.source(trace, org.sibench.trace.TraceManifest.read(trace), "workload").read(operation -> {
                 records[0]++;
-                if (!IndexOperationTrace.isControl(operation))
-                    clients.set(routing.route(operation));
+                projection.accept(operation);
                 if (operation.kind() == IndexOperationTrace.SEARCH
                         && (!operation.grouped() || operation.expansionPosition() + 1 == operation.expansionSize())) {
                     queries[0]++;
@@ -143,7 +144,6 @@ public final class DriverCapacityCheck {
                 var executor = IndexTestSupport.executor(backend)) {
             description = backend.describe();
             var baselineRequests = new TraceRequests(ValueKind.ROW_ID);
-            baselineRequests.baselineBatch(64);
             System.out.println("phase=baseline");
             try (var load = ReplayProjection.withClients(config(trace, 64), false,
                     InProcessService.factory(executor::submit, baselineRequests))) {

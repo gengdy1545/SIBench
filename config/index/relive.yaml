@@ -3,7 +3,7 @@ purpose: index_service
 # SIBench service budgets. Relive writes run on the write workers until durable.
 execution:
   read_threads: 16
-  write_threads: 64
+  write_threads: 32
   statistics: build/services/index/relive.stats.jsonl
 # Embedded Relive: the client configuration names the CFS root and DynamoDB endpoint. Use a fresh index per run.
 service:

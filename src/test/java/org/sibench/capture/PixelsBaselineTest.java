@@ -98,6 +98,15 @@ public class PixelsBaselineTest {
         assertThrows(java.io.IOException.class, () -> PixelsBaseline.open(root));
     }
 
+    @Test public void baselineRequiresExplicitBenchmarkIdentity() throws Exception {
+        Path root = fixture();
+        var document = PixelsBaseline.open(root).manifest();
+        document.getAsJsonObject("source_evidence").remove("benchmark");
+        Files.writeString(root.resolve("manifest.json"), document.toString());
+        var failure = assertThrows(java.io.IOException.class, () -> PixelsBaseline.open(root));
+        assertEquals("Missing input benchmark identity", failure.getMessage());
+    }
+
     private Path fixture() throws Exception {
         return fixture(temporary.newFolder("csv").toPath(), temporary.newFolder("baseline").toPath());
     }

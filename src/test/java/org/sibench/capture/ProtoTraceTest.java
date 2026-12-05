@@ -63,23 +63,26 @@ public class ProtoTraceTest {
                 writer.logicalSha256());
     }
 
-    @Test public void transactionBoundariesUseInlineVersionsAndRejectInvalidControls() throws Exception {
-        // Length-prefixed records: field 1 = begin version 7, field 3 = commit version 7.
-        byte[] plain = HexFormat.of().parseHex("020807021807");
+    @Test public void emptyTransactionMetadataHasAnIndependentEncodingAndZeroRequests() throws Exception {
+        // One length-prefixed metadata record: field 1 message, commit version 7, request count 0.
+        byte[] plain = HexFormat.of().parseHex("040a020807");
         Path file = temporary.newFile().toPath();
-        framed(file, plain, 2);
+        framed(file, plain, 1);
         var expected = List.of(
                 IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_BEGIN, 7, 7, 0),
                 IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_COMMIT, 7, 7, 0));
         var decoded = new ArrayList<Operation>();
-        ProtoTrace.read(file, null, null, decoded::add);
+        assertEquals(0, ProtoTrace.read(file, null, null, decoded::add));
         assertEquals(expected, decoded);
         var writer = new ProtoTrace.Writer(temporary.getRoot().toPath().resolve("transaction-boundaries.pb.zst"), true);
         try (writer) { for (var operation : expected) writer.append(operation); }
+        assertEquals(0, writer.count());
+        assertEquals(1L, writer.statistics().get("committed_transactions"));
+        assertEquals(1L, writer.statistics().get("file_records"));
         assertEquals(HexFormat.of().formatHex(org.sibench.config.Digests.digest().digest(plain)), writer.logicalSha256());
 
-        // Missing event, zero, a version above int64, and a message in place of the scalar.
-        for (String invalid : List.of("00", "020800", "0b08ffffffffffffffffff01", "040a020807")) {
+        // Missing entry/version, a version above int64, unsupported nested fields and scalar controls.
+        for (String invalid : List.of("00", "020a00", "0d0a0b08ffffffffffffffffff01", "040a021801", "020807", "021807")) {
             framed(file, HexFormat.of().parseHex(invalid), 1);
             assertThrows(IOException.class, () -> ProtoTrace.read(file, null, null, ignored -> fail()));
         }
@@ -211,9 +214,10 @@ public class ProtoTraceTest {
         // Two writes and three searches are five operations, although the searches share one request.
         assertEquals(5L, writer.statistics().get("effective_requests"));
         assertEquals(Map.of("put", 2L, "union_query", 1L), writer.statistics().get("request_types"));
-        assertEquals(Map.of("begin", 1L, "commit", 1L), writer.statistics().get("transaction_markers"));
-        assertEquals(7, writer.count());
-        assertEquals(7, ProtoTrace.read(file, writer.sha256(), writer.logicalSha256(), ignored -> {}));
+        assertEquals(1L, writer.statistics().get("committed_transactions"));
+        assertEquals(4L, writer.statistics().get("file_records"));
+        assertEquals(5, writer.count());
+        assertEquals(5, ProtoTrace.read(file, writer.sha256(), writer.logicalSha256(), ignored -> {}));
         assertEquals(5, budget.count());
         assertTrue(Files.isRegularFile(stop));
         budget.end();
@@ -236,7 +240,7 @@ public class ProtoTraceTest {
                     0, 0, IndexOperationTrace.SNAPSHOT_SEARCH).withTransaction(2, 0).withWorkUnitId(2));
             writer.accept(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_COMMIT, 2, 2, 0));
         }
-        assertEquals(count + 3L, writer.count());
+        assertEquals(count + 1L, writer.count());
         var statistics = (Map<?, ?>) writer.statistics().get("source_projection");
         assertEquals((long) count, statistics.get("retained_rollback_search_members"));
         assertEquals(1L, statistics.get("peak_buffered_operations"));
@@ -245,19 +249,19 @@ public class ProtoTraceTest {
 
     @Test public void capturedAbortStillRejectsInvalidFactsAndContradictoryOutcomes() throws Exception {
         var begin = IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_BEGIN, 1, 1, 0);
-        var future = new CommittedOperations(operation -> fail("Invalid source operations must not be exported"));
+        var future = new CommittedOperations(operation -> fail("Invalid source operations must not be exported"), (version, operations) -> fail("Invalid transaction"));
         future.expectAbort();
         future.accept(begin);
         assertThrows(IOException.class, () -> future.accept(IndexOperationTrace.search(1, 1, 0,
                 IndexOperationTrace.Range.equal(IndexKey.ofInt(1)), 1, 0, IndexOperationTrace.SNAPSHOT_SEARCH)
                 .withTransaction(1, 0)));
-        var expansion = new CommittedOperations(operation -> fail("Invalid source operations must not be exported"));
+        var expansion = new CommittedOperations(operation -> fail("Invalid source operations must not be exported"), (version, operations) -> fail("Invalid transaction"));
         expansion.expectAbort();
         expansion.accept(begin);
         expansion.accept(write(IndexOperationTrace.UPSERT, 2, 1, 1).withExpansion(0, 2));
         assertThrows(IOException.class, () -> expansion.accept(IndexOperationTrace.transaction(
                 0, IndexOperationTrace.TRANSACTION_ABORT, 1, 1, 1)));
-        var outcome = new CommittedOperations(operation -> fail("Invalid source operations must not be exported"));
+        var outcome = new CommittedOperations(operation -> fail("Invalid source operations must not be exported"), (version, operations) -> fail("Invalid transaction"));
         outcome.expectAbort();
         assertThrows(IOException.class, outcome::expectAbort);
         assertThrows(IOException.class, outcome::finish);
@@ -297,8 +301,8 @@ public class ProtoTraceTest {
             budget.end();
             assertEquals(secondary ? 6L : 1L, budget.finish().get("overshoot_requests"));
             var decoded = new ArrayList<Operation>();
-            assertEquals(secondary ? 12 : 7, ProtoTrace.read(file, writer.sha256(), writer.logicalSha256(), decoded::add));
-            assertEquals(secondary ? 12 : 7, writer.count());
+            assertEquals(secondary ? 8 : 3, ProtoTrace.read(file, writer.sha256(), writer.logicalSha256(), decoded::add));
+            assertEquals(secondary ? 8 : 3, writer.count());
             assertEquals(Files.size(file), writer.bytesWritten());
             var stats = writer.statistics();
             assertEquals(secondary ? 8L : 3L, stats.get("effective_requests"));
@@ -306,7 +310,7 @@ public class ProtoTraceTest {
             assertEquals(secondary ? 4L : 0L, stats.get("secondary_entries"));
             assertEquals(Map.of("primary",Map.of("get",secondary?3L:2L,"put",1L),
                     "secondary",secondary?Map.of("scan",2L,"put",1L,"delete",1L):Map.of()),stats.get("index_operations"));
-            assertEquals(Map.of("begin", 2L, "commit", 2L), stats.get("transaction_markers"));
+            assertEquals(2L, stats.get("committed_transactions"));
             assertEquals(secondary
                     ? Map.of("put", 2L, "delete", 1L, "union_query", 2L, "scan", 1L)
                     : Map.of("put", 1L, "union_query", 1L), stats.get("request_types"));
@@ -368,7 +372,7 @@ public class ProtoTraceTest {
         var writer = new ProtoTrace.Writer(file, true);
         try (writer) { for (Operation operation : original) writer.append(operation); }
         var decoded = new ArrayList<Operation>();
-        assertEquals(6, ProtoTrace.read(file, writer.sha256(), writer.logicalSha256(), decoded::add));
+        assertEquals(4, ProtoTrace.read(file, writer.sha256(), writer.logicalSha256(), decoded::add));
         assertEquals(List.of(original.get(0), original.get(1), original.get(3),
                 IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_COMMIT, 1, 1, 0),
                 original.get(5), original.get(6)), decoded);
@@ -392,7 +396,7 @@ public class ProtoTraceTest {
             writer.append(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_COMMIT, 1, 1, 2));
         }
         var decoded = new ArrayList<Operation>();
-        assertEquals(6, ProtoTrace.read(file, writer.sha256(), writer.logicalSha256(), decoded::add));
+        assertEquals(4, ProtoTrace.read(file, writer.sha256(), writer.logicalSha256(), decoded::add));
         var writes = decoded.stream().filter(IndexOperationTrace::isMutation).toList();
         assertEquals(4, writes.size());
         assertEquals(1, writes.stream().filter(o -> o.index() == 0).count());
@@ -537,7 +541,7 @@ public class ProtoTraceTest {
     }
 
     @Test
-    public void decodedDataAndControlsAreValidatedBeforeTheyReachTheConsumer() throws Exception {
+    public void decodedDataAndTransactionMetadataAreValidatedBeforeTheyReachTheConsumer() throws Exception {
         var metadata = TraceMetadata.newBuilder().setSourceEvent(12).setWorkUnitId(1).build();
         var write = TraceOperation.newBuilder().setMetadata(metadata).setPut(PutRequest.newBuilder().setKey(ByteString.copyFrom(new byte[8])).setValue(IndexEntry.rowId(1))).build();
         var badSearch = TraceRecord.newBuilder().setOperation(TraceOperation.newBuilder().setMetadata(metadata)
@@ -545,28 +549,26 @@ public class ProtoTraceTest {
         var group = TraceRecord.newBuilder().setOperation(TraceOperation.newBuilder().setMetadata(metadata)
                 .setReadGroup(ReadGroup.newBuilder()
                         .addRequests(ReadRequest.newBuilder()).addRequests(ReadRequest.newBuilder()))).build();
-        var begin = TraceRecord.newBuilder().setTransactionBegin(1).build();
-        var commit = TraceRecord.newBuilder().setTransactionCommit(1).build();
+        var transaction = transaction(1, 1);
+        var empty = transaction(1, 0);
         var misplacedMetadata = com.google.protobuf.UnknownFieldSet.newBuilder().addField(8,
                 com.google.protobuf.UnknownFieldSet.Field.newBuilder().addLengthDelimited(metadata.toByteString()).build()).build();
         var cases = List.of(List.of(TraceRecord.newBuilder().setOperation(write).build()), List.of(badSearch), List.of(group),
                 List.of(TraceRecord.newBuilder().setOperation(write.toBuilder().setPut(write.getPut().toBuilder()
                         .setKey(ByteString.copyFrom(HexFormat.of().parseHex("00000001000000000178"))))).build()),
-                List.of(begin.toBuilder().setTransactionBegin(0).build()),
-                List.of(begin), List.of(commit), List.of(begin, begin), List.of(begin, commit, commit),
-                List.of(begin, commit.toBuilder().setTransactionCommit(0).build()),
-                List.of(begin, commit.toBuilder().setTransactionCommit(2).build()),
-                List.of(begin, commit.toBuilder().setTransactionCommit(Long.MIN_VALUE).build()),
-                List.of(begin.toBuilder().setUnknownFields(misplacedMetadata).build()),
-                List.of(begin, commit.toBuilder().setUnknownFields(misplacedMetadata).build()));
+                List.of(transaction(0, 0)), List.of(transaction(-1, 0)), List.of(transaction(1, -1)),
+                List.of(transaction(1, ProtoTrace.MAX_TRANSACTION_OPERATIONS + 1L)),
+                List.of(transaction), List.of(transaction, transaction), List.of(empty, empty),
+                List.of(transaction.toBuilder().setUnknownFields(misplacedMetadata).build()),
+                List.of(transaction, empty.toBuilder().setUnknownFields(misplacedMetadata).build()));
         for (var records : cases) {
             Path file = temporary.newFile().toPath();
             unchecked(file, records);
             var seen = new ArrayList<Operation>();
             assertThrows(IOException.class, () -> ProtoTrace.read(file, null, null, seen::add));
-            var expectedControls = records.equals(List.of(begin, commit, commit))
+            var expectedControls = records.equals(List.of(empty, empty))
                     ? List.of(IndexOperationTrace.TRANSACTION_BEGIN, IndexOperationTrace.TRANSACTION_COMMIT)
-                    : records.get(0).equals(begin) ? List.of(IndexOperationTrace.TRANSACTION_BEGIN) : List.<Integer>of();
+                    : records.get(0).equals(transaction) ? List.of(IndexOperationTrace.TRANSACTION_BEGIN) : List.<Integer>of();
             assertEquals(expectedControls, seen.stream().map(Operation::kind).toList());
             assertTrue(seen.stream().allMatch(o -> o.sourceEvent() == 0));
         }
@@ -618,21 +620,33 @@ public class ProtoTraceTest {
             }
     }
 
-    @Test public void transactionBoundariesRejectUnsupportedFields() throws Exception {
+    @Test public void transactionMetadataRejectsUnsupportedFieldsAndSplitReadGroups() throws Exception {
         var unknown = com.google.protobuf.UnknownFieldSet.newBuilder().addField(99,
                 com.google.protobuf.UnknownFieldSet.Field.newBuilder().addVarint(1).build()).build();
-        var begin = TraceRecord.newBuilder().setTransactionBegin(1).build();
-        var commit = TraceRecord.newBuilder().setTransactionCommit(1).build();
-        for (var records : List.of(List.of(begin.toBuilder().setUnknownFields(unknown).build()),
-                List.of(begin, commit.toBuilder().setUnknownFields(unknown).build()))) {
+        var transaction = transaction(1, 1);
+        for (var records : List.of(List.of(transaction.toBuilder().setUnknownFields(unknown).build()),
+                List.of(transaction.toBuilder().setTransaction(transaction.getTransaction().toBuilder().setUnknownFields(unknown)).build()))) {
             Path file = temporary.newFile().toPath();
             unchecked(file, records);
             assertThrows(IOException.class, () -> ProtoTrace.read(file, null, null, ignored -> {}));
         }
-        // Both boundaries require scalar versions, so length-delimited messages are invalid.
+        // A two-member read group cannot fit a one-request transaction, even though it is one record.
         Path file = temporary.newFile().toPath();
-        framed(file, HexFormat.of().parseHex("020807041a020807"), 2);
+        var get = ReadRequest.newBuilder().setGet(GetRequest.newBuilder()
+                .setKey(new IndexEntry(1, 0, null, IndexKey.ofInt(1)).bytes())).build();
+        var group = TraceRecord.newBuilder().setOperation(TraceOperation.newBuilder()
+                .setMetadata(TraceMetadata.newBuilder().setSourceEvent(1).setWorkUnitId(1))
+                .setReadGroup(ReadGroup.newBuilder().setCombineMode(ReadGroup.CombineMode.UNION)
+                        .addRequests(get).addRequests(get))).build();
+        unchecked(file, List.of(transaction, group));
         assertThrows(IOException.class, () -> ProtoTrace.read(file, null, null, ignored -> {}));
+        unchecked(file, List.of(transaction(1, 2), group));
+        assertEquals(2, ProtoTrace.read(file, null, null, ignored -> {}));
+    }
+
+    private static TraceRecord transaction(long version, long requests) {
+        return TraceRecord.newBuilder().setTransaction(TraceTransaction.newBuilder()
+                .setCommitVersion(version).setRequestCount(requests)).build();
     }
 
     /** Frame deliberately invalid messages independently of the production writer's checks. */

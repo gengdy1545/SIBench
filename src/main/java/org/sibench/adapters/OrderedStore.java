@@ -39,14 +39,19 @@ interface OrderedStore extends AutoCloseable {
     /** Makes prior writes durable to the level declared by the store. */
     void flush() throws IOException;
 
-    /** A RocksDB property such as {@code rocksdb.stats}, or null when the engine has none. */
-    String property(String name) throws IOException;
+    /** Engine-owned measurements; unavailable values may be null. */
+    java.util.Map<String, String> properties() throws IOException;
 
     /**
      * Object-storage requests by type: count, failed, bytes, microseconds, then 32 latency buckets
      * with power-of-two microsecond upper bounds (last bucket overflows); null for a local store.
      */
     java.util.Map<String, long[]> objectRequests() throws IOException;
+
+    /** Scope and unavailable quantities for the object-request counters; no network work is performed. */
+    default java.util.Map<String, Object> objectRequestMeasurement() {
+        return java.util.Map.of("scope", "N/A");
+    }
 
     /** Parses the native request-statistics text of the cloud JNI libraries: one line per type. */
     static java.util.Map<String, long[]> parseRequests(String text) throws IOException {

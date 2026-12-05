@@ -2,13 +2,14 @@
 
 from graph.config.global_config import DOUBLE_COLUMN_WIDTH, MUTED_TEXT_COLOR
 
-# One sweep directory holding <trace>/<backend>/report.json for every selected pair.
+# One sweep directory holding <trace>/<deployment>/report.json for every selected pair.
 RESULTS_DIRECTORY = "results/replay"
 
 # Colors follow list order through COLOR_PALETTE; the hatch is the non-color identity cue.
 BACKENDS = [
-    {'name': 'slatedb', 'label': 'SlateDB', 'hatch': ''},
-    {'name': 'rocksdb_cloud', 'label': 'RocksDB-Cloud', 'hatch': '////'},
+    {'name': 'rocksdb_cloud_efs', 'label': 'RocksDB-Cloud (EFS + S3)', 'hatch': '////'},
+    {'name': 'relive', 'label': 'Relive (EFS + S3 + DynamoDB)', 'hatch': 'xxxx'},
+    {'name': 'slatedb', 'label': 'SlateDB (object storage)', 'hatch': ''},
 ]
 
 # Fields of report.json "result"; a latency with zero samples is drawn as n/a.
@@ -18,13 +19,13 @@ METRICS = [
     {'name': 'workload_throughput', 'path': ('workload', 'operations_per_second'), 'divisor': 1000,
      'label': 'Workload\n(Kops/s)', 'scale': 'linear'},
     {'name': 'read_p50', 'path': ('workload', 'dispatch', 'search_latency', 'p50_ms'), 'divisor': 1,
-     'label': 'Read P50\n(ms)', 'scale': 'log'},
+     'label': 'Read RPC P50\n(ms)', 'scale': 'log'},
     {'name': 'read_p99', 'path': ('workload', 'dispatch', 'search_latency', 'p99_ms'), 'divisor': 1,
-     'label': 'Read P99\n(ms)', 'scale': 'log'},
+     'label': 'Read RPC P99\n(ms)', 'scale': 'log'},
     {'name': 'write_p50', 'path': ('workload', 'dispatch', 'write_latency', 'p50_ms'), 'divisor': 1,
-     'label': 'Write P50\n(ms)', 'scale': 'log'},
+     'label': 'Write RPC P50\n(ms)', 'scale': 'log'},
     {'name': 'write_p99', 'path': ('workload', 'dispatch', 'write_latency', 'p99_ms'), 'divisor': 1,
-     'label': 'Write P99\n(ms)', 'scale': 'log'},
+     'label': 'Write RPC P99\n(ms)', 'scale': 'log'},
 ]
 
 FIGURE_SIZE = (DOUBLE_COLUMN_WIDTH, 8.0)

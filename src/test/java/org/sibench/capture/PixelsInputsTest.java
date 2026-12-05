@@ -16,6 +16,7 @@ public class PixelsInputsTest {
 
     @Test public void postgresTypesMapToPixelsTypesOrFail() throws Exception {
         assertEquals("int", PixelsSchema.type("integer"));
+        assertEquals("bigint", PixelsSchema.type("bigint"));
         assertEquals("float", PixelsSchema.type("real"));
         assertEquals("char(6)", PixelsSchema.type("character(6)"));
         assertEquals("varchar", PixelsSchema.type("character varying"));
@@ -35,6 +36,29 @@ public class PixelsInputsTest {
         assertEquals(Arrays.asList("1", null, "", "a,b", "a\"b", null), PixelsInputs.csv("1,,\"\",\"a,b\",\"a\"\"b\","));
         for (String bad : List.of("\"unclosed", "a\"b", "\"a\"b"))
             assertThrows(IOException.class, () -> PixelsInputs.csv(bad));
+    }
+
+    @Test public void hybenchTransferIdIsBigintAndOtherIdentifiersStayInt() throws Exception {
+        Path csv = temporary.newFolder().toPath();
+        HybenchIdentifierFixture.write(csv);
+        var source = SourceSchema.hybench(HybenchTest.source());
+        Path output = temporary.getRoot().toPath().resolve("pixels");
+        var prepared = PixelsInputs.prepare(source, csv, output, 2);
+        for (var table : source.tables()) {
+            String definition = prepared.schema().text().lines().filter(line -> line.startsWith(table.name() + "\t")).findFirst().orElseThrow();
+            assertEquals(table.name().equals("transfer") ? "bigint" : "int", prepared.schema().keyTypes().get(table.name()));
+            var values = Files.readString(output.resolve(table.name() + "/part-000000.tbl")).stripTrailing().split("\\|", -1);
+            for (var id : HybenchIdentifierFixture.IDS.get(table.name()).entrySet()) {
+                int ordinal = table.columns().stream().map(SourceSchema.Column::name).toList().indexOf(id.getKey());
+                boolean transferId = table.name().equals("transfer") && id.getKey().equals("id");
+                assertEquals(table.name() + "." + id.getKey(), transferId ? "bigint" : "integer", table.columns().get(ordinal).type());
+                assertTrue(definition.contains(id.getKey() + ":" + (transferId ? "bigint" : "int")));
+                assertEquals(id.getValue().toString(), values[ordinal]);
+            }
+        }
+        assertTrue(prepared.schema().text().contains("age:int"));
+        assertTrue(prepared.schema().text().contains("amount:float"));
+        assertTrue(prepared.schema().text().contains("duration:int"));
     }
 
     @Test public void shardsPreservePostgresNullAndCharSemanticsAndAllRows() throws Exception {

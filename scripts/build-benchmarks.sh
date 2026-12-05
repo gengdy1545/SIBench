@@ -4,7 +4,7 @@ set -euo pipefail
 [ "$#" -eq 1 ] || { echo "usage: $0 config/benchmark/{hybench,ycsb,sysbench}.yaml" >&2; exit 2; }
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 JAVA=${JAVA_HOME:+$JAVA_HOME/bin/}java
-CORE=$ROOT/build/sibench/sibench.jar
+CORE=${SIBENCH_JAR:-$ROOT/build/sibench/sibench.jar}
 PROFILE=$1
 cd "$ROOT"
 ASSIGNMENTS=$("$JAVA" -cp "$CORE" org.sibench.capture.NativeBuildCheck paths "$ROOT" "$PROFILE")
@@ -30,13 +30,7 @@ case "$BENCHMARK" in
       -C "$BUILD/sibench-api/classes" .
     ;;
   sysbench)
-    mkdir -p "$BUILD/src/drivers/duckdb"
-    cp "$ROOT/src/main/native/sysbench/drv_duckdb.cc" "$BUILD/src/drivers/duckdb/"
-    cp "$ROOT/src/main/native/sysbench/retryable_error.hpp" "$BUILD/src/drivers/duckdb/"
-    (cd "$BUILD" && ./autogen.sh && \
-      CPPFLAGS="${CPPFLAGS:-} -I$ROOT/third_party/duckdb/src/include" \
-      CXXFLAGS="${CXXFLAGS:--O2 -g} -std=c++17" \
-      ./configure --with-pgsql --without-mysql && make -j"${JOBS:-2}")
+    (cd "$BUILD" && ./autogen.sh && ./configure --with-pgsql --without-mysql && make -j"${JOBS:-2}")
     ;;
 esac
 "$JAVA" -cp "$CORE" org.sibench.capture.NativeBuildCheck record "$ROOT" "$PROFILE"

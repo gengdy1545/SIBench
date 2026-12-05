@@ -197,6 +197,7 @@ public final class PixelsBaseline {
 
     private static void validate(Path directory, JsonObject document) throws IOException {
         require(document.get("kind").getAsString().equals("pixels_baseline_input") && document.get("status").getAsString().equals("complete"), "Unpublished Pixels baseline");
+        CsvInput.benchmark(document);
         require(document.get("csv_manifest_sha256").getAsString().matches("[a-f0-9]{64}"), "Invalid CSV identity");
         for (String field : List.of("schema", "source_ddl")) InputFiles.verified(directory, document.getAsJsonObject(field));
         var keyTypes = keyTypes(Files.readString(InputFiles.resolve(directory, document.getAsJsonObject("schema").get("path").getAsString())));

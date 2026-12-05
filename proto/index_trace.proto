@@ -54,11 +54,16 @@ message TraceOperation {
   repeated bytes local_locators = 7;
 }
 
+// Metadata for the following committed requests. Read-group members count individually.
+// Requests may span compression blocks; an empty transaction still advances its commit version.
+message TraceTransaction {
+  uint64 commit_version = 1;
+  uint64 request_count = 2;
+}
+
 message TraceRecord {
-  oneof event {
-    // Both boundaries carry the same positive source transaction version.
-    uint64 transaction_begin = 1;
+  oneof entry {
+    TraceTransaction transaction = 1;
     TraceOperation operation = 2;
-    uint64 transaction_commit = 3;
   }
 }

@@ -222,31 +222,6 @@ public class VersionedIndexBackendTest {
     }
 
     @Test
-    public void groupsCombineMembersByPrimaryKey() throws Exception {
-        var operations = IndexReferenceSpillTest.stream(true, 4);
-        long last = operations.stream().mapToLong(Operation::version).max().orElse(0);
-        try (var model = new IndexReferenceReplay(true, true); var backend = load(operations, ValueKind.ROW_ID)) {
-            for (Operation operation : operations) model.accept(operation);
-            for (int a = 0; a < IndexReferenceSpillTest.VALUES; a += 3)
-                for (int b = 0; b < 5; b++) {
-                    var first = model.search(TABLE, 1, Range.equal(IndexKey.ofInt(a)), last);
-                    var second = model.search(TABLE, 2, Range.equal(IndexKey.ofInt(b)), last);
-                    var keys = new ArrayList<IndexKey>();
-                    for (var r : second) keys.add(r.key());
-                    long intersection = first.stream().filter(r -> keys.contains(r.key())).count();
-                    var group = ReadGroup.newBuilder().setCombineMode(ReadGroup.CombineMode.INTERSECTION)
-                            .addRequests(ReadRequest.newBuilder().setScan(search(1, Range.equal(IndexKey.ofInt(a)), last)))
-                            .addRequests(ReadRequest.newBuilder().setScan(search(2, Range.equal(IndexKey.ofInt(b)), last))).build();
-                    var results = List.of(IndexTestSupport.scan(backend, group.getRequests(0).getScan()),IndexTestSupport.scan(backend, group.getRequests(1).getScan()));
-                    var response = TraceRequests.combine(group,results);
-                    assertEquals(intersection, response.size());
-                    var union = TraceRequests.combine(group.toBuilder().setCombineMode(ReadGroup.CombineMode.UNION).build(),results);
-                    assertEquals(first.size() + second.size() - intersection, union.size());
-                }
-        }
-    }
-
-    @Test
     public void rejectsWhatTheProtocolForbids() throws Exception {
         try (var backend = load(List.of(), ValueKind.ROW_ID)) {
             assertEquals(IndexStatus.INVALID, IndexTestSupport.execute(backend, PutRequest.newBuilder().setTs(-1).build()).status());

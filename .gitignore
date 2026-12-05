@@ -29,6 +29,7 @@ __pycache__/
 /build/
 /dist/
 /target/
+/dependency-reduced-pom.xml
 
 # Root temporary directories
 /tmp/
@@ -42,7 +43,6 @@ __pycache__/
 *.log
 *.pid
 
-# Local development and tool state
-/develop/
+# Local tool state
 /.codegraph/
 /.claude/

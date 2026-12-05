@@ -7,14 +7,11 @@ import static org.junit.Assert.*;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import org.junit.Rule;
+import java.nio.file.Files;
 import org.junit.Test;
-import org.junit.rules.TemporaryFolder;
 
-/** Explicit S3-compatible integration check; requires a fresh object prefix and built JNI. */
+/** Explicit AWS S3 integration check; requires a fresh object prefix and built JNI. */
 public class SlateDbStoreCheck {
-    @Rule public TemporaryFolder temporary = new TemporaryFolder();
-
     private static String required(String name) {
         String value = System.getProperty(name);
         if (value == null || value.isBlank()) throw new IllegalArgumentException("Required property: " + name);
@@ -27,8 +24,10 @@ public class SlateDbStoreCheck {
     public void sameInstanceAckRangesSnapshotFlushAndReopen() throws Exception {
         ObjectStore objects = ObjectStore.of(Path.of(required("sibench.slatedb.storage")),
                 required("sibench.slatedb.uri"));
-        Path local = temporary.getRoot().toPath().resolve("index");
-        try (var store = SlateDbStore.create(local, objects, false)) {
+        var config = org.sibench.config.ConfigValues.parse(Files.readString(Path.of("config/index/slatedb.yaml")));
+        var options = (CloudEngineOptions.SlateDb) CloudEngineOptions.parse("slatedb",
+                org.sibench.config.ConfigValues.object(config, "engine"));
+        try (var store = SlateDbStore.create(objects, true, options)) {
             store.put(bytes("a"), bytes("A"));
             store.put(bytes("b"), bytes("B"));
             store.put(bytes("d"), bytes("D"));
@@ -53,11 +52,9 @@ public class SlateDbStoreCheck {
             long[] writes = store.objectRequests().get("write");
             assertTrue("Remote uploads and their bytes are counted", writes[0] > 0 && writes[2] > 0);
         }
-        assertThrows(IOException.class, () -> SlateDbStore.create(local, objects, false));
-        try (var reopened = SlateDbStore.open(local, objects, false)) {
+        assertThrows(IOException.class, () -> SlateDbStore.create(objects, true, options));
+        try (var reopened = SlateDbStore.open(objects, true, options)) {
             assertArrayEquals(bytes("replacement"), reopened.get(bytes("b")));
         }
-        // Refuse a second creator even when it uses a different local diagnostic directory.
-        assertThrows(IOException.class, () -> SlateDbStore.create(temporary.getRoot().toPath().resolve("other"), objects, false));
     }
 }

@@ -55,7 +55,7 @@ public class PixelsTraceTest {
             trace.finishBaseline(Map.of("sbtest1",0L));trace.finish();trace.publish(Map.of());
         }
         Path directory=temporary.getRoot().toPath().resolve(temporary.getRoot().list()[0]).resolve("trace");
-        var config=new org.sibench.replay.ReplayConfig(false,0,0,0,0, "operation", 1, 4096, 60, 1);
+        var config=new org.sibench.replay.ReplayConfig(false,0,0,0,0, 1, 4096, 60, 1, 1 << 20);
         org.sibench.replay.ReplayInput.check(directory,config);
         var document=org.sibench.trace.TraceManifest.read(directory);
         for(String declaration:List.of("[]","[\"unknown\"]","[\"sbtest1\",\"sbtest1\"]","123")) {
@@ -143,7 +143,7 @@ public class PixelsTraceTest {
         assertEquals(300, read.localWrites().get(0).rowId());
         assertEquals(301, operations.stream().filter(IndexOperationTrace::isMutation).findFirst().orElseThrow().rowId());
         assertEquals("passed", org.sibench.replay.ReferenceReplay.run(directory,
-                new org.sibench.replay.ReplayConfig(false, 0, 0, 0, 0, "operation", 1, 4096, 60, 1), directory.resolve("reference.json")).get("status"));
+                new org.sibench.replay.ReplayConfig(false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), directory.resolve("reference.json")).get("status"));
     }
 
     @Test public void rejectsIncompleteBaselineUnsupportedCallsAndUnresolvedTransactions() throws Exception {
@@ -221,7 +221,7 @@ public class PixelsTraceTest {
         assertEquals(7, operations.get(6).rowId());
         assertEquals(2, operations.get(6).version());
         var report = org.sibench.replay.ReferenceReplay.run(directory,
-                new org.sibench.replay.ReplayConfig(false, 0, 0, 0, 0, "operation", 1, 4096, 60, 1), temporary.newFolder().toPath().resolve("report.json"));
+                new org.sibench.replay.ReplayConfig(false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), temporary.newFolder().toPath().resolve("report.json"));
         assertEquals("passed", report.get("status"));
         assertEquals(2, ((List<?>) report.get("results")).size());
     }

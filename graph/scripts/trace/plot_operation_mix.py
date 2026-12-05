@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plot primary-only Get/Scan/Insert/Update shares from Trace manifest counts."""
+"""Plot exported Get/Scan/Put/Delete shares from Trace manifest counts."""
 
 import csv
 import json
@@ -30,21 +30,14 @@ def main():
         subprocess.run([sys.executable, str(ROOT / "scripts/summarize_trace.py"),
                         *manifests, "--output", str(report)], cwd=ROOT, check=True)
         reports = json.loads(report.read_text())
-    kinds = ("get", "scan", "insert", "update")
+    kinds = ("get", "scan", "put", "delete")
     centers = np.arange(len(reports))
     rows = []
     operation_shares = []
     for trace, report in zip(config["traces"], reports):
         workload = report["phases"]["workload"]
-        if workload["secondary"]["total"]:
-            raise ValueError(f"Operation mix requires primary-only requests: {trace['name']}")
-        operations = workload["primary"]["operations"]
-        if operations["delete"]:
-            raise ValueError(f"Operation mix does not include Delete requests: {trace['name']}")
-        origins = workload["write_origins"]
-        counts = [operations["get"], operations["scan"], origins["business_insert"], origins["business_update"]]
-        if sum(counts[2:]) != operations["put"]:
-            raise ValueError(f"Put origin count mismatch: {trace['name']}")
+        counts = [sum(workload[scope]["operations"][kind] for scope in ("primary", "secondary"))
+                  for kind in kinds]
         shares = [n / workload["total"] if workload["total"] else 0 for n in counts]
         operation_shares.append(shares)
         for kind, count, share in zip(kinds, counts, shares):

@@ -50,7 +50,7 @@ public final class ReplayInput {
         var workload = org.sibench.capture.ProtoTrace.source(directory, manifest, "workload");
         var counts = checkStream(tee(workload, coverage), config, true);
         coverage.finish(manifest);
-        if (manifest.get("workload_operations").getAsLong() != (long) counts.get("encoded_records"))
+        if (manifest.get("workload_operations").getAsLong() != (long) counts.get("read_operations"))
             throw new IOException("Trace record count mismatch: workload");
         if (manifest.get("last_resolved_version").getAsLong() != (long) counts.get("last_resolved_version"))
             throw new IOException("Trace resolution watermark mismatch");
@@ -65,7 +65,7 @@ public final class ReplayInput {
             baselineCoverage.finish(manifest);
             if (manifest.get("baseline_operations").getAsLong() != records)
                 throw new IOException("Trace record count mismatch: baseline");
-            report.put("baseline", Map.of("encoded_records", records));
+            report.put("baseline", Map.of("read_operations", records));
             report.put("status", "trace_integrity_and_supply_valid");
             return records;
         };
@@ -273,7 +273,7 @@ public final class ReplayInput {
                             + "; continue native capture, trace repetition is not supported");
             }
             var counts = projection.describe();
-            counts.put("encoded_records", records);
+            counts.put("read_operations", records);
             return counts;
         }
     }

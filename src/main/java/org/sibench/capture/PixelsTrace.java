@@ -40,6 +40,7 @@ final class PixelsTrace implements AutoCloseable {
     private final Map<String, Object> manifest;
     private final ProtoTrace.Writer baseline, workload;
     private final WorkUnits.Output units;
+    private final PixelsRequestBudget budget;
     private final Map<String, Long> baselineCounts = new LinkedHashMap<>();
     private final ArrayDeque<Long> begun = new ArrayDeque<>();
     private final Set<Long> committed = new HashSet<>(), complete = new HashSet<>();
@@ -49,11 +50,16 @@ final class PixelsTrace implements AutoCloseable {
     private long version, sourceEvent, searches, changes, markers, lastBegin, lastLoadTimestamp = -1;
 
     PixelsTrace(Path directory, SourceSchema source) throws IOException {
+        this(directory, source, null);
+    }
+
+    PixelsTrace(Path directory, SourceSchema source, PixelsRequestBudget budget) throws IOException {
         this.directory = directory;
+        this.budget = budget;
         manifest = TraceDirectory.create(directory, source, IndexCatalog.fromSchema(source).definitions(),
                 "cdc", "pixels", false, List.of("row_id", "locator"));
         baseline = new ProtoTrace.Writer(directory.resolve("baseline.pb.zst"), false);
-        workload = new ProtoTrace.Writer(directory.resolve("workload.pb.zst"), false);
+        workload = new ProtoTrace.Writer(directory.resolve("workload.pb.zst"), false, budget == null ? null : budget.requests());
         units = WorkUnits.create(directory);
         manifest.put("locator_encoding", "file=Pixels fileId; position=(rgId << 32) | rgRowOffset");
     }
@@ -118,7 +124,10 @@ final class PixelsTrace implements AutoCloseable {
     /** Marks transactions complete and exports the prefix whose predecessors are all complete. */
     void covered(Set<Long> timestamps) throws IOException {
         complete.addAll(timestamps);
-        while (!begun.isEmpty() && complete.remove(begun.peekFirst())) export(begun.removeFirst());
+        while (!begun.isEmpty() && complete.remove(begun.peekFirst())) {
+            export(begun.removeFirst());
+            if (budget != null) budget.completed();
+        }
     }
 
     boolean hasUncoveredCommits() { return !committed.isEmpty(); }

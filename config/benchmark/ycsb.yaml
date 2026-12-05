@@ -11,7 +11,6 @@ native:
   fieldlengthdistribution: constant
   insertorder: hashed
   zeropadding: 1
-  seed: 20261019
   threads: 32
   load_threads: 16
   timeout_minutes: 720

@@ -51,7 +51,7 @@ public class TransactionLocalTraceTest {
         var requests = new TraceRequests(ValueKind.ROW_ID);
         try (var backend = VersionedIndexBackend.create(temporary.getRoot().toPath().resolve("index"), ValueKind.ROW_ID)) {
             ProtoTrace.read(file, writer.sha256(), writer.logicalSha256(), new Consumer() {
-                @Override public void accept(Operation operation) { fail("Missing stored request"); }
+                @Override public void accept(Operation operation) { assertTrue(isControl(operation)); }
                 @Override public void accept(org.sibench.adapters.proto.TraceRecord record, List<Operation> views) throws java.io.IOException {
                     if (!record.hasOperation()) return;
                     var operation = views.get(0);
@@ -108,7 +108,7 @@ public class TransactionLocalTraceTest {
                     return java.util.concurrent.CompletableFuture.completedFuture(response);
                 };
                 var factory = org.sibench.adapters.InProcessService.factory(executor, requests);
-                var config = new org.sibench.replay.ReplayConfig(true, 0, 0, 0, 0, "operation", 1, 4096, 60, 1);
+                var config = new org.sibench.replay.ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20);
                 try (var load = org.sibench.replay.ReplayProjection.withClients(config, false, factory)) {
                     ProtoTrace.read(baseline, base.sha256(), base.logicalSha256(), load); load.finish();
                 }

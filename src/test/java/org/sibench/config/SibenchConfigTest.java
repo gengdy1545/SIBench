@@ -60,8 +60,8 @@ public class SibenchConfigTest {
         ReplayConfig.from(document);
         ServiceTarget.of(document);
         UpdateLocality.Config.from(document);
-        document.put("replay", Map.of("dispatch_mode", "operation", "client_count", 3,
-                "max_in_flight", 16, "baseline_batch_operations", 4, "request_timeout_seconds", 5));
+        document.put("replay", Map.of("client_count", 3,
+                "max_in_flight", 16, "write_batch_bytes", 1048576, "write_batch_operations", 4, "request_timeout_seconds", 5));
         document.put("target", Map.of("secondary_indexes", Map.of("enabled", false),
                 "service", Map.of("endpoint", "test-host:50599", "value", "row_id")));
         document.put("analysis", Map.of("layout", Map.of("entries_per_block", 4, "blocks_per_file", 8, "sort_memory_bytes", 1024),
@@ -77,16 +77,19 @@ public class SibenchConfigTest {
     }
 
     @Test
-    public void publicRuntimeReusesPixelsTracesAndOwnsEngineBuildLocations() throws Exception {
+    public void publicRuntimeDeclaresProspectiveInputsAndOwnsEngineBuildLocations() throws Exception {
         Path root = Path.of("").toAbsolutePath();
         var document = SibenchConfig.read(root.resolve("config/sibench.yaml"));
         var selected = BenchmarkSelection.read(root, document);
-        assertEquals(java.util.List.of("hybench-pixels-sf10", "sysbench-pixels-zipf099"),
+        assertEquals(java.util.List.of("hybench-xp", "sysbench-read-write", "sysbench-no-selects",
+                "ycsb-a", "ycsb-b", "ycsb-c", "ycsb-d", "ycsb-e", "ycsb-f"),
                 selected.stream().map(BenchmarkSelection::name).toList());
         assertTrue(selected.stream().noneMatch(BenchmarkSelection::generate));
         assertTrue(selected.stream().allMatch(s -> s.upload() == null));
-        assertTrue(selected.stream().allMatch(s -> s.engine() == Engine.POSTGRES));
-        assertEquals(java.util.List.of("xp", "oltp_read_write_zipf099"),
+        assertTrue(selected.stream().allMatch(s -> s.engine() ==
+                (s.benchmark().equals("ycsb") ? Engine.ROCKSDB : Engine.POSTGRES)));
+        assertEquals(java.util.List.of("xp", "oltp_read_write", "oltp_read_write_no_selects",
+                "workloada", "workloadb", "workloadc", "workloadd", "workloade", "workloadf"),
                 selected.stream().map(BenchmarkSelection::workload).toList());
         for (var selection : selected)
             assertEquals(root.resolve("results/traces").resolve(selection.name()), selection.directory());
@@ -94,7 +97,7 @@ public class SibenchConfigTest {
         assertEquals("build/services/postgres", ConfigValues.string(postgres, "build_directory"));
         SibenchConfig.postgresSettings(ConfigValues.object(postgres, "settings"));
         assertEquals("build/services/rocksdb", ConfigValues.string(SibenchConfig.engine(root, document, Engine.ROCKSDB), "build_directory"));
-        SibenchConfig.engine(root, document, Engine.DUCKDB);
+        assertThrows(IllegalArgumentException.class, () -> Engine.of("duckdb"));
         assertFalse(document.containsKey("generation"));
         // Engine settings live in their own files; the runtime only selects them.
         assertThrows(IllegalArgumentException.class, () -> SibenchConfig.validate(
@@ -108,9 +111,8 @@ public class SibenchConfigTest {
         Path root = temporary.getRoot().toPath();
         Files.writeString(root.resolve("postgres.yaml"), "schema_version: 1\npurpose: engine\nengine: postgres\n"
                 + "build_directory: build/services/postgres\nsettings:\n  port: 5432\n");
-        var runtime = Map.<String, Object>of("engines", Map.of("postgres", "postgres.yaml", "duckdb", "postgres.yaml"));
+        var runtime = Map.<String, Object>of("engines", Map.of("postgres", "postgres.yaml"));
         assertThrows(IllegalArgumentException.class, () -> SibenchConfig.engine(root, runtime, Engine.POSTGRES));
-        assertThrows(IllegalArgumentException.class, () -> SibenchConfig.engine(root, runtime, Engine.DUCKDB));
         assertThrows(IllegalArgumentException.class, () -> SibenchConfig.engine(root, runtime, Engine.ROCKSDB));
         Files.writeString(root.resolve("postgres.yaml"), "schema_version: 1\npurpose: engine\nengine: postgres\n"
                 + "build_directory: build/services/postgres\nsettings: {}\ndata_directory: data\n");

@@ -43,11 +43,11 @@ public final class Sibench {
                         + "   (Pixels side of baseline preparation and experiments for a remote pixels_host)");
         out.println(
                 "       java -jar build/sibench/sibench.jar index-server CONFIG SERVICE_CONFIG"
-                        + "   (serves RocksDB / rocksdb-cloud / SlateDB / embedded Relive)");
+                        + "   (serves RocksDB-Cloud / SlateDB / embedded Relive)");
         out.println(
                 "       java -jar build/sibench/sibench.jar replay-service REPLAY_CONFIG"
                         + " BENCHMARK REPORT"
-                        + "   (target.service: grpc endpoint or in-process rocksdb path)");
+                        + "   (target.service: common gRPC endpoint)");
         out.println(
                 "       java -jar build/sibench/sibench.jar verify-service REPLAY_CONFIG"
                         + " BENCHMARK REPORT"
@@ -225,7 +225,7 @@ public final class Sibench {
                 var closing = new java.util.concurrent.atomic.AtomicBoolean();
                 var shutdown = new Thread(() -> {
                     if (!closing.compareAndSet(false, true)) return;
-                    try { server.close(); backend.close(); }
+                    try { server.closeWithBackend(); }
                     catch (Exception error) { err.println("Index service shutdown failed: " + error); }
                 }, "sibench-index-shutdown");
                 Runtime.getRuntime().addShutdownHook(shutdown);
@@ -240,7 +240,7 @@ public final class Sibench {
                     try { Runtime.getRuntime().removeShutdownHook(shutdown); }
                     catch (IllegalStateException shuttingDown) { /* The shutdown hook owns cleanup. */ }
                     // A failed shutdown leaves native calls alive; keep their handles valid.
-                    try { if (closing.compareAndSet(false, true)) { server.close(); backend.close(); } }
+                    try { if (closing.compareAndSet(false, true)) server.closeWithBackend(); }
                     catch (Exception close) {
                         if (failed == null) throw close;
                         failed.addSuppressed(close);

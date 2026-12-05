@@ -47,39 +47,54 @@ public class ServiceReplayTest {
         Path root = temporary.getRoot().toPath();
         Path report = root.resolve("report.json");
         var error = assertThrows(IOException.class, () -> ServiceReplay.run(
-                root.resolve("missing-trace"), new ReplayConfig(true, 0, 0, 0, 0, "operation", 1, 4096, 60, 1), UNREACHABLE, report));
+                root.resolve("missing-trace"), new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20), UNREACHABLE, report));
         assertTrue(error.getMessage().contains("Incomplete Trace"));
         assertFalse(Files.exists(report));
         assertEquals(0, temporary.getRoot().list().length);
     }
 
     static Path trace(Path directory) throws Exception {
+        return trace(directory, 2, 1);
+    }
+
+    static Path trace(Path directory, int baselineRows, int workUnits) throws Exception {
+        var operations = new java.util.ArrayList<IndexOperationTrace.Operation>();
+        for (int unit = 1; unit <= workUnits; unit++) operations.add(IndexOperationTrace.search(unit, 1, 0,
+                IndexOperationTrace.Range.equal(IndexKey.ofInt(1)), 0, 1,
+                IndexOperationTrace.SNAPSHOT_SEARCH).withWorkUnitId(unit));
+        return trace(directory, baselineRows, workUnits, operations);
+    }
+
+    static Path trace(Path directory, int baselineRows, int workUnits,
+                      List<IndexOperationTrace.Operation> operations) throws Exception {
         var baseline = new ProtoTrace.Writer(directory.resolve("baseline.pb.zst"), false);
         try (baseline) {
-            for (int key = 1; key <= 2; key++) baseline.append(IndexOperationTrace.write(0,
+            for (int key = 1; key <= baselineRows; key++) baseline.append(IndexOperationTrace.write(0,
                     IndexOperationTrace.INSERT, 1, 0, IndexKey.ofInt(key), 0, 0, 0, key)
                     .withWorkUnitId(1).withExpansion(0, 1));
         }
         var workload = new ProtoTrace.Writer(directory.resolve("workload.pb.zst"), false);
         try (workload) {
-            workload.append(IndexOperationTrace.search(1, 1, 0,
-                    IndexOperationTrace.Range.equal(IndexKey.ofInt(1)), 0, 1,
-                    IndexOperationTrace.SNAPSHOT_SEARCH).withWorkUnitId(1));
+            for (var operation : operations) workload.append(operation);
         }
-        byte[] units = "{\"work_unit_id\":1,\"source_event\":1}\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        var unitLines = new StringBuilder();
+        for (int unit = 1; unit <= workUnits; unit++) unitLines.append("{\"work_unit_id\":")
+                .append(unit).append(",\"source_event\":").append(unit).append("}\n");
+        byte[] units = unitLines.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
         Files.write(directory.resolve("work-units.jsonl.zst"), com.github.luben.zstd.Zstd.compress(units));
         var schema = org.sibench.schema.SourceSchema.of("sysbench", Path.of("benchmark/sysbench"), Map.of("tables", 1));
         var manifest = org.sibench.capture.IndexCatalog.fromSchema(schema).provenance();
         manifest.put("secondary_index_coverage", "primary_only");
         manifest.put("output", "proto");
-        manifest.put("value_kinds", List.of("row_id"));
-        manifest.put("baseline_rows", 2);
-        manifest.put("source_work_units", 1);
+        manifest.put("value_kinds", List.of("row_id", "locator"));
+        manifest.put("baseline_rows", baselineRows);
+        manifest.put("source_work_units", workUnits);
         manifest.put("work_units_sha256", java.util.HexFormat.of().formatHex(
                 java.security.MessageDigest.getInstance("SHA-256").digest(units)));
         manifest.put("baseline_operations", baseline.count());
         manifest.put("workload_operations", workload.count());
-        manifest.put("last_resolved_version", 0);
+        manifest.put("last_resolved_version", operations.stream().filter(IndexOperationTrace::isControl)
+                .mapToLong(IndexOperationTrace.Operation::version).max().orElse(0));
         var gson = new com.google.gson.Gson();
         manifest.put("proto_files", Map.of("baseline", ProtoTrace.file(baseline), "workload", ProtoTrace.file(workload)));
         manifest.put("baseline_trace_sha256", ProtoTrace.identity(baseline.logicalSha256(), baseline.count()));
@@ -108,7 +123,7 @@ public class ServiceReplayTest {
             Path input = trace(temporary.newFolder().toPath()), report = input.resolve("replay.json");
             try (var server = IndexTestSupport.start(0, backend)) {
                 var service = new ServiceTarget("127.0.0.1:" + server.port(), ValueKind.ROW_ID);
-                var config = new ReplayConfig(false, 0, 0, 0, 0, "operation", 1, 2, 5, 1);
+                var config = new ReplayConfig(false, 0, 0, 0, 0, 1, 2, 5, 1, 1 << 20);
                 if (outcome.equals("passed")) assertEquals("passed", ServiceReplay.run(input, config, service, report).get("status"));
                 else assertThrows(IOException.class, () -> ServiceReplay.run(input, config, service, report));
             }
@@ -137,7 +152,7 @@ public class ServiceReplayTest {
         Path completed = root.resolve("replay.json.baseline.json");
         Files.writeString(completed, "retained evidence");
         var error = assertThrows(IOException.class, () -> ServiceReplay.run(root.resolve("missing"),
-                new ReplayConfig(false, 0, 0, 0, 0, "operation", 1, 2, 5, 1), UNREACHABLE, report));
+                new ReplayConfig(false, 0, 0, 0, 0, 1, 2, 5, 1, 1 << 20), UNREACHABLE, report));
         assertTrue(error.getMessage().contains("Baseline report already exists"));
         assertEquals("retained evidence", Files.readString(completed));
     }

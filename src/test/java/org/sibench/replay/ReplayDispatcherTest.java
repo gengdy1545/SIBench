@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public class ReplayDispatcherTest {
     private static ReplayConfig config(int clients, int inFlight) {
-        return new ReplayConfig(true, 0, 0, 0, 0, "operation", clients, inFlight, 2, 1);
+        return new ReplayConfig(true, 0, 0, 0, 0, clients, inFlight, 2, 1, 1 << 20);
     }
 
     private static final class ResponseTiming {
@@ -110,23 +110,6 @@ public class ReplayDispatcherTest {
         assertEquals(Long.MAX_VALUE / 1e6, (double) longSamples.describe().get("p99_ms"), 0);
     }
 
-    /** A client's last baseline batch is sent when dispatch leaves its work unit, not when its next unit arrives. */
-    @Test
-    public void leavingAClientFlushesItsPartialBaselineBatch() throws Exception {
-        var events = new ArrayList<String>();
-        ReplayTarget.Factory factory = client -> new ReplayTarget() {
-            @Override public SendHandle send(long sequence, Operation operation, org.sibench.adapters.proto.TraceOperation stored) {
-                events.add("send-" + client + "-" + operation.workUnitId());
-                return SendHandle.completed();
-            }
-            @Override public void flush() { events.add("flush-" + client); }
-        };
-        try (var dispatcher = new ReplayDispatcher(config(2, 10), factory, 0)) {
-            for (long unit : new long[] {1, 1, 2, 3}) dispatcher.send(baseline(unit).withWorkUnitId(unit), null);
-            assertEquals(List.of("send-0-1", "send-0-1", "flush-0", "send-1-2", "flush-1", "send-0-3"), events);
-        }
-    }
-
     @Test
     public void onlyTheFinalBusinessResponseCompletesLatency() throws Exception {
         var sample = new ResponseTiming();
@@ -208,27 +191,6 @@ public class ReplayDispatcherTest {
             dispatcher.drain();
             assertLatency((Map<?, ?>) dispatcher.describe().get("search_latency"),
                     samples.toArray(ResponseTiming[]::new));
-        }
-    }
-
-    @Test
-    public void deferredQueriesKeepTheirOriginalWarmupMembership() throws Exception {
-        var writes=List.of(new CompletableFuture<Void>(),new CompletableFuture<Void>());
-        var order=new ArrayList<Long>();
-        try(var dispatcher=new ReplayDispatcher(config(1,4),client -> (sequence, operation, stored) -> {
-            order.add(operation.sourceEvent());
-            return new ReplayTarget.SendHandle(CompletableFuture.completedFuture(null),operation.kind()==IndexOperationTrace.SEARCH
-                    ?CompletableFuture.completedFuture(null):writes.get((int)operation.version()-1));
-        },2)) {
-            dispatcher.send(IndexOperationTrace.write(1,IndexOperationTrace.UPSERT,3,0,IndexKey.ofInt(1),1,0,0,1).withWorkUnitId(1), null);
-            dispatcher.send(IndexOperationTrace.search(2,3,0,Range.equal(IndexKey.ofInt(1)),1,1,0).withWorkUnitId(2), null);
-            dispatcher.send(IndexOperationTrace.write(3,IndexOperationTrace.UPSERT,3,0,IndexKey.ofInt(1),2,0,0,2).withWorkUnitId(3), null);
-            dispatcher.send(IndexOperationTrace.search(4,3,0,Range.equal(IndexKey.ofInt(1)),2,1,0).withWorkUnitId(4), null);
-            writes.forEach(reply -> reply.complete(null)); dispatcher.drain();
-            assertEquals(List.of(1L,3L,2L,4L),order);
-            assertEquals(1L,((Map<?,?>)dispatcher.describe().get("write_latency")).get("count"));
-            assertEquals(1L,((Map<?,?>)dispatcher.describe().get("search_latency")).get("count"));
-            assertEquals(2L,((Map<?,?>)dispatcher.describe().get("measurement")).get("completed_operations"));
         }
     }
 
@@ -383,227 +345,6 @@ public class ReplayDispatcherTest {
                 null, readTimestamp, 0, IndexOperationTrace.UNION_GROUP, position, size).withWorkUnitId(unit);
     }
 
-    /** Records the global send order; writes at the given versions stay pending until completed. */
-    private static ReplayTarget.Factory recording(List<String> order, Map<Long, CompletableFuture<Void>> pending) {
-        return client -> (seq, op, stored) -> {
-            synchronized (order) {
-                order.add(op.kind() == IndexOperationTrace.SEARCH
-                        ? "S" + op.readTimestamp() + (op.grouped() ? "." + op.expansionPosition() : "") : "W" + op.version());
-            }
-            var response = op.kind() == IndexOperationTrace.SEARCH ? CompletableFuture.<Void>completedFuture(null)
-                    : pending.getOrDefault(op.version(), CompletableFuture.completedFuture(null));
-            return new ReplayTarget.SendHandle(CompletableFuture.completedFuture(null), response);
-        };
-    }
-
-    @Test
-    public void laterWritesProceedWhileASnapshotWaitsForItsOlderWrite() throws Exception {
-        var order = new ArrayList<String>();
-        var first = new CompletableFuture<Void>();
-        try (var dispatcher = new ReplayDispatcher(config(4, 8), recording(order, Map.of(1L, first)), 0)) {
-            dispatcher.send(write(1, 1), null);
-            dispatcher.send(read(2, 1), null);
-            // The previous single blocking sender could not reach these writes before first completed.
-            dispatcher.send(write(3, 2), null);
-            dispatcher.send(write(4, 3), null);
-            assertEquals(List.of("W1", "W2", "W3"), order);
-            first.complete(null);
-            dispatcher.drain();
-            assertEquals(List.of("W1", "W2", "W3", "S1"), order);
-            var report = dispatcher.describe();
-            assertEquals(1L, report.get("deferred_search_operations"));
-            assertEquals(4L, report.get("completed_operations"));
-        }
-    }
-
-    @Test
-    public void writeAtOrBelowADeferredSnapshotWaitsForThatSnapshot() throws Exception {
-        var order = new ArrayList<String>();
-        var first = new CompletableFuture<Void>();
-        var error = new AtomicReference<Throwable>();
-        try (var dispatcher = new ReplayDispatcher(config(4, 8), recording(order, Map.of(1L, first)), 0)) {
-            var sender = new Thread(() -> {
-                try {
-                    dispatcher.send(write(1, 1), null);
-                    dispatcher.send(read(2, 5), null);
-                    dispatcher.send(write(3, 5), null);
-                    dispatcher.drain();
-                } catch (Throwable failure) { error.set(failure); }
-            });
-            sender.start();
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
-            while (sender.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) Thread.sleep(1);
-            synchronized (order) { assertEquals(List.of("W1"), order); }
-            first.complete(null);
-            sender.join(3000);
-            assertNull(error.get());
-            assertEquals(List.of("W1", "S5", "W5"), order);
-        }
-    }
-
-    @Test
-    public void deferredGroupsLeaveWholeAndNeverInterleaveASentGroup() throws Exception {
-        var order = new ArrayList<String>();
-        var first = new CompletableFuture<Void>();
-        try (var dispatcher = new ReplayDispatcher(config(4, 8), recording(order, Map.of(2L, first)), 0)) {
-            dispatcher.send(write(1, 2), null);
-            dispatcher.send(groupMember(2, 2, 0, 2), null);
-            first.complete(null);
-            dispatcher.send(groupMember(2, 2, 1, 2), null);
-            // The deferred group became ready mid-group; it must not split itself or this sent group.
-            dispatcher.send(groupMember(3, 0, 0, 2), null);
-            dispatcher.send(groupMember(3, 0, 1, 2), null);
-            dispatcher.drain();
-            assertEquals(List.of("W2", "S2.0", "S2.1", "S0.0", "S0.1"), order);
-            assertEquals(2L, dispatcher.describe().get("deferred_search_operations"));
-        }
-    }
-
-    @Test
-    public void dependencyWaitFlushesBufferedWritesAndPreservesTheirFailures() throws Exception {
-        for (boolean rejected : List.of(false, true)) {
-            var response = new CompletableFuture<Void>();
-            var readCalls = new AtomicLong();
-            ReplayTarget.Factory factory = client -> new ReplayTarget() {
-                public SendHandle send(long seq, Operation op, org.sibench.adapters.proto.TraceOperation stored) {
-                    if (op.kind() == IndexOperationTrace.SEARCH) {
-                        readCalls.incrementAndGet();
-                        return SendHandle.completed();
-                    }
-                    return new SendHandle(CompletableFuture.completedFuture(null), response);
-                }
-                public void flush() {
-                    if (rejected) response.completeExceptionally(new IOException("write rejected"));
-                    else response.complete(null);
-                }
-            };
-            try (var dispatcher = new ReplayDispatcher(config(1, 8), factory, 0)) {
-                dispatcher.send(baseline(1), null);
-                if (rejected) {
-                    IOException failure = assertThrows(IOException.class, () -> dispatcher.send(search(2), null));
-                    assertSame(failure, assertThrows(IOException.class, dispatcher::drain));
-                    assertEquals(0, readCalls.get());
-                    assertEquals(1L, dispatcher.describe().get("failed_response_operations"));
-                } else {
-                    dispatcher.send(search(2), null);
-                    dispatcher.drain();
-                    assertEquals(1, readCalls.get());
-                }
-            }
-        }
-    }
-
-    @Test
-    public void sharedBatchKeepsEachMembersClientEntryTime() throws Exception {
-        var response = new CompletableFuture<Void>();
-        var samples = List.of(new ResponseTiming(response), new ResponseTiming(response));
-        try (var dispatcher = new ReplayDispatcher(config(1, 10), client -> (seq, op, stored) ->
-                samples.get((int) seq - 1).handle(), 0)) {
-            dispatcher.send(baseline(1), null);
-            Thread.sleep(20);
-            samples.get(1).earliestStart = System.nanoTime();
-            dispatcher.send(baseline(2), null);
-            complete(samples.toArray(ResponseTiming[]::new));
-            dispatcher.drain();
-            assertLatency((Map<?, ?>) dispatcher.describe().get("write_latency"),
-                    samples.toArray(ResponseTiming[]::new));
-        }
-    }
-
-    @Test
-    public void sharedBaselineCompletionStillBoundsAndCountsEveryMember() throws Exception {
-        var batch = new CompletableFuture<Void>();
-        var next = new CompletableFuture<Void>();
-        var twoReturned = new CountDownLatch(1);
-        var thirdCalled = new CountDownLatch(1);
-        var error = new AtomicReference<Throwable>();
-        try (var dispatcher = new ReplayDispatcher(config(1, 2), client -> (sequence, operation, stored) -> {
-            if (sequence == 3) thirdCalled.countDown();
-            return new ReplayTarget.SendHandle(CompletableFuture.completedFuture(null),
-                    sequence <= 2 ? batch : next);
-        }, 0)) {
-            var sender = new Thread(() -> {
-                try {
-                    dispatcher.send(baseline(1), null);
-                    dispatcher.send(baseline(2), null);
-                    twoReturned.countDown();
-                    dispatcher.send(baseline(3), null);
-                    dispatcher.drain();
-                } catch (Throwable failure) { error.set(failure); }
-            });
-            sender.start();
-            try {
-                assertTrue(twoReturned.await(1, TimeUnit.SECONDS));
-                assertEquals(2L, dispatcher.describe().get("pending_responses"));
-                assertEquals(1, dispatcher.describe().get("pending_completion_groups"));
-                assertFalse(thirdCalled.await(50, TimeUnit.MILLISECONDS));
-                batch.complete(null);
-                assertTrue(thirdCalled.await(1, TimeUnit.SECONDS));
-                next.complete(null);
-            } finally {
-                batch.complete(null); next.complete(null); sender.join(3000);
-            }
-            assertFalse(sender.isAlive());
-            assertNull(error.get());
-            var report = dispatcher.describe();
-            assertEquals(3L, report.get("target_calls"));
-            assertEquals(3L, report.get("completed_responses"));
-            assertEquals(0L, report.get("pending_responses"));
-            assertEquals(2L, report.get("peak_in_flight"));
-            assertEquals(1L, report.get("peak_completion_groups"));
-            assertEquals(3L, ((Map<?, ?>) report.get("write_latency")).get("count"));
-        }
-    }
-
-    @Test
-    public void aBatchMayCompleteInsideItsLastSendBeforeRegistration() throws Exception {
-        var response = new CompletableFuture<Void>();
-        try (var dispatcher = new ReplayDispatcher(config(1, 4), client -> (sequence, operation, stored) -> {
-            if (sequence == 2) response.complete(null);
-            return new ReplayTarget.SendHandle(CompletableFuture.completedFuture(null), response);
-        }, 0)) {
-            dispatcher.send(baseline(1), null);
-            dispatcher.send(baseline(2), null);
-            dispatcher.drain();
-            var report = dispatcher.describe();
-            assertEquals(2L, report.get("completed_responses"));
-            assertEquals(0L, report.get("pending_responses"));
-            assertEquals(0, report.get("pending_completion_groups"));
-            assertEquals(2L, ((Map<?, ?>) report.get("write_latency")).get("count"));
-        }
-    }
-
-    @Test
-    public void sharedBaselineFailureDoesNotCountAnyMemberAsSuccessful() throws Exception {
-        var response = new CompletableFuture<Void>();
-        try (var dispatcher = new ReplayDispatcher(config(1, 4), client -> (sequence, operation, stored) ->
-                new ReplayTarget.SendHandle(CompletableFuture.completedFuture(null), response), 0)) {
-            dispatcher.send(baseline(1), null);
-            dispatcher.send(baseline(2), null);
-            response.completeExceptionally(new IOException("injected batch failure"));
-            var failure = assertThrows(IOException.class, dispatcher::drain);
-            assertTrue(failure.getMessage(), failure.getMessage().contains("dispatch 1"));
-            assertEquals("injected batch failure", failure.getCause().getMessage());
-            assertEquals(0L, dispatcher.describe().get("completed_responses"));
-            assertEquals(2L, dispatcher.describe().get("failed_response_operations"));
-            assertTrue(dispatcher.describe().containsKey("failure"));
-            assertEquals(0L, dispatcher.describe().get("pending_responses"));
-        }
-    }
-
-    @Test
-    public void closingSharedBaselineCompletionCancelsAndClearsAllMembers() throws Exception {
-        var response = new CompletableFuture<Void>();
-        var dispatcher = new ReplayDispatcher(config(1, 4), client -> (sequence, operation, stored) ->
-                new ReplayTarget.SendHandle(CompletableFuture.completedFuture(null), response), 0);
-        dispatcher.send(baseline(1), null);
-        dispatcher.send(baseline(2), null);
-        dispatcher.close();
-        assertTrue(response.isCancelled());
-        assertEquals(0L, dispatcher.describe().get("pending_responses"));
-        assertEquals(0, dispatcher.describe().get("pending_completion_groups"));
-    }
-
     @Test
     public void delayedWarmupResponsesStayOutsideTheMeasuredWindow() throws Exception {
         for (boolean batch : new boolean[] {false, true}) {
@@ -690,7 +431,7 @@ public class ReplayDispatcherTest {
                 firstSent.complete(null);
                 assertTrue(allSent.await(1, TimeUnit.SECONDS));
                 assertEquals(List.of(1L, 2L, 3L, 4L), sends);
-                assertEquals(List.of(0, 1, 1, 2), clients);
+                assertEquals(List.of(0, 1, 2, 0), clients);
                 for (int i = responses.size() - 1; i >= 0; i--) responses.get(i).complete(null);
             } finally {
                 firstSent.complete(null);
@@ -756,7 +497,6 @@ public class ReplayDispatcherTest {
                 dispatcher.drain();
                 dispatcher.requireClientCoverage();
                 assertEquals(clients, dispatcher.describe().get("used_clients"));
-                assertEquals(0, dispatcher.route(search(clients + 1)));
             }
         }
         try (var dispatcher =
@@ -777,7 +517,7 @@ public class ReplayDispatcherTest {
             var response = new CompletableFuture<Void>();
             var dispatcher =
                     new ReplayDispatcher(
-                            new ReplayConfig(true, 0, 0, 0, 0, "operation", 1, 1, 1, 1),
+                            new ReplayConfig(true, 0, 0, 0, 0, 1, 1, 1, 1, 1 << 20),
                             client -> (seq, op, stored) -> new ReplayTarget.SendHandle(sent, response), 0);
             try {
                 if (localTimeout) assertThrows(IOException.class, () -> dispatcher.send(search(1), null));
@@ -805,7 +545,7 @@ public class ReplayDispatcherTest {
                         search(3));
         for (boolean secondary : new boolean[] {false, true}) {
             List<Integer> routes = new ArrayList<>();
-            var config = new ReplayConfig(secondary, 0, 0, 0, 0, "operation", 2, 10, 2, 1);
+            var config = new ReplayConfig(secondary, 0, 0, 0, 0, 2, 10, 2, 1, 1 << 20);
             try (var projection =
                     ReplayProjection.withClients(
                             config,
@@ -817,9 +557,8 @@ public class ReplayDispatcherTest {
                                     })) {
                 for (var operation : operations) projection.accept(operation);
                 projection.finish();
-                assertEquals(secondary ? List.of(0, 1, 0) : List.of(0, 0), routes);
-                if (secondary) projection.requireClientCoverage();
-                else assertThrows(IOException.class, projection::requireClientCoverage);
+                assertEquals(secondary ? List.of(0, 1, 0) : List.of(0, 1), routes);
+                projection.requireClientCoverage();
             }
         }
     }
@@ -876,7 +615,7 @@ public class ReplayDispatcherTest {
         var response = new CompletableFuture<Void>();
         try (var dispatcher =
                 new ReplayDispatcher(
-                        new ReplayConfig(true, 0, 0, 0, 0, "operation", 1, 10, 1, 1),
+                        new ReplayConfig(true, 0, 0, 0, 0, 1, 10, 1, 1, 1 << 20),
                         client ->
                                 (seq, op, stored) ->
                                         new ReplayTarget.SendHandle(
@@ -892,7 +631,7 @@ public class ReplayDispatcherTest {
         var localSend = new CompletableFuture<Void>();
         var dispatcher =
                 new ReplayDispatcher(
-                        new ReplayConfig(true, 0, 0, 0, 0, "operation", 1, 10, 1, 1),
+                        new ReplayConfig(true, 0, 0, 0, 0, 1, 10, 1, 1, 1 << 20),
                         client ->
                                 (seq, op, stored) ->
                                         new ReplayTarget.SendHandle(
@@ -904,5 +643,254 @@ public class ReplayDispatcherTest {
             dispatcher.close();
         }
         assertTrue(localSend.isCancelled());
+    }
+
+    private static ReplayConfig batching(int clients, int inFlight, int batchSize) {
+        return new ReplayConfig(true, 0, 0, 0, 0, clients, inFlight, 3, batchSize, 1 << 20);
+    }
+
+    private abstract static class BatchTarget implements ReplayTarget {
+        abstract SendHandle call(List<Operation> operations) throws IOException;
+        @Override public SendHandle send(long seq, Operation op, org.sibench.adapters.proto.TraceOperation stored)
+                throws IOException { return call(List.of(op)); }
+        @Override public SendHandle sendBatch(long seq, List<Operation> ops,
+                List<org.sibench.adapters.proto.TraceOperation> stored) throws IOException { return call(ops); }
+    }
+
+    private static void awaitWaiting(Thread sender) throws InterruptedException {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+        while (sender.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < until) Thread.sleep(1);
+        assertEquals(Thread.State.TIMED_WAITING, sender.getState());
+    }
+
+    @Test(timeout = 10000)
+    public void aHeadReadBlocksLaterWritesAndKeepsWarmupInTraceOrder() throws Exception {
+        var first = new CompletableFuture<Void>();
+        var second = new CompletableFuture<Void>();
+        var order = new CopyOnWriteArrayList<Long>();
+        var error = new AtomicReference<Throwable>();
+        try (var dispatcher = new ReplayDispatcher(config(3, 8), client -> (seq, op, stored) -> {
+            order.add(op.sourceEvent());
+            return new ReplayTarget.SendHandle(CompletableFuture.completedFuture(null),
+                    op.kind() == IndexOperationTrace.SEARCH ? CompletableFuture.completedFuture(null)
+                            : op.version() == 1 ? first : second);
+        }, 2)) {
+            var sender = new Thread(() -> {
+                try {
+                    dispatcher.send(write(1, 1), null);
+                    dispatcher.send(read(2, 1), null);
+                    dispatcher.send(write(3, 2), null);
+                    dispatcher.send(read(4, 2), null);
+                    dispatcher.drain();
+                } catch (Throwable failure) { error.set(failure); }
+            });
+            sender.start();
+            try {
+                awaitWaiting(sender);
+                assertEquals(List.of(1L), order); // Old deferral sent event 3 ahead of event 2.
+                first.complete(null);
+                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+                while (order.size() < 3 && System.nanoTime() < until) Thread.sleep(1);
+                assertEquals(List.of(1L, 2L, 3L), order);
+                assertFalse(second.isDone());
+                second.complete(null);
+            } finally { first.complete(null); second.complete(null); sender.join(4000); }
+            assertFalse(sender.isAlive()); assertNull(error.get());
+            assertEquals(List.of(1L, 2L, 3L, 4L), order);
+            assertEquals(1L, ((Map<?, ?>) dispatcher.describe().get("write_latency")).get("count"));
+            assertEquals(1L, ((Map<?, ?>) dispatcher.describe().get("search_latency")).get("count"));
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void sameKeyWaitsAcrossClientsWithoutLettingAnIndependentFollowerOvertake() throws Exception {
+        var first = new CompletableFuture<Void>();
+        var calls = new CopyOnWriteArrayList<Integer>();
+        var error = new AtomicReference<Throwable>();
+        try (var dispatcher = new ReplayDispatcher(config(3, 8), client -> (seq, op, stored) -> {
+            calls.add(client);
+            return new ReplayTarget.SendHandle(CompletableFuture.completedFuture(null), seq == 1 ? first : CompletableFuture.completedFuture(null));
+        }, 0)) {
+            var sender = new Thread(() -> {
+                try {
+                    dispatcher.send(write(1, 1), null);
+                    dispatcher.send(write(1, 2), null); // Same physical key, another version/client.
+                    dispatcher.send(write(3, 2), null);
+                    dispatcher.drain();
+                } catch (Throwable failure) { error.set(failure); }
+            });
+            sender.start();
+            try { awaitWaiting(sender); assertEquals(List.of(0), calls); }
+            finally { first.complete(null); sender.join(4000); }
+            assertFalse(sender.isAlive()); assertNull(error.get());
+            assertEquals(List.of(0, 1, 2), calls);
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void transactionsSpanClientsAndOverlapUntilTheirSnapshotNeedsAllBatchAcks() throws Exception {
+        var responses = List.of(new CompletableFuture<Void>(), new CompletableFuture<Void>(), new CompletableFuture<Void>());
+        var routes = new CopyOnWriteArrayList<Integer>();
+        var batches = new CopyOnWriteArrayList<List<Long>>();
+        var sent = new CountDownLatch(1);
+        var readSent = new CountDownLatch(1);
+        var error = new AtomicReference<Throwable>();
+        try (var dispatcher = new ReplayDispatcher(batching(2, 8, 2), client -> new BatchTarget() {
+            @Override SendHandle call(List<Operation> ops) {
+                if (ops.get(0).kind() == IndexOperationTrace.SEARCH) { readSent.countDown(); return SendHandle.completed(); }
+                routes.add(client);
+                batches.add(ops.stream().map(Operation::sourceEvent).toList());
+                return new SendHandle(CompletableFuture.completedFuture(null), responses.get(batches.size() - 1));
+            }
+        }, 0)) {
+            var sender = new Thread(() -> {
+                try {
+                    dispatcher.beginTransaction(10);
+                    for (int i = 1; i <= 4; i++) dispatcher.send(write(i, 10).withTransaction(10, i), null);
+                    dispatcher.endTransaction();
+                    dispatcher.beginTransaction(30); // Version gaps must not block completion progress.
+                    for (int i = 5; i <= 6; i++) dispatcher.send(write(i, 30).withTransaction(30, i), null);
+                    dispatcher.endTransaction();
+                    sent.countDown();
+                    dispatcher.send(read(7, 10), null);
+                    dispatcher.drain();
+                } catch (Throwable failure) { error.set(failure); }
+            });
+            sender.start();
+            try {
+                assertTrue(sent.await(1, TimeUnit.SECONDS));
+                assertEquals(List.of(List.of(1L, 2L), List.of(3L, 4L), List.of(5L, 6L)), batches);
+                assertEquals(List.of(0, 1, 0), routes); // One client also holds multiple batches in flight.
+                assertTrue(responses.stream().noneMatch(CompletableFuture::isDone));
+                responses.get(1).complete(null); // T10's second client finishes first.
+                assertFalse(readSent.await(30, TimeUnit.MILLISECONDS));
+                assertEquals(0L, ((Map<?, ?>) dispatcher.describe().get("transactions")).get("write_completion_version"));
+                responses.get(0).complete(null);
+                assertTrue(readSent.await(1, TimeUnit.SECONDS));
+                assertFalse(responses.get(2).isDone()); // T30 does not block the T10 snapshot.
+                assertEquals(10L, ((Map<?, ?>) dispatcher.describe().get("transactions")).get("write_completion_version"));
+            } finally { responses.forEach(r -> r.complete(null)); sender.join(4000); }
+            assertFalse(sender.isAlive()); assertNull(error.get());
+            var report = dispatcher.describe();
+            assertEquals(7L, report.get("completed_operations"));
+            assertEquals(4L, report.get("completed_responses"));
+            assertEquals(3L, ((Map<?, ?>) report.get("write_latency")).get("count"));
+            assertEquals(2L, ((Map<?, ?>) report.get("transactions")).get("completed"));
+            assertEquals(30L, ((Map<?, ?>) report.get("transactions")).get("write_completion_version"));
+        }
+    }
+
+    @Test
+    public void readsTransactionEndsAndWarmupCutBatchesWithoutChangingOperationOrder() throws Exception {
+        var batches = new ArrayList<List<Long>>();
+        try (var dispatcher = new ReplayDispatcher(batching(3, 16, 8), client -> new BatchTarget() {
+            @Override SendHandle call(List<Operation> ops) {
+                batches.add(ops.stream().map(Operation::sourceEvent).toList()); return SendHandle.completed();
+            }
+        }, 1)) {
+            dispatcher.beginTransaction(1);
+            dispatcher.send(write(1, 1), null);
+            dispatcher.send(write(2, 1), null); // Warmup ends the first batch.
+            dispatcher.send(write(3, 1), null);
+            dispatcher.send(read(4, 0), null); // Read ends [2,3].
+            dispatcher.send(write(5, 1), null);
+            dispatcher.endTransaction(); // Final partial batch must leave before the next transaction.
+            dispatcher.beginTransaction(2);
+            dispatcher.send(write(6, 2), null);
+            dispatcher.send(write(7, 2), null);
+            dispatcher.endTransaction();
+            dispatcher.drain();
+            assertEquals(List.of(List.of(1L), List.of(2L, 3L), List.of(4L), List.of(5L), List.of(6L, 7L)), batches);
+            assertEquals(3L, ((Map<?, ?>) dispatcher.describe().get("write_latency")).get("count"));
+            assertEquals(6L, ((Map<?, ?>) dispatcher.describe().get("measurement")).get("completed_operations"));
+            assertEquals(1L, ((Map<?, ?>) ((Map<?, ?>) dispatcher.describe().get("transactions")).get("latency")).get("count"));
+        }
+    }
+
+    @Test
+    public void byteLimitUsesTheWholeEncodedBatchAndRejectsAnOversizedMember() throws Exception {
+        var encoder = new org.sibench.adapters.TraceRequests(org.sibench.adapters.ValueKind.LOCATOR);
+        var wire = org.sibench.adapters.proto.WriteBatchRequest.newBuilder();
+        for (int i = 1; i <= 2; i++) wire.addMutations(org.sibench.adapters.proto.Mutation.newBuilder()
+                .setPut((org.sibench.adapters.proto.PutRequest) encoder.request(write(i, 1))));
+        int cap = wire.build().getSerializedSize();
+        var batches = new ArrayList<Integer>();
+        var config = new ReplayConfig(true, 0, 0, 0, 0, 2, 16, 3, 8, cap);
+        try (var dispatcher = new ReplayDispatcher(config, client -> new BatchTarget() {
+            @Override SendHandle call(List<Operation> ops) { batches.add(ops.size()); return SendHandle.completed(); }
+        }, 0)) {
+            for (int i = 1; i <= 5; i++) dispatcher.send(write(i, 1), null);
+            dispatcher.drain();
+            assertEquals(List.of(2, 2, 1), batches);
+        }
+        var tooSmall = new ReplayConfig(true, 0, 0, 0, 0, 1, 1, 3, 1, 1);
+        try (var dispatcher = new ReplayDispatcher(tooSmall, client -> { throw new AssertionError("Must not open transport"); }, 0)) {
+            assertTrue(assertThrows(IOException.class, () -> dispatcher.send(write(1, 1), null))
+                    .getMessage().contains("write_batch_bytes"));
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void batchesConsumeOperationCapacityAndProduceOneLatencySample() throws Exception {
+        var response = new ResponseTiming();
+        var secondCall = new CountDownLatch(1);
+        var firstSent = new CountDownLatch(1);
+        var error = new AtomicReference<Throwable>();
+        try (var dispatcher = new ReplayDispatcher(batching(2, 2, 2), client -> new BatchTarget() {
+            @Override SendHandle call(List<Operation> ops) {
+                if (ops.size() == 2) return response.handle();
+                secondCall.countDown(); return SendHandle.completed();
+            }
+        }, 0)) {
+            var sender = new Thread(() -> {
+                try {
+                    dispatcher.send(baseline(1), null); dispatcher.send(baseline(2), null);
+                    firstSent.countDown();
+                    dispatcher.send(baseline(3), null); dispatcher.drain();
+                } catch (Throwable failure) { error.set(failure); }
+            });
+            sender.start();
+            try {
+                assertTrue(firstSent.await(1, TimeUnit.SECONDS));
+                assertEquals(2L, dispatcher.describe().get("pending_responses"));
+                assertEquals(1, dispatcher.describe().get("pending_completion_groups"));
+                assertFalse(secondCall.await(30, TimeUnit.MILLISECONDS));
+                complete(response);
+                assertTrue(secondCall.await(1, TimeUnit.SECONDS));
+            } finally { response.response.complete(null); sender.join(4000); }
+            assertFalse(sender.isAlive()); assertNull(error.get());
+            assertEquals(2L, dispatcher.describe().get("completed_responses"));
+            assertEquals(3L, dispatcher.describe().get("completed_operations"));
+            assertEquals(2L, ((Map<?, ?>) dispatcher.describe().get("write_latency")).get("count"));
+            assertEquals(2L, dispatcher.describe().get("peak_in_flight"));
+        }
+    }
+
+    @Test
+    public void failedOrCancelledBatchesCannotPublishTheirTransaction() throws Exception {
+        for (boolean cancel : List.of(false, true)) {
+            var response = new CompletableFuture<Void>();
+            var dispatcher = new ReplayDispatcher(batching(2, 4, 2), client -> new BatchTarget() {
+                @Override SendHandle call(List<Operation> ops) { return new SendHandle(CompletableFuture.completedFuture(null), response); }
+            }, 0);
+            try {
+                dispatcher.beginTransaction(1);
+                dispatcher.send(write(1, 1), null); dispatcher.send(write(2, 1), null);
+                dispatcher.endTransaction();
+                if (cancel) dispatcher.close();
+                else {
+                    response.completeExceptionally(new IOException("batch failed after partial application"));
+                    var failure = assertThrows(IOException.class, dispatcher::drain);
+                    assertEquals("batch failed after partial application", failure.getCause().getMessage());
+                    assertSame(failure, assertThrows(IOException.class, () -> dispatcher.send(read(3, 1), null)));
+                    assertEquals(2L, dispatcher.describe().get("failed_response_operations"));
+                }
+                assertEquals(0L, dispatcher.describe().get("completed_operations"));
+                assertEquals(0L, ((Map<?, ?>) dispatcher.describe().get("transactions")).get("writes_completed"));
+                assertEquals(0L, ((Map<?, ?>) dispatcher.describe().get("transactions")).get("write_completion_version"));
+                assertEquals(0L, dispatcher.describe().get("pending_responses"));
+            } finally { dispatcher.close(); }
+            if (cancel) assertTrue(response.isCancelled());
+        }
     }
 }

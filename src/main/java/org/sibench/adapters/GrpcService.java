@@ -134,7 +134,7 @@ public final class GrpcService implements AutoCloseable {
                 @Override public void onError(Throwable error) { fail(error); }
                 @Override public void onCompleted() {
                     if (!scan && messages!=1) { fail(new IOException("Missing unary index response")); return; }
-                    pending.remove(done); done.complete(IndexResponse.ok(answer));
+                    pending.remove(done); done.complete(new IndexResponse(IndexStatus.OK, "", answer, false));
                 }
             };
             try {

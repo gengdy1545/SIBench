@@ -15,10 +15,6 @@ class BenchmarkBuildTest(unittest.TestCase):
         self.root = Path(temporary.name)
         (self.root / "scripts").mkdir()
         shutil.copyfile(SCRIPT, self.root / "scripts" / SCRIPT.name)
-        driver = self.root / "src/main/native/sysbench/drv_duckdb.cc"
-        driver.parent.mkdir(parents=True)
-        driver.write_text("driver source\n")
-        driver.with_name("retryable_error.hpp").write_text("retry policy\n")
         (self.root / "scripts/patches").mkdir()
         self.source = self.root / "benchmark/source"
         self.source.mkdir(parents=True)

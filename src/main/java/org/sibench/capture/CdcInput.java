@@ -29,12 +29,19 @@ public final class CdcInput {
     record Verified(Path directory, JsonObject manifest, Counts counts, String manifestSha256) {}
 
     interface Frame { void accept(int table, byte[] bytes) throws Exception; }
+    interface Admission { boolean admit() throws Exception; }
 
     /** Rechecks consumed file identities while forwarding a complete transaction prefix. */
     static Counts stream(Path directory, JsonObject document, long maximum, Frame target) throws Exception {
+        return stream(directory, document, maximum, () -> true, target);
+    }
+
+    /** Admission is checked only before BEGIN; a stop still verifies the rest of the consumed file. */
+    static Counts stream(Path directory, JsonObject document, long maximum, Admission admission, Frame target) throws Exception {
         long transactions = 0, changes = 0, business = 0, markers = 0;
+        boolean stopped = false;
         for (var item : document.getAsJsonArray("cdc_files")) {
-            if (maximum > 0 && transactions == maximum) break;
+            if (stopped || maximum > 0 && transactions == maximum) break;
             var file = item.getAsJsonObject();
             var digest = Digests.digest();
             long remaining = number(file, "bytes");
@@ -48,7 +55,12 @@ public final class CdcInput {
                     byte[] bytes = input.readNBytes(size);
                     require(bytes.length == size, "Truncated CDC replay frame");
                     remaining -= size;
-                    if (maximum == 0 || transactions < maximum) {
+                    if (!stopped && (maximum == 0 || transactions < maximum)) {
+                        if (table == -1 && SinkProto.TransactionMetadata.parseFrom(bytes).getStatus() == SinkProto.TransactionStatus.BEGIN
+                                && !admission.admit()) {
+                            stopped = true;
+                            continue;
+                        }
                         target.accept(table, bytes);
                         if (table == -1) {
                             if (SinkProto.TransactionMetadata.parseFrom(bytes).getStatus() == SinkProto.TransactionStatus.END)
@@ -65,7 +77,7 @@ public final class CdcInput {
             require(java.util.HexFormat.of().formatHex(digest.digest()).equals(file.get("sha256").getAsString()),
                     "CDC file changed during replay");
         }
-        require(maximum == 0 || transactions == maximum, "Requested transaction prefix exceeds CDC input");
+        require(stopped || maximum == 0 || transactions == maximum, "Requested transaction prefix exceeds CDC input");
         return new Counts(transactions, changes, business, markers);
     }
 

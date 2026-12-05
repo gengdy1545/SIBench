@@ -2192,7 +2192,6 @@ dependencies = [
  "log",
  "slatedb",
  "slatedb-common",
- "slatedb-mirror",
  "tokio",
 ]
 

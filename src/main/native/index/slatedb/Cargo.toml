@@ -12,7 +12,6 @@ crate-type = ["cdylib", "rlib"]
 # foyer provides the in-memory block and metadata caches; lz4 the shared comparison codec; wal_disable exposes Settings::wal_enabled.
 slatedb = { path = "../../../../../index/slatedb/slatedb", default-features = false, features = ["aws", "foyer", "lz4", "wal_disable"] }
 slatedb-common = { path = "../../../../../index/slatedb/slatedb-common" }
-slatedb-mirror = { path = "../../../../../index/slatedb/slatedb-mirror" }
 async-trait = "0.1.89"
 jni = "0.21.1"
 bytes = "1.7.1"

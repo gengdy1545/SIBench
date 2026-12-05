@@ -35,9 +35,8 @@ public final class StreamingLatencyCheck {
                 "workload_operations", 600, "workload_rpc_requests", 600,
                 "measured_operations", 584, "measured_writes", 292, "measured_searches", 292,
                 "checked_results", 200));
-        var config = new ReplayConfig(false, 0, 0, WARMUP, 0, "operation", 2, 64, 5, 1);
+        var config = new ReplayConfig(false, 0, 0, WARMUP, 0, 2, 64, 5, 16, 1 << 20);
         var requests = new TraceRequests(ValueKind.ROW_ID);
-        requests.baselineBatch(16);
         try (var grpc = new GrpcService(args[0], requests, BINDING, 5)) {
             try (var baseline = new ReplayDispatcher(config, grpc.factory(), 0)) {
                 for (int key = 0; key < BASELINE_ROWS; key++) {
@@ -49,7 +48,7 @@ public final class StreamingLatencyCheck {
                 baseline.drain();
                 baseline.requireClientCoverage();
                 var counts = baseline.describe();
-                verify(counts, 64, 64, 0, 64);
+                verify(counts, 64, 4, 64, 0, 4);
                 equal(requests.rpcRequests(), 4, "baseline RPC requests");
                 report.put("baseline", counts);
             }
@@ -75,7 +74,7 @@ public final class StreamingLatencyCheck {
                 replay.drain();
                 replay.requireClientCoverage();
                 var counts = replay.describe();
-                verify(counts, 600, 584, 292, 292);
+                verify(counts, 600, 600, 584, 292, 292);
                 report.put("workload_dispatch", counts);
             }
             equal(requests.rpcRequests(), 604, "total RPC requests");
@@ -95,11 +94,11 @@ public final class StreamingLatencyCheck {
         }
     }
 
-    private static void verify(Map<String, Object> report, long operations,
+    private static void verify(Map<String, Object> report, long operations, long rpcs,
                                long measured, long searches, long writes) {
         equal(number(report, "basic_operations"), operations, "basic operations");
-        equal(number(report, "target_calls"), operations, "target calls");
-        equal(number(report, "completed_responses"), operations, "logical final responses");
+        equal(number(report, "target_calls"), rpcs, "target calls");
+        equal(number(report, "completed_responses"), rpcs, "RPC final responses");
         equal(number(report, "completed_operations"), operations, "completed operations");
         for (String key : new String[] {"failed_response_operations", "timed_out_operations", "pending_responses", "pending_completion_groups"})
             equal(number(report, key), 0, key);

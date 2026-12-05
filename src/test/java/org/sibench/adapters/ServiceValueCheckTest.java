@@ -11,6 +11,8 @@ import org.junit.Test;
 import org.sibench.adapters.proto.*;
 
 public class ServiceValueCheckTest {
+    @org.junit.Rule public org.junit.rules.TemporaryFolder temporary = new org.junit.rules.TemporaryFolder();
+
     private static ByteString bytes(String text) { return ByteString.copyFromUtf8(text); }
 
     private static void timing(ServiceValueCheck check, String role, String operation, long calls, long failed) {
@@ -171,6 +173,42 @@ public class ServiceValueCheckTest {
             timing(check, "actual", "get", 64, 0);
             timing(check, "reference", "get", 64, 0);
         } finally { pool.shutdownNow(); }
+    }
+
+    private static Mutation put(String key, long ts, String value) {
+        return Mutation.newBuilder().setPut(PutRequest.newBuilder().setKey(bytes(key)).setTs(ts).setValue(bytes(value))).build();
+    }
+
+    private static GetRequest get(String key, long ts) {
+        return GetRequest.newBuilder().setKey(bytes(key)).setReadTs(ts).build();
+    }
+
+    @Test public void missingAcknowledgedValueFailsForBothReadKinds() throws Exception {
+        try (var check = new ServiceValueCheck(new Answers(null, List.of()), new Answers(bytes("present"), List.of()))) {
+            assertThrows(IOException.class, () -> check.get(get("k", 25)));
+            assertEquals("failed", check.observations().get("status"));
+            assertEquals(0L, check.observations().get("verified_gets"));
+        }
+        try (var check = new ServiceValueCheck(new Answers(null, List.of(bytes("a"), bytes("c"))),
+                new Answers(null, List.of(bytes("a"), bytes("b"), bytes("c"))))) {
+            assertThrows(IOException.class, () -> check.scan(ScanRequest.newBuilder().setReadTs(25).build(), value -> {}));
+            assertEquals("failed", check.observations().get("status"));
+            assertEquals(0L, check.observations().get("verified_scans"));
+        }
+    }
+
+    @Test public void historicalOrDeletedValuesCannotPassAsCurrentValues() throws Exception {
+        try (var reference = VersionedIndexBackend.create(temporary.getRoot().toPath().resolve("reference"), ValueKind.ROW_ID)) {
+            IndexTestSupport.awaitWrite(reference.writeBatchAsync(List.of(put("k", 10, "old"), put("k", 20, "new"), put("k", 30, "future"),
+                    put("j", 10, "deleted"), Mutation.newBuilder().setDelete(DeleteRequest.newBuilder()
+                            .setKey(bytes("j")).setTs(15)).build())));
+            for (var wrong : List.of(new Answers(bytes("old"), List.of()), new Answers(bytes("future"), List.of()))) {
+                var check = new ServiceValueCheck(wrong, reference);
+                assertThrows(IOException.class, () -> check.get(get("k", 25)));
+            }
+            var deleted = new ServiceValueCheck(new Answers(bytes("deleted"), List.of()), reference);
+            assertThrows(IOException.class, () -> deleted.get(get("j", 25)));
+        }
     }
 
     @Test public void streamedMismatchCannotEndAsSuccessfulRpc() throws Exception {

@@ -88,9 +88,8 @@ public final class ProtoTrace {
         private volatile long bytesWritten = Integer.BYTES;
         private final boolean secondaryIndexes;
         private final RequestBudget budget;
-        private long primaryEntries, effectiveRequests, uncompressedBytes;
+        private long primaryEntries, uncompressedBytes, transactions, fileRecords;
         private final Map<String, Long> requestTypes = new LinkedHashMap<>();
-        private final Map<String, Long> controls = new LinkedHashMap<>();
         private final Map<String, Long> writeOrigins = new LinkedHashMap<>();
         private final Map<String,Long> primaryRequests=new LinkedHashMap<>(),secondaryRequests=new LinkedHashMap<>();
         private final java.util.function.Consumer<TraceRecord> observer;
@@ -108,7 +107,7 @@ public final class ProtoTrace {
             this.observer=observer;
             this.budget = budget;
             this.secondaryIndexes = secondaryIndexes;
-            projection = new CommittedOperations(this::appendExported);
+            projection = new CommittedOperations(this::appendExported, this::writeTransaction);
             output = new DataOutputStream(new BufferedOutputStream(new DigestOutputStream(
                     Files.newOutputStream(file, StandardOpenOption.CREATE_NEW), physical)));
             output.writeInt(MAGIC);
@@ -126,6 +125,31 @@ public final class ProtoTrace {
 
         void expectAbort() throws IOException { projection.expectAbort(); }
 
+        private boolean includes(List<Operation> operations) {
+            return secondaryIndexes || operations.stream().allMatch(member -> member.index() == 0);
+        }
+
+        /** Count final filtered requests in the projection's existing buffer, then stream them without another copy. */
+        private void writeTransaction(long version, List<Operation> operations) throws IOException {
+            if (transaction != 0) throw new IOException("Nested proto transaction");
+            long requests = 0;
+            for (int i = 0; i < operations.size();) {
+                var operation = operations.get(i);
+                int members = operation.grouped() ? operation.expansionSize() : 1;
+                if (members == 1 ? secondaryIndexes || operation.index() == 0
+                        : includes(operations.subList(i, i + members))) requests += members;
+                i += members;
+            }
+            transaction = version;
+            long before = count;
+            write(TraceRecord.newBuilder().setTransaction(TraceTransaction.newBuilder()
+                    .setCommitVersion(version).setRequestCount(requests)).build());
+            for (var operation : operations) appendExported(operation);
+            if (!group.isEmpty() || count - before != requests)
+                throw new IOException("Exported requests differ from transaction metadata");
+            transaction = 0;
+        }
+
         private void appendExported(Operation operation) throws IOException {
             if (operation.grouped()) {
                 if (operation.expansionPosition() != group.size()
@@ -134,7 +158,7 @@ public final class ProtoTrace {
                     throw new IOException("Invalid proto search group order");
                 group.add(operation);
                 if (group.size() == operation.expansionSize()) {
-                    if (secondaryIndexes || group.stream().allMatch(member -> member.index() == 0)) {
+                    if (includes(group)) {
                         var data = TraceOperation.newBuilder().setReadGroup(requests.group(group))
                                 .setMetadata(metadata(group.get(0)));
                         write(TraceRecord.newBuilder().setOperation(data).build());
@@ -145,31 +169,17 @@ public final class ProtoTrace {
             }
             if (!group.isEmpty()) throw new IOException("Interrupted proto search group");
             if (!secondaryIndexes && operation.index() != 0) return;
-            if (!secondaryIndexes && !IndexOperationTrace.isControl(operation)
-                    && operation.kind() != IndexOperationTrace.SEARCH)
+            if (!secondaryIndexes && operation.kind() != IndexOperationTrace.SEARCH)
                 operation = operation.withExpansion(0, 1);
-            var record = TraceRecord.newBuilder();
-            if (operation.kind() == IndexOperationTrace.TRANSACTION_BEGIN) {
-                if (transaction != 0) throw new IOException("Nested proto transaction");
-                if (operation.transactionId() != operation.version()) throw new IOException("Source identity must equal its timestamp");
-                transaction = operation.version();
-                record.setTransactionBegin(operation.version());
-            } else if (operation.kind() == IndexOperationTrace.TRANSACTION_COMMIT) {
-                if (transaction != operation.transactionId()) throw new IOException("Unmatched proto commit");
-                record.setTransactionCommit(operation.version());
-                transaction = 0;
-            } else {
-                var request = requests.request(operation);
-                var data = TraceOperation.newBuilder().setMetadata(metadata(operation))
-                        .addAllLocalLocators(TraceRequests.localLocators(operation));
-                if (request instanceof GetRequest get) data.setGet(get);
-                else if (request instanceof ScanRequest scan) data.setScan(scan);
-                else if (request instanceof PutRequest put) data.setPut(put);
-                else if (request instanceof DeleteRequest delete) data.setDelete(delete);
-                else throw new IOException("Unsupported persisted operation");
-                record.setOperation(data);
-            }
-            write(record.build());
+            var request = requests.request(operation);
+            var data = TraceOperation.newBuilder().setMetadata(metadata(operation))
+                    .addAllLocalLocators(TraceRequests.localLocators(operation));
+            if (request instanceof GetRequest get) data.setGet(get);
+            else if (request instanceof ScanRequest scan) data.setScan(scan);
+            else if (request instanceof PutRequest put) data.setPut(put);
+            else if (request instanceof DeleteRequest delete) data.setDelete(delete);
+            else throw new IOException("Unsupported persisted operation");
+            write(TraceRecord.newBuilder().setOperation(data).build());
         }
 
         private void write(TraceRecord record) throws IOException {
@@ -178,14 +188,14 @@ public final class ProtoTrace {
                     || block.size() + record.getSerializedSize() + 5 > BLOCK_BYTES)) flush();
             record.writeDelimitedTo(messages);
             records++;
-            count += operationCount(record);
-            if (record.hasTransactionBegin() || record.hasTransactionCommit()) {
-                controls.merge(record.hasTransactionBegin() ? "begin" : "commit", 1L, Long::sum);
+            fileRecords++;
+            if (record.hasTransaction()) {
+                transactions++;
                 return;
             }
             var request = record.getOperation();
             int operations = operationCount(record);
-            effectiveRequests = Math.addExact(effectiveRequests, operations);
+            count = Math.addExact(count, operations);
             if (budget != null) budget.record(operations);
             String type;
             if (request.hasPut() || request.hasDelete()) {
@@ -240,9 +250,9 @@ public final class ProtoTrace {
         public long lastCommittedVersion() { return projection.lastCommittedVersion(); }
         long bytesWritten() { return bytesWritten; }
         public Map<String, Object> statistics() {
-            return Map.of("effective_requests", effectiveRequests,
-                    "primary_entries", primaryEntries, "secondary_entries", effectiveRequests - primaryEntries,
-                    "request_types", Map.copyOf(requestTypes), "transaction_markers", Map.copyOf(controls),
+            return Map.of("effective_requests", count,
+                    "primary_entries", primaryEntries, "secondary_entries", count - primaryEntries,
+                    "request_types", Map.copyOf(requestTypes), "committed_transactions", transactions, "file_records", fileRecords,
                     "index_operations",Map.of("primary",Map.copyOf(primaryRequests),"secondary",Map.copyOf(secondaryRequests)),
                     "write_origins", Map.copyOf(writeOrigins), "uncompressed_message_bytes", uncompressedBytes,
                     "source_projection", projection.statistics());
@@ -287,6 +297,7 @@ public final class ProtoTrace {
     }
 
     private static int operationCount(TraceRecord record) {
+        if (!record.hasOperation()) return 0;
         var operation = record.getOperation();
         return operation.hasReadGroup() ? operation.getReadGroup().getRequestsCount() : 1;
     }
@@ -329,11 +340,14 @@ public final class ProtoTrace {
                     decoder.accept(record, views::add);
                     for (Operation operation : views) IndexOperationTrace.validateShape(operation);
                     consumer.accept(record, List.copyOf(views));
-                    count = Math.addExact(count, views.size());
+                    count = Math.addExact(count, operationCount(record));
+                    long completed = decoder.completeTransaction();
+                    if (completed != 0) consumer.accept(IndexOperationTrace.transaction(0,
+                            IndexOperationTrace.TRANSACTION_COMMIT, completed, completed, 0));
                 }
                 if (!messages.isAtEnd()) throw new IOException("Extra proto Trace requests");
             }
-            if (decoder.transaction != 0) throw new IOException("Unclosed proto Trace transaction");
+            if (decoder.transaction != 0) throw new IOException("Truncated proto Trace transaction requests");
         }
         if (expectedPhysical != null && !HexFormat.of().formatHex(physical.digest()).equals(expectedPhysical))
             throw new IOException("Proto Trace file digest mismatch");
@@ -347,23 +361,26 @@ public final class ProtoTrace {
     }
 
     private static final class Decoder {
-        long transaction, operations;
+        long transaction, remaining, lastVersion;
+
+        long completeTransaction() {
+            if (transaction == 0 || remaining != 0) return 0;
+            long completed = transaction;
+            lastVersion = completed;
+            transaction = 0;
+            return completed;
+        }
 
         void accept(TraceRecord record, IndexOperationTrace.Consumer consumer) throws IOException {
             known(record);
-            if (record.hasTransactionBegin() || record.hasTransactionCommit()) {
-                if (record.hasTransactionBegin()) {
-                    long begin = record.getTransactionBegin();
-                    if (transaction != 0 || begin <= 0) throw new IOException("Invalid source transaction begin");
-                    transaction = begin; operations = 0;
-                    consumer.accept(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_BEGIN, transaction, transaction, 0));
-                } else {
-                    if (transaction == 0 || record.getTransactionCommit() != transaction)
-                        throw new IOException("Invalid source transaction commit version");
-                    consumer.accept(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_COMMIT,
-                            transaction, transaction, 0));
-                    transaction = 0;
-                }
+            if (record.hasTransaction()) {
+                var metadata = record.getTransaction(); known(metadata);
+                long version = metadata.getCommitVersion(), count = metadata.getRequestCount();
+                if (transaction != 0 || version <= lastVersion || count < 0 || count > MAX_TRANSACTION_OPERATIONS)
+                    throw new IOException("Invalid transaction metadata or incomplete preceding transaction");
+                transaction = version;
+                remaining = count;
+                consumer.accept(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_BEGIN, version, version, 0));
                 return;
             }
             if (!record.hasOperation()) throw new IOException("Missing Trace event");
@@ -375,8 +392,8 @@ public final class ProtoTrace {
                     || (p.getWriteOrigin() & ~3) != 0) throw new IOException("Invalid source metadata");
             int count = operationCount(record);
             if (transaction != 0) {
-                operations += count;
-                if (operations > MAX_TRANSACTION_OPERATIONS) throw new IOException("Source group exceeds operation buffer limit");
+                if (count > remaining) throw new IOException("Requests exceed transaction metadata count");
+                remaining -= count;
             }
             if (request.hasReadGroup()) {
                 if (request.getLocalLocatorsCount() != 0) throw new IOException("Group locators belong to individual members");

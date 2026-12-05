@@ -12,7 +12,7 @@ import org.sibench.schema.SourceSchema;
 
 /**
  * Runs the pinned HyBench client against the selected native engine and loads its generated CSVs
- * into native tables; sequences start after the actual loaded keys. DuckDB and PostgreSQL share the
+ * into native tables; sequences start after the actual loaded keys. PostgreSQL uses the
  * same DDL and COPY statements.
  */
 public final class Hybench {
@@ -37,25 +37,23 @@ public final class Hybench {
         var setter=benchmark.getClass().getDeclaredMethod("setSqls",sql.getClass());setter.setAccessible(true);setter.invoke(benchmark,sql);
         var verbose=benchmark.getClass().getDeclaredField("verbose");verbose.setAccessible(true);verbose.set(benchmark,false);
         Object hist=invoke(invoke(benchmark,"getRes"),"getHist");var report=new LinkedHashMap<String,Object>();
-        String selected=properties.getProperty("sibench.phase");
-        if(selected!=null&&!List.of("ap","tp","xp").contains(selected))throw new IllegalArgumentException("Unknown HyBench phase");
-        for(String phase:selected==null?List.of("ap","tp","xp"):List.of(selected)) {
-            if(phase.equals("xp")) {
-                try{benchmark.getClass().getMethod("runXP",int.class).invoke(benchmark,0);}
-                catch(java.lang.reflect.InvocationTargetException error){throw cause(error);}
-            }else invoke(benchmark,phase.equals("ap")?"runAP":"runTP");
-            Class.forName("com.hybench.workload.Client").getMethod("checkFailure").invoke(null);
-            var counts=new LinkedHashMap<String,Long>();
-            for(String group:phase.equals("xp")?List.of("iq","at"):List.of(phase)) {
-                String method=switch(group){case "ap"->"getAPItem";case "tp"->"getTPItem";case "iq"->"getXPIQItem";default->"getXPATItem";};
-                for(int i=0;i<(group.equals("ap")?13:group.equals("tp")?18:6);i++) {
-                    Object item=hist.getClass().getMethod(method,int.class).invoke(hist,i);
-                    counts.put(group+(i+1),((Number)invoke(item,"getN")).longValue());
-                }
+        String phase=properties.getProperty("sibench.phase");
+        if(phase==null||!List.of("tp","xp").contains(phase))throw new IllegalArgumentException("Select one HyBench workload: tp or xp");
+        if(phase.equals("xp")) {
+            try{benchmark.getClass().getMethod("runXP",int.class).invoke(benchmark,0);}
+            catch(java.lang.reflect.InvocationTargetException error){throw cause(error);}
+        }else invoke(benchmark,"runTP");
+        Class.forName("com.hybench.workload.Client").getMethod("checkFailure").invoke(null);
+        var counts=new LinkedHashMap<String,Long>();
+        for(String group:phase.equals("xp")?List.of("iq","at"):List.of("tp")) {
+            String method=switch(group){case "tp"->"getTPItem";case "iq"->"getXPIQItem";default->"getXPATItem";};
+            for(int i=0;i<(group.equals("tp")?18:6);i++) {
+                Object item=hist.getClass().getMethod(method,int.class).invoke(hist,i);
+                counts.put(group+(i+1),((Number)invoke(item,"getN")).longValue());
             }
-            if(counts.values().stream().mapToLong(Long::longValue).sum()==0)throw new IOException("HyBench phase made no progress: "+phase);
-            report.put(phase,counts);
         }
+        if(counts.values().stream().mapToLong(Long::longValue).sum()==0)throw new IOException("HyBench phase made no progress: "+phase);
+        report.put(phase,counts);
         Files.writeString(Path.of(args[3]),new com.google.gson.GsonBuilder().setPrettyPrinting().create().toJson(report),java.nio.file.StandardOpenOption.CREATE_NEW);
     }
     private static Object invoke(Object object,String method)throws Exception {

@@ -70,7 +70,7 @@ public final class BaselineCapacityCheck {
         long preparing=System.nanoTime();
         var config=DriverCapacityCheck.config(trace, clients);
         var input=prepared==null?ReplayInput.prepare(trace,config):prepared;var expected=new Fingerprint();var requests=new TraceRequests(ValueKind.ROW_ID);var before=received(receiver);
-        requests.baselineBatch(Math.max(1,config.maxInFlight()/clients));boolean complete=true;Map<String,Object> dispatch;
+        boolean complete=true;Map<String,Object> dispatch;
         double setupSeconds=(System.nanoTime()-preparing)/1e9;
         long memberLimit=Long.getLong("sibench.capacity.members",Long.MAX_VALUE);
         long started=System.nanoTime();Files.writeString(report.resolveSibling(report.getFileName()+".started"),Long.toString(System.currentTimeMillis()));

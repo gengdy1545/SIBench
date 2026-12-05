@@ -58,7 +58,7 @@ final class RocksGeneration {
             }
             String identity=initialIdentity;
             Generation.publishThenDiscard(()->{
-                json(out.resolve("traces.json"),Map.of("traces",catalog,"baseline_rows",expected,"seed",integer(n,"seed"),
+                json(out.resolve("traces.json"),Map.of("traces",catalog,"baseline_rows",expected,
                         "initial_state_sha256",identity==null?"no_enabled_workloads":identity,"timings",timings));
                 return null;
             },initial,timings);
@@ -102,7 +102,7 @@ final class RocksGeneration {
             var evidence=Map.<String,Object>of("engine",build.identity(),"settings",build.settings(),"client",input.buildIdentity(),
                     "batches",batches,"request_budget",budget.finish(),"baseline_rows",input.baselineRows(),
                     "initial_state",Map.of("physical_sha256",identity,"baseline_trace_sha256",baseline.identity(),
-                            "seed",integer(n,"seed"),"load",load,"cache_condition","Fresh RocksDB block cache; OS page cache is not flushed"),
+                            "load",load,"cache_condition","Fresh RocksDB block cache; OS page cache is not flushed"),
                     "effective_config_sha256",Digests.sha256(out.resolve("effective-config.json")));
             var manifest=Generation.publishThenDiscard(()->trace.publish(evidence),out.resolve("database"),timings);
             timings.put("total_seconds",seconds(started));
@@ -128,7 +128,6 @@ final class RocksGeneration {
         properties.put("table", "usertable");
         for (String key : List.of("fieldcount", "fieldlength", "fieldlengthdistribution", "insertorder", "zeropadding", "insertstart"))
             properties.put(key, n.get(key));
-        properties.put("sibench.seed",integer(n,"seed"));
         properties.put("recordcount", records); properties.put("sibench.baseline", load);
         long wanted = load ? records : positive(object(object(n, "workloads"), name), "operationcount");
         properties.put(load ? "insertcount" : "operationcount", wanted);

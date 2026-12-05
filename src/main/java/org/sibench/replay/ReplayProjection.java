@@ -15,13 +15,12 @@ import java.util.Map;
 /** Validates committed Trace writes and snapshot searches, preserving source send order. */
 public final class ReplayProjection implements IndexOperationTrace.Consumer, AutoCloseable {
     private final boolean secondaryIndexes, sourceTransactions, snapshotOnly;
-    private final String dispatchMode;
     private final ReplayDispatcher dispatcher;
     private record Pending(Operation operation, TraceOperation request) {}
     private final List<Pending> pending = new ArrayList<>();
     private TraceOperation storedRequest;
     private final Map<String, Long> kinds = new LinkedHashMap<>();
-    private long source, dispatched, effectiveRequests, primary, secondary, filtered, transactions, controls, groups;
+    private long source, dispatched, effectiveRequests, primary, secondary, filtered, transactions;
     private long searchGroups;
     private long peakPending, peakSearchGroup;
     private long activeTransaction, activeVersion, lastVersion, lastTransactionId;
@@ -61,7 +60,6 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
         this.snapshotOnly = snapshotOnly;
         this.secondaryIndexes = config.secondaryIndexes();
         this.sourceTransactions = sourceTransactions;
-        this.dispatchMode = config.dispatchMode();
         this.dispatcher = new ReplayDispatcher(config, target,
                 sourceTransactions ? config.warmupOperations() : 0);
     }
@@ -104,7 +102,7 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
             return;
         }
         source++;
-        dispatcher.route(operation);
+        ReplayDispatcher.requireWorkUnit(operation);
         if (operation.index() == 0) primary++;
         else secondary++;
         if (activeTransaction != 0) {
@@ -224,7 +222,6 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
                 || o.index() != 0
                 || o.mutationOrdinal() != 0)
             throw new IOException("Unexpected source transaction control");
-        controls++;
         if (o.kind() == IndexOperationTrace.TRANSACTION_BEGIN) {
             if (activeTransaction != 0
                     || o.version() <= lastVersion
@@ -235,18 +232,19 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
             activeVersion = o.version();
             writes.clear();
             lastSourceEvent = 0;
+            dispatcher.beginTransaction(activeVersion);
         } else {
             if (o.kind() != IndexOperationTrace.TRANSACTION_COMMIT || activeTransaction == 0
                     || o.transactionId() != activeTransaction
                     || o.version() != activeVersion)
                 throw new IOException("Invalid committed source boundary");
             if (!searchGroup.isEmpty()) throw new IOException("Search group crosses its commit");
-            if (dispatchMode.equals("transaction") && !pending.isEmpty()) groups++;
             for (Pending item : pending) {
                 dispatcher.send(item.operation(), item.request());
                 countDispatch(item.operation());
             }
             pending.clear();
+            dispatcher.endTransaction();
             lastVersion = activeVersion;
             lastTransactionId = activeTransaction;
             activeTransaction = 0;
@@ -293,14 +291,11 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
         report.put("private_context_entries", privateWriteEntries);
         report.put("last_resolved_version", lastVersion);
         report.put("change_delivery", sourceTransactions ? "committed_transactions" : "baseline");
-        report.put("transaction_control_records", controls);
-        report.put("dispatch_mode", dispatchMode);
-        report.put("source_dispatch_groups", groups);
         report.put("peak_pending_operations", peakPending);
         report.put("peak_search_group_members", peakSearchGroup);
         report.putAll(dispatcher.describe());
         report.put("sending_threads", 1);
-        report.put("ordering", "source_order_with_snapshot_write_dependencies");
+        report.put("ordering", "trace_order_with_ack_dependencies");
         report.put("downstream_transaction_api_required", false);
         report.put("dispatched_by_kind", new LinkedHashMap<>(kinds));
         if (snapshotOnly) {

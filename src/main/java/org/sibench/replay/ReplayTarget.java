@@ -22,8 +22,11 @@ public interface ReplayTarget extends AutoCloseable {
      */
     SendHandle send(long dispatchSequence, Operation operation, TraceOperation stored) throws IOException;
 
-    /** Sends whatever the client still holds back, such as a partial batch, before a drain. */
-    default void flush() throws IOException {}
+    /** A complete write batch, assembled by the global sender. Clients must not buffer it. */
+    default SendHandle sendBatch(long dispatchSequence, java.util.List<Operation> operations,
+                                 java.util.List<TraceOperation> stored) throws IOException {
+        throw new IOException("Target does not support write batches");
+    }
 
     /** response includes source-group validation; businessResponse ends this operation's latency. */
     record SendHandle(CompletionStage<Void> sent, CompletionStage<Void> response,
@@ -51,9 +54,16 @@ public interface ReplayTarget extends AutoCloseable {
 
     /** In-process references execute immediately; they do not claim network send semantics. */
     static Factory immediate(IndexOperationTrace.Consumer consumer) {
-        return clientId -> (sequence, operation, stored) -> {
-            consumer.accept(operation);
-            return SendHandle.completed();
+        return clientId -> new ReplayTarget() {
+            @Override public SendHandle send(long sequence, Operation operation, TraceOperation stored) throws IOException {
+                consumer.accept(operation);
+                return SendHandle.completed();
+            }
+            @Override public SendHandle sendBatch(long sequence, java.util.List<Operation> operations,
+                                                  java.util.List<TraceOperation> stored) throws IOException {
+                for (var operation : operations) consumer.accept(operation);
+                return SendHandle.completed();
+            }
         };
     }
 

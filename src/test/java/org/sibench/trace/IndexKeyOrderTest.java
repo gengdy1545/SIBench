@@ -3,17 +3,17 @@ package org.sibench.trace;
 import static org.junit.Assert.*;
 
 import org.junit.Test;
-import org.sibench.generation.DuckDbHostFixture;
+import org.sibench.generation.PostgresFixture;
 
 import java.sql.*;
 import java.util.*;
 
 /**
- * Differential check against DuckDB SQL ordering, independent of the Trace projection.
+ * Differential check against PostgreSQL SQL ordering, independent of the Trace projection.
  */
-public class IndexKeyOrderTest extends DuckDbHostFixture {
+public class IndexKeyOrderTest extends PostgresFixture {
     @Test
-    public void encodedOrderMatchesDuckDbOrder() throws Exception {
+    public void encodedOrderMatchesPostgresOrder() throws Exception {
         var random = new Random(20261022);
         try (Connection connection = connect();
                 Statement statement = connection.createStatement()) {

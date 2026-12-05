@@ -73,7 +73,7 @@ public record BenchmarkSelection(Path config, String benchmark, Mode mode, Engin
             Engine engine = engine(item);
             // The engine fixes the generation mode: RocksDB records YCSB API calls, SQL engines capture.
             boolean supported = benchmark.equals("ycsb") ? engine == Engine.ROCKSDB
-                    : engine == Engine.DUCKDB || engine == Engine.POSTGRES;
+                    : engine == Engine.POSTGRES;
             require(supported, "Unsupported benchmark/engine combination: " + benchmark + "/" + engine);
             Mode mode = engine == Engine.ROCKSDB ? Mode.API : Mode.CAPTURE;
             String source = path + ":" + mode + ":" + engine;

@@ -194,22 +194,11 @@ public class NativeClientParsingTest {
         Files.writeString(build.resolve("src/a.c"), "int main() { return 1; }\n");
         Path executable = build.resolve("src/sysbench");
         Files.writeString(executable, "compiled client");
-        Path driver = folder.getRoot().toPath().resolve("src/main/native/sysbench/drv_duckdb.cc");
-        Files.createDirectories(driver.getParent()); Files.writeString(driver, "driver source");
-        Files.createDirectories(build.resolve("src/drivers/duckdb"));
-        Files.copy(driver, build.resolve("src/drivers/duckdb/drv_duckdb.cc"));
-        Path retry = driver.resolveSibling("retryable_error.hpp"); Files.writeString(retry, "retry policy");
-        Files.copy(retry, build.resolve("src/drivers/duckdb/retryable_error.hpp"));
-        Path errorTypes = folder.getRoot().toPath().resolve("third_party/duckdb/src/include/duckdb/common/exception.hpp");
-        Files.createDirectories(errorTypes.getParent()); Files.writeString(errorTypes, "error types");
         assertTrue(executable.toFile().setExecutable(true));
         assertThrows(IOException.class, () -> NativeBuildCheck.verify(
                 folder.getRoot().toPath(), "sysbench", pinned, build, "source-identity"));
         var manifest = Map.of("benchmark", "sysbench", "source_commit", "source-identity",
                 "native_stop_patch_sha256", Digests.sha256(patch),
-                "duckdb_driver_sha256", Digests.sha256(driver),
-                "duckdb_retry_policy_sha256", Digests.sha256(retry),
-                "duckdb_error_types_sha256", Digests.sha256(errorTypes),
                 "artifacts", Map.of("src/sysbench", Digests.sha256(executable)));
         Files.writeString(build.resolve("native-build.json"), new com.google.gson.Gson().toJson(manifest));
         NativeBuildCheck.verify(folder.getRoot().toPath(), "sysbench", pinned, build, "source-identity");

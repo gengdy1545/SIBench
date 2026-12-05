@@ -14,6 +14,45 @@ import org.junit.rules.TemporaryFolder;
 public class GenerationTest {
     @Rule public TemporaryFolder temporary=new TemporaryFolder();
 
+    @Test public void hybenchSelectionAndClientSettingsAreSharedAcrossCapturePaths() throws Exception {
+        var document=GenerationConfigTest.profile("hybench");
+        var nativeConfig=org.sibench.config.ConfigValues.object(document,"native");
+        nativeConfig.putAll(Map.of("clients",3,"xp_transaction_clients",5,"xp_query_clients",7,
+                "phase_duration_minutes",Map.of("tp",2,"xp",4)));
+        document.put("native",nativeConfig);
+        for(var engine:java.util.List.of(org.sibench.config.Engine.POSTGRES,org.sibench.config.Engine.PIXELS)) {
+            var mode=engine==org.sibench.config.Engine.PIXELS?org.sibench.config.BenchmarkSelection.Mode.CDC:org.sibench.config.BenchmarkSelection.Mode.CAPTURE;
+            for(String workload:java.util.List.of("tp","xp")) {
+                var selection=new org.sibench.config.BenchmarkSelection(Path.of("profile"),"hybench",mode,engine,
+                        "hybench",workload,Path.of("trace"),true,null);
+                var input=new Generation.Input(selection,document,null,null,null,Map.of(),Map.of(),Map.of());
+                var properties=Generation.hybenchWorkload(input);
+                assertEquals(workload,properties.getProperty("sibench.phase"));
+                assertEquals("3",properties.getProperty("tpclient"));
+                assertEquals("5",properties.getProperty("xtpclient"));
+                assertEquals("7",properties.getProperty("xapclient"));
+                if (engine == org.sibench.config.Engine.PIXELS && workload.equals("xp"))
+                    assertThrows(IllegalArgumentException.class, () -> CdcPreparation.requireWorkload(input));
+                assertEquals("2",properties.getProperty("tpRunMins"));
+                assertEquals("4",properties.getProperty("xpRunMins"));
+            }
+        }
+        assertEquals(7,nativeConfig.get("xp_query_clients")); // CDC does not mutate the shared source profile.
+    }
+
+    @Test public void configuredZeroQueryClientsAreAcceptedWithoutAPathOverride() throws Exception {
+        var document = GenerationConfigTest.profile("hybench");
+        var selection = new org.sibench.config.BenchmarkSelection(Path.of("profile"), "hybench",
+                org.sibench.config.BenchmarkSelection.Mode.CDC, org.sibench.config.Engine.PIXELS,
+                "hybench", "xp", Path.of("trace"), true, null);
+        var input = new Generation.Input(selection, document, null, null, null, Map.of(), Map.of(), Map.of());
+        CdcPreparation.requireWorkload(input);
+        assertEquals("0", Generation.hybenchWorkload(input).getProperty("xapclient"));
+        var ycsb = org.sibench.config.ConfigValues.object(GenerationConfigTest.profile("ycsb"), "native");
+        ycsb.put("seed", 1);
+        assertThrows(IllegalArgumentException.class, () -> Generation.validateNative("ycsb", ycsb));
+    }
+
     @Test public void disabledGenerationLeavesExistingTraceAndNeedsNoEngineOrCredentials() throws Exception {
         var root=temporary.getRoot().toPath();
         Files.writeString(root.resolve("hybench.yaml"),"benchmark: hybench\n");
@@ -111,7 +150,7 @@ public class GenerationTest {
     }
 
     @Test public void ycsbRunsEveryConfiguredWorkloadWithOrWithoutARequestTarget() throws Exception {
-        var document=DuckDbGenerationTest.profile("ycsb");
+        var document=GenerationConfigTest.profile("ycsb");
         var expected=java.util.List.of("workloada","workloadb","workloadc","workloadf","workloadd","workloade");
         assertEquals(expected,RocksGeneration.workloads(input("ycsb","workloada",document)));
         document.remove("trace");
@@ -119,7 +158,7 @@ public class GenerationTest {
     }
 
     @Test public void queryOnlyWorkloadsRemainEligibleForTheRequestTarget() throws Exception {
-        var document=DuckDbGenerationTest.profile("sysbench");
+        var document=GenerationConfigTest.profile("sysbench");
         var nativeConfig=org.sibench.config.ConfigValues.object(document,"native");
         nativeConfig.put("rand-type","uniform");
         nativeConfig.put("workloads",Map.of("oltp_point_select",Map.of("script","oltp_point_select","events",10)));

@@ -83,7 +83,7 @@ public class PostgresProjectionCheck {
             try(var control=cluster.connect("finish")){capture.finishSources(control);}
             future.get(15,TimeUnit.SECONDS);trace.publish(Map.of());
             assertEquals("passed",org.sibench.replay.ReferenceReplay.run(root.resolve("trace"),
-                    new ReplayConfig(true,0,0,0,0,"operation", 1, 4096, 60, 1),root.resolve("reference.json")).get("status"));
+                    new ReplayConfig(true,0,0,0,0, 1, 4096, 60, 1, 1 << 20),root.resolve("reference.json")).get("status"));
             var operations=new ArrayList<IndexOperationTrace.Operation>();
             var file=org.sibench.trace.TraceManifest.read(root.resolve("trace")).getAsJsonObject("proto_files")
                     .getAsJsonObject("workload");
@@ -127,7 +127,7 @@ public class PostgresProjectionCheck {
             assertFalse(Files.exists(root.resolve("trace/local-identities")));
             assertFalse(Files.exists(root.resolve("trace/aborted-identities")));
             assertEquals("passed",org.sibench.replay.ReferenceReplay.run(root.resolve("trace"),
-                    new ReplayConfig(true,0,0,0,0,"operation", 1, 4096, 60, 1),root.resolve("reference.json")).get("status"));
+                    new ReplayConfig(true,0,0,0,0, 1, 4096, 60, 1, 1 << 20),root.resolve("reference.json")).get("status"));
         }finally{executor.shutdownNow();Files.deleteIfExists(sockets.resolve("capture.sock"));Files.deleteIfExists(sockets);}
     }
     @Test public void sameStatementReadsKeepTheirOwnCommandVisibilityThroughCommitAndRollback() throws Exception {
@@ -203,7 +203,7 @@ public class PostgresProjectionCheck {
             try(var control=cluster.connect("finish")){capture.finishSources(control);}
             future.get(15,TimeUnit.SECONDS);trace.publish(Map.of());
             assertEquals("passed",org.sibench.replay.ReferenceReplay.run(root.resolve("trace"),
-                    new ReplayConfig(true,0,0,0,0,"operation", 1, 4096, 60, 1),root.resolve("reference.json")).get("status"));
+                    new ReplayConfig(true,0,0,0,0, 1, 4096, 60, 1, 1 << 20),root.resolve("reference.json")).get("status"));
             var operations=new ArrayList<IndexOperationTrace.Operation>();
             var manifest=org.sibench.trace.TraceManifest.read(root.resolve("trace"));
             var file=manifest.getAsJsonObject("proto_files").getAsJsonObject("workload");
@@ -270,7 +270,7 @@ public class PostgresProjectionCheck {
             assertEquals(0,operations.stream().filter(o->o.kind()==IndexOperationTrace.SEARCH&&o.index()==0).count());
             assertEquals(2,operations.stream().filter(IndexOperationTrace::isMutation).count());
             assertEquals("passed",org.sibench.replay.ReferenceReplay.run(root.resolve("trace"),
-                    new ReplayConfig(true,0,0,0,0,"operation", 1, 4096, 60, 1),root.resolve("reference.json")).get("status"));
+                    new ReplayConfig(true,0,0,0,0, 1, 4096, 60, 1, 1 << 20),root.resolve("reference.json")).get("status"));
         }finally{executor.shutdownNow();Files.deleteIfExists(sockets.resolve("capture.sock"));Files.deleteIfExists(sockets);}
     }
     @Test public void directTracePreservesLocalAbortFailedStatementAndReinsertions()throws Exception {

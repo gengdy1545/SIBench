@@ -12,18 +12,37 @@ import org.junit.rules.TemporaryFolder;
 public class ServiceConfigTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
-    @Test public void serverPortMustFitTheNetworkPortRange() {
-        for (int port : new int[] {-1, 65536})
-            assertThrows(IllegalArgumentException.class, () -> new ServiceConfig("rocksdb", null, 0,
-                    temporary.getRoot().toPath(), port, ValueKind.ROW_ID, null, false, true, new ServiceConfig.Execution(4, 2, temporary.getRoot().toPath().resolve("stats.jsonl"))));
-        assertThrows(IllegalArgumentException.class, () -> new ServiceConfig("rocksdb", null, 0,
-                temporary.getRoot().toPath(), 0, ValueKind.ROW_ID, null, false, false, new ServiceConfig.Execution(4, 2, temporary.getRoot().toPath().resolve("stats.jsonl"))));
+    private static CloudEngineOptions.SlateDb slateOptions() throws Exception {
+        return (CloudEngineOptions.SlateDb) CloudEngineOptions.parse("slatedb",
+                org.sibench.config.ConfigValues.object(org.sibench.config.ConfigValues.parse(
+                        Files.readString(Path.of("config/index/slatedb.yaml"))), "engine"));
+    }
+
+    private static Map<String, Object> runtime() {
+        // Parsing only: choose an existing environment variable without exposing its value.
+        String variable = System.getenv().entrySet().stream().filter(e -> !e.getValue().isEmpty())
+                .map(Map.Entry::getKey).findFirst().orElseThrow();
+        return Map.of("object_storage", Map.of("aws", Map.of(
+                "endpoint", "http://127.0.0.1:1", "region", "us-east-1", "addressing", "path",
+                "access_key_env", variable, "secret_key_env", variable)));
+    }
+
+    @Test public void serverPortMustFitTheNetworkPortRange() throws Exception {
+        var objects = org.sibench.config.ObjectStore.of(runtime(), "s3://test/test/run");
+        var options = slateOptions();
+        for (int port : new int[] {-1, 65536}) {
+            var error = assertThrows(IllegalArgumentException.class, () -> new ServiceConfig("slatedb", null, 0,
+                    null, port, ValueKind.ROW_ID, objects, false, true, options,
+                    new ServiceConfig.Execution(4, 2, temporary.getRoot().toPath().resolve("stats.jsonl"))));
+            assertEquals("Invalid index service port", error.getMessage());
+        }
     }
 
     @Test
-    public void serverRejectsUnknownServiceFields() throws Exception {
+    public void serverRejectsUnknownServiceFieldsAndRetiredLocalBackend() throws Exception {
         Path config = temporary.getRoot().toPath().resolve("index.yaml");
-        String current = """
+        var template = org.sibench.config.ConfigValues.parse(Files.readString(Path.of("config/index/slatedb.yaml")));
+        String current = "engine: " + new com.google.gson.Gson().toJson(template.get("engine")) + "\n" + """
                 schema_version: 1
                 purpose: index_service
                 execution:
@@ -31,29 +50,46 @@ public class ServiceConfigTest {
                   write_threads: 2
                   statistics: statistics.jsonl
                 service:
-                  backend: rocksdb
-                  path: index
+                  backend: slatedb
+                  storage: s3://test/test/run
+                  wal: true
                   port: 50551
                   value: row_id
                 """;
         Files.writeString(config, current);
-        var parsed = ServiceConfig.ofServer(temporary.getRoot().toPath(), config, Map.of());
-        assertEquals("rocksdb", parsed.adapter());
+        var parsed = ServiceConfig.ofServer(temporary.getRoot().toPath(), config, runtime());
+        assertEquals("slatedb", parsed.adapter());
         assertEquals(new ServiceConfig.Execution(4, 2, temporary.getRoot().toPath().resolve("statistics.jsonl")), parsed.execution());
         for (String invalid : new String[]{current.replace("read_threads: 4", "read_threads: 0"),
                 current.replace("write_threads: 2", "write_threads: -1"),
                 current.replace("write_threads: 2", "write_threads: 1.5"),
                 current.replace("statistics: statistics.jsonl", "unknown: statistics.jsonl")}) {
             Files.writeString(config, invalid);
-            assertThrows(IllegalArgumentException.class, () -> ServiceConfig.ofServer(temporary.getRoot().toPath(), config, Map.of()));
+            assertThrows(IllegalArgumentException.class, () -> ServiceConfig.ofServer(temporary.getRoot().toPath(), config, runtime()));
         }
         Files.writeString(config, current + "  unknown_option: true\n");
         var error = assertThrows(IllegalArgumentException.class,
-                () -> ServiceConfig.ofServer(temporary.getRoot().toPath(), config, Map.of()));
+                () -> ServiceConfig.ofServer(temporary.getRoot().toPath(), config, runtime()));
         assertTrue(error.getMessage().contains("Unknown key: unknown_option"));
-        // The generation fixture keeps its WAL; only comparison backends select it.
-        Files.writeString(config, current + "  wal: false\n");
-        assertThrows(IllegalArgumentException.class, () -> ServiceConfig.ofServer(temporary.getRoot().toPath(), config, Map.of()));
+
+        // The former fixture service is rejected before resolving any object-store settings.
+        Files.writeString(config, current.replace("backend: slatedb", "backend: rocksdb"));
+        error = assertThrows(IllegalArgumentException.class,
+                () -> ServiceConfig.ofServer(temporary.getRoot().toPath(), config, Map.of()));
+        assertEquals("backend must be relive, rocksdb_cloud or slatedb", error.getMessage());
+        assertThrows(IllegalArgumentException.class, () -> new ServiceConfig("rocksdb", null, 0,
+                temporary.getRoot().toPath(), 0, ValueKind.ROW_ID, null, false, true, null, parsed.execution()));
+
+        // COS cannot silently select the S3 client after compatibility support is removed.
+        Files.writeString(config, current.replace("s3://test/test/run", "cos://test/test/run"));
+        error = assertThrows(IllegalArgumentException.class,
+                () -> ServiceConfig.ofServer(temporary.getRoot().toPath(), config, Map.of()));
+        assertTrue(error.getMessage().contains("SlateDB requires s3://"));
+        var cos = new org.sibench.config.ObjectStore("cos", "http://127.0.0.1:1", "test", "test",
+                "test/run", false, "unused", "unused", "");
+        assertThrows(IllegalArgumentException.class, () -> new ServiceConfig("slatedb", null, 0,
+                null, 0, ValueKind.ROW_ID, cos, false, true, slateOptions(), parsed.execution()));
+        assertThrows(IllegalArgumentException.class, () -> SlateDbStore.create(cos, true, slateOptions()));
     }
 
     @Test
@@ -92,10 +128,13 @@ public class ServiceConfigTest {
                       statistics: statistics.jsonl
                     service:
                       backend: %s
-                      path: index
                       port: 50551
                       value: row_id
                     """.formatted(backend);
+            if (backend.equals("rocksdb_cloud")) base += "  path: index\n";
+            // Keep the public YAML as the owner of comparison defaults.
+            var template = org.sibench.config.ConfigValues.parse(Files.readString(Path.of("config/index/" + backend + ".yaml")));
+            base = "engine: " + new com.google.gson.Gson().toJson(template.get("engine")) + "\n" + base;
             Files.writeString(config, base);
             assertThrows(IllegalArgumentException.class, () -> ServiceConfig.ofServer(root, config, runtime));
             String storage = base + "  storage: s3://test/test/run\n";
@@ -108,7 +147,14 @@ public class ServiceConfigTest {
                 assertEquals(backend, selected.adapter());
                 assertEquals("test/run", selected.objects().objectPath());
                 assertEquals(wal, selected.wal());
+                assertEquals(backend.equals("slatedb") ? null : root.resolve("index"), selected.path());
             }
+            String invalidPath = storage + "  wal: true\n";
+            invalidPath = backend.equals("slatedb") ? invalidPath + "  path: /mnt/cfs/obsolete-mirror\n"
+                    : invalidPath.replace("  path: index\n", "");
+            Files.writeString(config, invalidPath);
+            assertTrue(assertThrows(IllegalArgumentException.class,
+                    () -> ServiceConfig.ofServer(root, config, runtime)).getMessage().contains("path"));
             Files.writeString(config, storage + "  wal: 'false'\n");
             assertThrows(IllegalArgumentException.class, () -> ServiceConfig.ofServer(root, config, runtime));
         }

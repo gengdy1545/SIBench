@@ -18,8 +18,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * Replays a canonical trace against an index service: batched baseline load and individual
- * workload calls, each through the multi-client dispatcher with routing, in-flight bounds and
+ * Replays a canonical trace against an index service: bounded write batches and individual reads,
+ * through the global sender with cross-client dependencies, in-flight bounds and
  * timeouts. Every search checks its native result count.
  */
 public final class ServiceReplay {
@@ -54,7 +54,6 @@ public final class ServiceReplay {
         var requests = session.requests();
         try (var remote = session.connect(service, config)) {
             var factory = remote.factory();
-            requests.baselineBatch(config.baselineBatchOperations());
             var result = new LinkedHashMap<String, Object>();
             IndexDescription description = null;
             for (boolean runtime : new boolean[] {false, true}) {
@@ -79,7 +78,8 @@ public final class ServiceReplay {
                     var phaseReport = new LinkedHashMap<String, Object>();
                     phaseReport.put("operations", projection.dispatched());
                     phaseReport.put("rpc_requests", requests.rpcRequests() - rpcRequestsBefore);
-                    if (!runtime) phaseReport.put("batch_operations", config.baselineBatchOperations());
+                    phaseReport.put("write_batch_operations", config.writeBatchOperations());
+                    phaseReport.put("write_batch_bytes", config.writeBatchBytes());
                     var kinds = new java.util.TreeMap<String,Long>();
                     requests.rpcKinds().forEach((kind,count) -> {
                         long calls = count - kindsBefore.getOrDefault(kind,0L);
@@ -92,6 +92,7 @@ public final class ServiceReplay {
                             "request_bytes", requests.requestBytes() - requestBytesBefore);
                     phaseReport.put("result_bytes", requests.resultBytes() - resultBytesBefore);
                     phaseReport.put("dispatch", projection.describe());
+                    // Cumulative over the session at the end of this phase.
                     result.put(phase, phaseReport);
                 }
                 if (!runtime) {
@@ -133,7 +134,7 @@ public final class ServiceReplay {
             output.put("result", result);
             output.put("scope", "every search returned its native expected count; result identities, versions"
                     + " and order were not compared; single sending thread,"
-                    + " concurrent individual RPCs; not a sustained-rate, recovery or cross-client"
+                    + " concurrent data RPCs with globally ordered sends; not a sustained-rate, recovery or cross-client"
                     + " visibility test");
             writeIndexManifest(report, session.manifest(), binding, description, lastVersion(preflight), config);
             Files.writeString(report, new GsonBuilder().setPrettyPrinting().create().toJson(output), StandardOpenOption.CREATE_NEW);
@@ -170,6 +171,7 @@ public final class ServiceReplay {
             result.put("checked_result_items", requests.checkedResults());
             result.put("result_bytes", requests.resultBytes());
             result.put("dispatch", dispatch);
+            // No writes are sent; the retained index supplies the versions selected by each read timestamp.
             var output = new LinkedHashMap<String, Object>();
             output.put("status", "passed");
             output.put("preflight", session.input().preflight());

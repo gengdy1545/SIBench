@@ -21,7 +21,6 @@ public final class TraceRequests {
     private final AtomicLong rpcRequests = new AtomicLong();
     private final java.util.concurrent.ConcurrentHashMap<String, AtomicLong> rpcKinds = new java.util.concurrent.ConcurrentHashMap<>();
     private final AtomicLong maxResults = new AtomicLong(), maxGroupMembers = new AtomicLong();
-    private volatile int baselineBatch = 1;
     public TraceRequests(ValueKind valueKind) {
         this.valueKind = valueKind;
     }
@@ -58,11 +57,18 @@ public final class TraceRequests {
     public void checkBatch(IndexResponse response) throws IOException {
         if (response.more() || !response.values().isEmpty()) throw new IOException("Invalid write batch response");
     }
-    public void baselineBatch(int writes) {
-        if (writes < 1) throw new IllegalArgumentException("A batch holds at least one write");
-        baselineBatch = writes;
+    /** Conservative wire size of a batch member, valid for either supported value encoding. */
+    public static int writeBatchMemberBytes(Operation operation, TraceOperation stored) throws IOException {
+        Message request = stored == null ? new TraceRequests(ValueKind.LOCATOR).request(operation)
+                : stored.hasPut() ? stored.getPut() : stored.hasDelete() ? stored.getDelete() : null;
+        var mutation = Mutation.newBuilder();
+        if (request instanceof PutRequest put) {
+            // Locator is the larger encoding (16 bytes versus an 8-byte RowID).
+            mutation.setPut(put.toBuilder().setValue(IndexEntry.locator(0, 0)));
+        } else if (request instanceof DeleteRequest delete) mutation.setDelete(delete);
+        else throw new IOException("Expected a write for batching");
+        return com.google.protobuf.CodedOutputStream.computeMessageSize(1, mutation.build());
     }
-    int baselineBatch() { return baselineBatch; }
 
     /** Encodes a source query group for Trace export. */
     public ReadGroup group(List<Operation> members) throws IOException {

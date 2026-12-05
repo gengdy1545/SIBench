@@ -13,14 +13,15 @@ import java.util.Set;
 
 /**
  * What an index server serves ({@code service} of an index_service config). Its
- * {@code backend} is {@code relive} with an embedded client configuration, {@code rocksdb} for fixtures,
+ * {@code backend} is {@code relive} with an embedded client configuration,
  * or {@code rocksdb_cloud}/{@code slatedb} with a {@code storage} URI
  * resolved through the runtime configuration's AWS or COS connection. {@code value} is
  * {@code locator} or {@code row_id}: what an index entry points to.
  * {@code reopen: true} serves an index this server created before instead of a new one: after a
  * restart, or for rocksdb-cloud without its local directory, from the bucket alone. The object-storage
- * backends require {@code wal}: whether every write is also recorded in the engine's WAL. The local
- * RocksDB fixture always keeps its WAL.
+ * backends require {@code wal}: true waits for a synchronized RocksDB-Cloud WAL or a durable
+ * SlateDB object-store WAL; false acknowledges from memory. SlateDB requires S3 storage with
+ * native conditional writes. Local RocksDB is internal to generation, analysis and validation.
  */
 public record ServiceConfig(
         String adapter,
@@ -32,6 +33,7 @@ public record ServiceConfig(
         ObjectStore objects,
         boolean reopen,
         boolean wal,
+        CloudEngineOptions engine,
         Execution execution) {
     /** SIBench service resources, independent of the backend's internal worker pools. */
     public record Execution(int readThreads, int writeThreads, Path statistics) {
@@ -44,22 +46,30 @@ public record ServiceConfig(
     public ServiceConfig {
         require(execution != null, "An index service needs execution settings");
         require(port >= 0 && port <= 65535, "Invalid index service port");
-        require(Set.of("relive", "rocksdb", "rocksdb_cloud", "slatedb").contains(adapter), "Unknown service backend: " + adapter);
+        require(Set.of("relive", "rocksdb_cloud", "slatedb").contains(adapter), "Unknown service backend: " + adapter);
         boolean relive = adapter.equals("relive");
         require(!relive || client != null && clients > 0, "Relive needs a client configuration and a positive client count");
-        require(relive || path != null, "An index needs a path");
+        boolean fileBacked = adapter.equals("rocksdb_cloud");
+        require(fileBacked == (path != null), "Only RocksDB-Cloud requires a database path");
         require(!relive || path == null && objects == null && !reopen && wal,
                 "Relive owns its storage, reopening and durability policy");
         require(!(adapter.equals("rocksdb_cloud") || adapter.equals("slatedb")) || objects != null,
                 "An object-storage backend needs storage settings");
+        require(!adapter.equals("slatedb") || objects.profile().equals("aws"),
+                "SlateDB requires s3:// storage with native conditional writes");
         require(wal || adapter.equals("rocksdb_cloud") || adapter.equals("slatedb"),
                 "Only object-storage backends can disable the WAL");
+        require(switch (adapter) {
+            case "rocksdb_cloud" -> engine instanceof CloudEngineOptions.RocksDbCloud;
+            case "slatedb" -> engine instanceof CloudEngineOptions.SlateDb;
+            default -> engine == null;
+        }, "Engine options must match the selected backend");
     }
 
     /** A server with visible mutation acknowledgements and versioned reads. */
     public static ServiceConfig ofServer(Path root, Path path, Map<String, Object> runtime) throws java.io.IOException {
         Map<String, Object> document = parse(Files.readString(root.resolve(path)));
-        keys(document, Set.of("schema_version", "purpose", "service", "execution"));
+        keys(document, Set.of("schema_version", "purpose", "service", "execution", "engine"));
         require(integer(document, "schema_version") == 1, "Expected index service config v1");
         require(string(document, "purpose").equals("index_service"), "Expected index_service purpose");
         var settings = object(document, "execution");
@@ -74,42 +84,45 @@ public record ServiceConfig(
                         "reopen", "wal"));
         String backend = string(service, "backend");
         require(
-                Set.of("relive", "rocksdb", "rocksdb_cloud", "slatedb").contains(backend),
-                "backend must be relive, rocksdb, rocksdb_cloud or slatedb");
+                Set.of("relive", "rocksdb_cloud", "slatedb").contains(backend),
+                "backend must be relive, rocksdb_cloud or slatedb");
         if (backend.equals("relive")) {
+            require(!document.containsKey("engine"), "Relive owns its engine configuration");
             keys(service, Set.of("backend", "client", "clients", "port", "value"));
             return new ServiceConfig(backend, root.resolve(string(service, "client")),
                     Math.toIntExact(positive(service, "clients")), null,
-                    Math.toIntExact(positive(service, "port")), value(service), null, false, true, execution);
+                    Math.toIntExact(positive(service, "port")), value(service), null, false, true, null, execution);
         }
         require(!service.containsKey("client") && !service.containsKey("clients"), "client settings are only for Relive");
-        boolean cloud = !backend.equals("rocksdb");
+        require(document.containsKey("engine"), "engine is required for object-storage backends");
+        var engine = CloudEngineOptions.parse(backend, object(document, "engine"));
+        boolean fileBacked = !backend.equals("slatedb");
+        require(fileBacked == service.containsKey("path"), "path is required only for RocksDB-Cloud");
         for (String key : List.of("storage", "wal"))
-            require(cloud == service.containsKey(key), key + " is required only for object-storage backends");
+            require(service.containsKey(key), key + " is required for object-storage backends");
+        String storage = string(service, "storage");
+        require(!backend.equals("slatedb") || ObjectStore.uri(storage).getScheme().equals("s3"),
+                "SlateDB requires s3:// storage with native conditional writes");
         return new ServiceConfig(
                 backend,
                 null,
                 0,
-                root.resolve(string(service, "path")),
+                fileBacked ? root.resolve(string(service, "path")) : null,
                 Math.toIntExact(positive(service, "port")),
                 value(service),
-                cloud
-                        ? ObjectStore.of(
-                                runtime, string(service, "storage"))
-                        : null,
+                ObjectStore.of(runtime, storage),
                 service.containsKey("reopen") && bool(service, "reopen"),
-                !cloud || bool(service, "wal"), execution);
+                bool(service, "wal"), engine, execution);
     }
 
     /** This server's index, new or reopened. */
     public IndexBackend backend() throws java.io.IOException {
         if (adapter.equals("relive")) return new ReliveBackend(client, clients, value);
-        if (adapter.equals("slatedb")) return VersionedIndexBackend.slate(path, value, objects, reopen, wal);
-        if (objects == null)
-            return reopen ? VersionedIndexBackend.open(path, value) : VersionedIndexBackend.create(path, value);
+        if (adapter.equals("slatedb")) return VersionedIndexBackend.slate(value, objects, reopen, wal,
+                (CloudEngineOptions.SlateDb) engine);
         return reopen
-                ? VersionedIndexBackend.openCloud(path, value, objects, wal)
-                : VersionedIndexBackend.cloud(path, value, objects, wal);
+                ? VersionedIndexBackend.openCloud(path, value, objects, wal, (CloudEngineOptions.RocksDbCloud) engine)
+                : VersionedIndexBackend.cloud(path, value, objects, wal, (CloudEngineOptions.RocksDbCloud) engine);
     }
 
     static ValueKind value(Map<String, Object> service) {

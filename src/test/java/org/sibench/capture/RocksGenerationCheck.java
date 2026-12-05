@@ -10,19 +10,6 @@ import org.sibench.trace.TraceManifest;
 
 /** Explicit real upstream A/B/C/F/D/E generation and independent replay; the native database is discarded. */
 public class RocksGenerationCheck {
-    @Test public void upstreamRandomGeneratorUsesTheConfiguredSeed()throws Exception {
-        String client=System.getProperty("sibench.ycsb.build");assertNotNull(client);
-        var urls=new ArrayList<java.net.URL>();
-        try(var files=Files.list(NativeBuildCheck.ycsbLibraries(Path.of(client)))) {
-            for(Path jar:files.filter(p->p.toString().endsWith(".jar")).toList())urls.add(jar.toUri().toURL());
-        }
-        try(var loader=new java.net.URLClassLoader(urls.toArray(java.net.URL[]::new),getClass().getClassLoader())) {
-            var utils=Class.forName("site.ycsb.Utils",true,loader);var seed=utils.getMethod("seed",long.class);
-            seed.invoke(null,20261019L);var random=(java.util.Random)utils.getMethod("random").invoke(null);long expected=random.nextLong();
-            seed.invoke(null,20261019L);assertEquals(expected,((java.util.Random)utils.getMethod("random").invoke(null)).nextLong());
-            seed.invoke(null,20261020L);assertNotEquals(expected,((java.util.Random)utils.getMethod("random").invoke(null)).nextLong());
-        }
-    }
     @Test public void upstreamApiExportsFinalTraceWithoutNativeData() throws Exception {
         generate();
     }
@@ -31,7 +18,7 @@ public class RocksGenerationCheck {
         String runtime = System.getProperty("sibench.rocksdb.build"), client = System.getProperty("sibench.ycsb.build");
         assertNotNull("Set sibench.rocksdb.build", runtime); assertNotNull("Set sibench.ycsb.build", client);
         Path run = Files.createTempDirectory(root.resolve("results/capture"), "rocks-generation-check-");
-        var document = DuckDbGenerationTest.profile("ycsb"); var n = object(document, "native");
+        var document = GenerationConfigTest.profile("ycsb"); var n = object(document, "native");
         n.put("recordcount", 1000); n.put("build_directory", client);
         var workloads = object(n, "workloads");
         for (String name : workloads.keySet()) { var workload = object(workloads, name); workload.put("operationcount", 320); workloads.put(name, workload); }
@@ -74,7 +61,7 @@ public class RocksGenerationCheck {
                         sourceReads+=((Number)object(summary,kind).get("Operations")).longValue();
                     var arguments=com.google.gson.JsonParser.parseString(Files.readString(batch.resolve("arguments.json"))).getAsJsonArray();
                     assertTrue(arguments.asList().stream().anyMatch(a->a.getAsString().endsWith("workloads/"+name)));
-                    assertTrue(arguments.asList().stream().anyMatch(a->a.getAsString().equals("sibench.seed=20261019")));
+                    assertFalse(arguments.asList().stream().anyMatch(a->a.getAsString().startsWith("sibench.seed=")));
                 }
             }
             var file=object(object(result,"proto_files"),"workload");
@@ -86,8 +73,8 @@ public class RocksGenerationCheck {
             }
             Path trace=run.resolve("traces/ycsb-"+name.charAt(name.length()-1));
             assertFalse(Files.exists(trace.resolve("INCOMPLETE")));
-            assertEquals("passed",org.sibench.replay.ReferenceReplay.run(trace,new org.sibench.replay.ReplayConfig(false,0,0,0,0,"operation", 1, 4096, 60, 1),output.resolve("reference.json")).get("status"));
-            var replay=new org.sibench.replay.ReplayConfig(false,0,0,0,0,"operation",2,64,10, 1);
+            assertEquals("passed",org.sibench.replay.ReferenceReplay.run(trace,new org.sibench.replay.ReplayConfig(false,0,0,0,0, 1, 4096, 60, 1, 1 << 20),output.resolve("reference.json")).get("status"));
+            var replay=new org.sibench.replay.ReplayConfig(false,0,0,0,0,2,64,10, 1, 1 << 20);
             assertEquals("passed",org.sibench.adapters.IndexTestSupport.replay(trace,replay,output.resolve("index"),
                     org.sibench.adapters.ValueKind.ROW_ID,output.resolve("replay.json")).get("status"));
             assertFalse(TraceManifest.read(trace).has("native_data"));assertFalse(Files.exists(output.resolve("database")));
