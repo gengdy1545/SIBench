@@ -19,6 +19,86 @@ import org.junit.rules.TemporaryFolder;
 public class CdcInputTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test public void emptyTransactionsAreValidatedRetainedAndExcludedFromSourceEvents() throws Exception {
+        Path root = transactions(2, 0, 1, 0, 0, 1, 0, 2, 0);
+        var counts = new CdcInput.Counts(8, 3, 2, 1, 5, 2);
+        assertEquals(counts, CdcInput.check(root, 2L).get("counts"));
+        var ends = new java.util.ArrayList<String>();
+        assertEquals(counts, CdcInput.stream(root, read(root), 0, (table, bytes) -> {
+            if (table == -1) {
+                var metadata = SinkProto.TransactionMetadata.parseFrom(bytes);
+                if (metadata.getStatus() == SinkProto.TransactionStatus.END) ends.add(metadata.getId());
+            }
+        }));
+        assertEquals(java.util.List.of("1", "2", "3", "4", "5", "6", "7", "8"), ends);
+        assertEquals(new CdcInput.Counts(1, 0, 0, 0, 1, 0),
+                CdcInput.stream(root, read(root), 1, (table, bytes) -> {}));
+        assertThrows(IOException.class, () -> CdcInput.check(root, 1L));
+        assertThrows(IOException.class, () -> CdcInput.check(root, 0L));
+        var out = new java.io.ByteArrayOutputStream();
+        var err = new java.io.ByteArrayOutputStream();
+        assertEquals(err.toString(), 0, org.sibench.cli.Sibench.run(
+                new String[]{"check-cdc-input", root.toString(), "2"}, new java.io.PrintStream(out), new java.io.PrintStream(err)));
+        assertNotEquals(0, org.sibench.cli.Sibench.run(
+                new String[]{"check-cdc-input", root.toString(), "3"}, new java.io.PrintStream(out), new java.io.PrintStream(err)));
+    }
+
+    @Test public void emptyTransactionsCannotReplaceMissingBusinessEventsOrMarkers() throws Exception {
+        // Total transactions alone cannot distinguish an empty transaction from a missing business event.
+        for (int[] kinds : new int[][] {{1, 0, 2}, {1, 1, 1, 2}, {1, 1, 0}, {1, 1, 2, 2}}) {
+            Path root = transactions(2, kinds);
+            assertThrows(IOException.class, () -> CdcInput.check(root));
+        }
+    }
+
+    @Test public void markerMustNotMixWithBusinessRowsOrContainMultipleRows() throws Exception {
+        for (int kind : new int[] {3, 4}) {
+            Path root = transactions(1, 1, kind);
+            var failure = assertThrows(IOException.class, () -> CdcInput.check(root));
+            assertTrue(failure.getMessage(), failure.getMessage().contains("standalone"));
+        }
+    }
+
+    @Test public void transactionClassificationMustMatchFrames() throws Exception {
+        Path root = transactions(1, 1, 0, 2);
+        var document = read(root);
+        document.getAsJsonObject("counts").addProperty("emptyTransactions", 2);
+        document.getAsJsonObject("counts").addProperty("businessTransactions", 0);
+        write(root, document);
+        assertThrows(IOException.class, () -> CdcInput.check(root));
+    }
+
+    @Test public void everyTransactionCounterIsRequired() throws Exception {
+        Path root = transactions(1, 1, 0, 2);
+        var original = read(root);
+        for (String field : original.getAsJsonObject("counts").keySet()) {
+            var document = original.deepCopy();
+            document.getAsJsonObject("counts").remove(field);
+            write(root, document);
+            assertThrows(field, IOException.class, () -> CdcInput.check(root));
+        }
+        var document = original.deepCopy();
+        document.getAsJsonObject("counts").remove("emptyTransactions");
+        document.getAsJsonObject("counts").remove("businessTransactions");
+        write(root, document);
+        assertThrows(IOException.class, () -> CdcInput.check(root));
+    }
+
+    @Test public void completedSourceEventsAreRequiredOnlyForSysbench() throws Exception {
+        Path root = transactions(1, 1, 0, 2);
+        var document = read(root);
+        document.getAsJsonObject("source_evidence").remove("completed_source_events");
+        write(root, document);
+        assertThrows(IOException.class, () -> CdcInput.check(root));
+        document.getAsJsonObject("source_evidence").addProperty("benchmark", "hybench");
+        write(root, document);
+        assertEquals("passed", CdcInput.check(root).get("status"));
+        assertThrows(IOException.class, () -> CdcInput.check(root, 1L));
+        document.getAsJsonObject("source_evidence").addProperty("completed_source_events", 1);
+        write(root, document);
+        assertThrows(IOException.class, () -> CdcInput.check(root));
+    }
+
     @Test public void admissionStopsBeforeBeginAndStillHashesTheUnreadTail() throws Exception {
         Path root = fixture(1, 1), file = root.resolve("cdc/00000000.proto");
         byte[] original = Files.readAllBytes(file);
@@ -28,7 +108,7 @@ public class CdcInputTest {
         var files = new JsonArray(); files.add(entry); document.add("cdc_files", files);
         var frames = new java.util.ArrayList<Integer>();
         int[] admissions = {0};
-        assertEquals(new CdcInput.Counts(1, 1, 1, 0), CdcInput.stream(root, document, 2,
+        assertEquals(new CdcInput.Counts(1, 1, 1, 0, 0, 1), CdcInput.stream(root, document, 2,
                 () -> ++admissions[0] == 1, (table, bytes) -> frames.add(table)));
         assertEquals(java.util.List.of(-1, 1, -1), frames);
         assertEquals(2, admissions[0]);
@@ -40,7 +120,7 @@ public class CdcInputTest {
 
     @Test public void rejectingFirstAdmissionSendsNoPartialTransaction() throws Exception {
         Path root = fixture(1, 1);
-        assertEquals(new CdcInput.Counts(0, 0, 0, 0), CdcInput.stream(root, read(root), 0,
+        assertEquals(new CdcInput.Counts(0, 0, 0, 0, 0, 0), CdcInput.stream(root, read(root), 0,
                 () -> false, (table, bytes) -> fail("No frame should be forwarded")));
     }
 
@@ -76,7 +156,7 @@ public class CdcInputTest {
         Path root = fixture(1, 1);
         CdcInput.check(root);
         var frames = new java.util.ArrayList<Integer>();
-        assertEquals(new CdcInput.Counts(1, 1, 1, 0), CdcInput.stream(root, read(root), 1, (table, bytes) -> frames.add(table)));
+        assertEquals(new CdcInput.Counts(1, 1, 1, 0, 0, 1), CdcInput.stream(root, read(root), 1, (table, bytes) -> frames.add(table)));
         assertEquals(java.util.List.of(-1, 1, -1), frames);
         assertThrows(IOException.class, () -> CdcInput.stream(root, read(root), 2, (table, bytes) -> {}));
         var document = read(root);
@@ -87,7 +167,7 @@ public class CdcInputTest {
     }
 
     @Test public void structurallyWrongFilesAreRejectedEvenWithMatchingHashes() throws Exception {
-        for (int[] wrong : new int[][] {{2, 1}, {1, 2}}) {
+        for (int[] wrong : new int[][] {{2, 1}, {1, 2}, {1, 0}}) {
             Path root = fixture(wrong[0], wrong[1]);
             assertThrows(IOException.class, () -> CdcInput.check(root));
         }
@@ -155,6 +235,55 @@ public class CdcInputTest {
         assertThrows(IOException.class, () -> CdcInput.check(fractional));
     }
 
+    /** Handwritten frames: 0 empty, 1 business, 2 marker, 3 mixed, 4 repeated marker rows. */
+    private Path transactions(long expectedEvents, int... kinds) throws Exception {
+        Path root = fixture(1, 1), file = root.resolve("cdc/00000000.proto");
+        long changes = 0, business = 0, markers = 0, empty = 0, businessTransactions = 0;
+        try (var output = new DataOutputStream(Files.newOutputStream(file))) {
+            for (int i = 0; i < kinds.length; i++) {
+                String id = Integer.toString(i + 1);
+                int kind = kinds[i];
+                String[] tables = switch (kind) {
+                    case 0 -> new String[0];
+                    case 1 -> new String[]{"a"};
+                    case 2 -> new String[]{"sibench_marker"};
+                    case 3 -> new String[]{"a", "sibench_marker"};
+                    case 4 -> new String[]{"sibench_marker", "sibench_marker"};
+                    default -> throw new AssertionError(kind);
+                };
+                if (kind == 0) empty++;
+                if (kind == 1) businessTransactions++;
+                frame(output, -1, SinkProto.TransactionMetadata.newBuilder().setId(id).setStatus(SinkProto.TransactionStatus.BEGIN).build());
+                var tableCounts = new java.util.LinkedHashMap<String, Long>();
+                for (int n = 0; n < tables.length; n++) {
+                    String table = tables[n];
+                    long order = tableCounts.merge(table, 1L, Long::sum);
+                    boolean marker = table.equals("sibench_marker");
+                    changes++;
+                    if (marker) markers++; else business++;
+                    frame(output, marker ? 2 : 1, SinkProto.RowRecord.newBuilder().setOp(SinkProto.OperationType.INSERT)
+                            .setSource(SinkProto.SourceInfo.newBuilder().setDb("postgres").setSchema("public").setTable(table))
+                            .setTransaction(SinkProto.TransactionInfo.newBuilder().setId(id).setTotalOrder(n + 1).setDataCollectionOrder(order))
+                            .setAfter(SinkProto.RowValue.newBuilder().addValues(SinkProto.ColumnValue.newBuilder()
+                                    .setValue(ByteString.copyFrom(new byte[marker ? 8 : 4])))).build());
+                }
+                var end = SinkProto.TransactionMetadata.newBuilder().setId(id).setStatus(SinkProto.TransactionStatus.END)
+                        .setEventCount(tables.length);
+                tableCounts.forEach((table, count) -> end.addDataCollections(SinkProto.DataCollection.newBuilder()
+                        .setDataCollection("public." + table).setEventCount(count)));
+                frame(output, -1, end.build());
+            }
+        }
+        var document = read(root);
+        var files = new JsonArray();
+        var entry = InputFiles.file(root, file); entry.addProperty("transactions", kinds.length); files.add(entry);
+        document.add("cdc_files", files);
+        document.add("counts", new Gson().toJsonTree(new CdcInput.Counts(kinds.length, changes, business, markers, empty, businessTransactions)));
+        document.add("source_evidence", new Gson().toJsonTree(Map.of("benchmark", "sysbench", "completed_source_events", expectedEvents)));
+        write(root, document);
+        return root;
+    }
+
     private Path fixture(int rowOrder, long endCount) throws Exception {
         Path root = temporary.newFolder().toPath();
         Files.createDirectory(root.resolve("baseline")); Files.createDirectory(root.resolve("cdc"));
@@ -178,7 +307,7 @@ public class CdcInputTest {
         var baselines = new JsonObject();var entry = InputFiles.file(root, csv); entry.addProperty("table", "a");entry.addProperty("rows", 1);
         baselines.add("a.csv", entry);document.add("baseline_files", baselines);
         var files = new JsonArray(); var value = InputFiles.file(root, file);value.addProperty("transactions", 1);files.add(value);document.add("cdc_files", files);
-        document.add("counts", new Gson().toJsonTree(new CdcInput.Counts(1, 1, 1, 0)));write(root, document);return root;
+        document.add("counts", new Gson().toJsonTree(new CdcInput.Counts(1, 1, 1, 0, 0, 1)));write(root, document);return root;
     }
 
     private static void frame(DataOutputStream output, int key, com.google.protobuf.MessageLite message) throws IOException {

@@ -15,6 +15,13 @@ final class RequestBudget {
     private Path stop;
     private boolean begun, ended, signalled;
 
+    /** A request-count target without a run-duration limit, for finite Pixels CDC input. */
+    RequestBudget(long target) {
+        if (target < 0) throw new IllegalArgumentException("Invalid request budget");
+        this.target = target;
+        this.timeoutNanos = 0;
+    }
+
     RequestBudget(long target, Duration timeout) {
         if (target < 0 || timeout.isNegative() || timeout.isZero()) throw new IllegalArgumentException("Invalid request budget");
         this.target = target;
@@ -46,7 +53,7 @@ final class RequestBudget {
     boolean enabled() { return target > 0; }
 
     synchronized void checkTime() throws IOException {
-        if (started != 0 && System.nanoTime() - started >= timeoutNanos) throw new IOException("Workload request budget timed out");
+        if (timeoutNanos > 0 && started != 0 && System.nanoTime() - started >= timeoutNanos) throw new IOException("Workload request budget timed out");
     }
 
     synchronized void requireProgress(long previous) throws IOException {

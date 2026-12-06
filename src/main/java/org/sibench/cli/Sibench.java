@@ -35,7 +35,8 @@ public final class Sibench {
         out.println("       java -jar build/sibench/sibench.jar publish-input CONFIG OBJECT_URI INPUT_DIRECTORY");
         out.println("       java -jar build/sibench/sibench.jar fetch-input CONFIG OBJECT_URI MANIFEST_SHA256 OUTPUT_DIRECTORY");
         out.println("       java -jar build/sibench/sibench.jar prepare-cdc [--root PATH] CONFIG [CSV_INPUT_DIRECTORY]");
-        out.println("       java -jar build/sibench/sibench.jar check-cdc-input INPUT_DIRECTORY");
+        out.println("       java -jar build/sibench/sibench.jar recover-cdc CONFIG PREVIOUS_WORKING_DIRECTORY PREVIOUS_INPUT_DIRECTORY");
+        out.println("       java -jar build/sibench/sibench.jar check-cdc-input INPUT_DIRECTORY [SYSBENCH_SOURCE_EVENTS]");
         out.println("       java -jar build/sibench/sibench.jar render-queries CONFIG CSV_INPUT_DIRECTORY OUTPUT_DIRECTORY SEED INSTANCES");
         out.println("       java -jar build/sibench/sibench.jar pixels-experiment CONFIG [CDC_INPUT_DIRECTORY] PIXELS_BASELINE_DIRECTORY OUTPUT_DIRECTORY");
         out.println(
@@ -84,6 +85,7 @@ public final class Sibench {
                             "publish-input",
                             "fetch-input",
                             "prepare-cdc",
+                            "recover-cdc",
                             "check-cdc-input",
                             "render-queries",
                             "pixels-experiment",
@@ -175,6 +177,12 @@ public final class Sibench {
                         org.sibench.capture.CsvInput.check(root.resolve(profiles.get(0)))));
                 return 0;
             }
+            if (args[0].equals("recover-cdc")) {
+                if (profiles.size() != 3) throw new IllegalArgumentException("recover-cdc requires CONFIG PREVIOUS_WORKING_DIRECTORY PREVIOUS_INPUT_DIRECTORY");
+                out.println(new GsonBuilder().setPrettyPrinting().create().toJson(
+                        org.sibench.capture.CdcPreparation.recover(root, Path.of(profiles.get(0)), Path.of(profiles.get(1)), Path.of(profiles.get(2)))));
+                return 0;
+            }
             if (args[0].equals("prepare-cdc")) {
                 if (profiles.size() < 1 || profiles.size() > 2) throw new IllegalArgumentException("prepare-cdc requires CONFIG [CSV_INPUT_DIRECTORY]");
                 out.println(new GsonBuilder().setPrettyPrinting().create().toJson(
@@ -182,9 +190,11 @@ public final class Sibench {
                 return 0;
             }
             if (args[0].equals("check-cdc-input")) {
-                if (profiles.size() != 1) throw new IllegalArgumentException("check-cdc-input requires INPUT_DIRECTORY");
+                if (profiles.size() < 1 || profiles.size() > 2)
+                    throw new IllegalArgumentException("check-cdc-input requires INPUT_DIRECTORY [SYSBENCH_SOURCE_EVENTS]");
                 out.println(new GsonBuilder().setPrettyPrinting().create().toJson(
-                        org.sibench.capture.CdcInput.check(root.resolve(profiles.get(0)))));
+                        org.sibench.capture.CdcInput.check(root.resolve(profiles.get(0)),
+                                profiles.size() == 2 ? Long.valueOf(profiles.get(1)) : null)));
                 return 0;
             }
             if (args[0].equals("trace-paths")) {

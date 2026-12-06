@@ -146,16 +146,16 @@ public class CdcPreparationCheck {
     }
 
     @Test public void realPostgresPublishesPortableCompleteRowChangesWithoutPixels() throws Exception {
-        run(false);
+        run(false, true);
     }
 
     @Test public void terminatedCaptureCannotPublishACompleteInput() throws Exception {
-        run(true);
+        run(true, false);
     }
 
-    static Path prepareInput() throws Exception { return run(false); }
+    static Path prepareInput() throws Exception { return run(false, false); }
 
-    private static Path run(boolean terminate) throws Exception {
+    private static Path run(boolean terminate, boolean filteredCommit) throws Exception {
         Path root = Path.of("").toRealPath();
         String configured = System.getProperty("sibench.pixels.build");
         assertNotNull("Set sibench.pixels.build", configured);
@@ -180,6 +180,9 @@ public class CdcPreparationCheck {
             try (var connection = database.connect("load")) {
                 assertEquals(baseline, Hybench.load(connection, source.source(), data));
                 CdcPreparation.prepareSource(connection, source);
+                if (filteredCommit) try (var statement = connection.createStatement()) {
+                    statement.execute("CREATE TABLE unpublished(id int PRIMARY KEY)");
+                }
             }
             CdcPreparation.createSlot(database, source);
             try (var capture = CdcCapture.start(build, settings, output.resolve("sink"), spec, database.port(), output.resolve("cdc"))) {
@@ -191,6 +194,14 @@ public class CdcPreparationCheck {
                     assertFalse(Files.exists(output.resolve("manifest.json")));
                     assertFalse(Files.exists(output.resolve("cdc/files.json")));
                     return null;
+                }
+                if (filteredCommit) {
+                    try (var connection = database.connect("filtered")) {
+                        connection.setAutoCommit(false);
+                        ids.add(id(connection));
+                        execute(connection, "INSERT INTO unpublished VALUES(1)");
+                        connection.commit();
+                    }
                 }
                 try (var first = database.connect("first"); var second = database.connect("second")) {
                     first.setAutoCommit(false); second.setAutoCommit(false);
@@ -216,12 +227,12 @@ public class CdcPreparationCheck {
                 }
                 ids.add(CdcPreparation.marker(database, capture, 1));
                 capture.finish();counts = capture.counts();
-                assertEquals(new CdcInput.Counts(6, 8, 7, 1), counts);
+                assertEquals(new CdcInput.Counts(filteredCommit ? 7 : 6, 8, 7, 1, filteredCommit ? 1 : 0, 5), counts);
             }
         }
         CdcInput.publish(output, csv, counts, Map.of("build", identity,
                 "benchmark_source", Map.of("commit", source.sourceCommit(), "fingerprints", source.fingerprints())));
-        try (var files = Files.list(output.resolve("cdc"))) { assertEquals(3, files.filter(p -> p.toString().endsWith(".proto")).count()); }
+        try (var files = Files.list(output.resolve("cdc"))) { assertEquals(filteredCommit ? 4 : 3, files.filter(p -> p.toString().endsWith(".proto")).count()); }
         Generation.deleteTree(output.resolve("database/data"));
         var observed = new ArrayList<String>();
         var changes = new ArrayList<String>();

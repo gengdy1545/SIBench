@@ -31,6 +31,10 @@ final class SysbenchInputs {
     }
 
     static CsvInput.Verified export(Path output, Generation.Input input, Connection database) throws Exception {
+        return export(output, input, database, null);
+    }
+
+    static CsvInput.Verified export(Path output, Generation.Input input, Connection database, Path retained) throws Exception {
         Files.createDirectory(output);
         Path data = Files.createDirectory(output.resolve("baseline"));
         var paths = new LinkedHashMap<String, Path>();
@@ -41,8 +45,24 @@ final class SysbenchInputs {
         database.setAutoCommit(false);
         for (var table : input.source().tables()) {
             Path file = data.resolve(table.name() + ".csv");
-            try (var stream = Files.newOutputStream(file, StandardOpenOption.CREATE_NEW)) {
-                counts.put(table.name(), copy.copyOut("COPY " + table.name() + " (id,k,c,pad) TO STDOUT WITH (FORMAT CSV)", stream));
+            Path previous = retained == null ? null : retained.resolve(file.getFileName());
+            boolean reused = false;
+            if (previous != null && Files.exists(previous)) {
+                var verified = compareRetained(database, table.name(), previous);
+                require(verified.rows() == input.baselineRows().get(table.name()), "Retained database row count differs: " + table.name());
+                // Record provenance before relocating a complete payload. Truncated originals stay intact.
+                CdcRecovery.write(output.resolve(table.name() + "-recovery.json"), Map.of("source", previous.toString(),
+                        "destination", file.toString(), "rows", verified.rows(), "complete", verified.complete(), "sha256", verified.sha256()));
+                if (verified.complete()) {
+                    Files.move(previous, file);
+                    counts.put(table.name(), verified.rows());
+                    reused = true;
+                }
+            }
+            if (!reused) {
+                try (var stream = Files.newOutputStream(file, StandardOpenOption.CREATE_NEW)) {
+                    counts.put(table.name(), copy.copyOut(copySql(table.name()), stream));
+                }
             }
             paths.put(table.name(), file);
         }
@@ -58,6 +78,34 @@ final class SysbenchInputs {
         Files.writeString(output.resolve("manifest.json"), new GsonBuilder().setPrettyPrinting().create().toJson(document),
                 StandardOpenOption.CREATE_NEW);
         return CsvInput.bind(output);
+    }
+
+    record Retained(long rows, boolean complete, String sha256) {}
+
+    /** Compare every retained byte to a new COPY from the same source snapshot; size alone proves nothing. */
+    static Retained compareRetained(Connection database, String table, Path file) throws Exception {
+        var digest = java.security.MessageDigest.getInstance("SHA-256");
+        try (var original = new java.io.BufferedInputStream(Files.newInputStream(file), 1024 * 1024)) {
+            long[] bytes = {0, 0};
+            var compare = new java.io.OutputStream() {
+                @Override public void write(int value) throws IOException { write(new byte[]{(byte) value}, 0, 1); }
+                @Override public void write(byte[] value, int offset, int length) throws IOException {
+                    byte[] previous = original.readNBytes(length);
+                    for (int i = 0; i < previous.length; i++)
+                        if (previous[i] != value[offset + i]) throw new IOException("Retained CSV differs from source: " + file);
+                    bytes[0] += length; bytes[1] += previous.length;
+                    digest.update(value, offset, length);
+                }
+            };
+            long rows = database.unwrap(PGConnection.class).getCopyAPI().copyOut(copySql(table), compare);
+            require(original.read() == -1, "Retained CSV has trailing bytes: " + file);
+            return new Retained(rows, bytes[0] == bytes[1], java.util.HexFormat.of().formatHex(digest.digest()));
+        }
+    }
+
+    private static String copySql(String table) {
+        require(table.matches("sbtest[1-9][0-9]*"), "Invalid Sysbench table name");
+        return "COPY " + table + " (id,k,c,pad) TO STDOUT WITH (FORMAT CSV)";
     }
 
     static JsonObject manifest(Path output, Generation.Input input, Map<String, String> hashes) throws IOException {

@@ -67,6 +67,7 @@ pixels_experiment:
   workload_requests: 0 # Stop admitting CDC transactions at this exported-request target; zero consumes all.
   minimum_workload_requests: 100000000 # Complete CDC export; HyBench retains both TP and XP.
   max_in_flight_transactions: 64 # Bound admitted, not-yet-exported CDC transactions when the budget is enabled.
+  # Per target operation/barrier/drain, not a deadline for applying the whole CDC input.
   timeout_seconds: 172800
   queries:
     enabled: false

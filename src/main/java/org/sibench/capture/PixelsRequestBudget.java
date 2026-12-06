@@ -1,7 +1,6 @@
 package org.sibench.capture;
 
 import java.io.IOException;
-import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -13,11 +12,11 @@ final class PixelsRequestBudget {
     private final RequestBudget requests;
     private long admitted, completed, peakInFlight;
 
-    PixelsRequestBudget(long target, long maximumInFlight, Duration timeout) {
+    PixelsRequestBudget(long target, long maximumInFlight) {
         if (target <= 0 || maximumInFlight <= 0) throw new IllegalArgumentException("Invalid Pixels request budget");
         this.target = target;
         this.maximumInFlight = maximumInFlight;
-        requests = new RequestBudget(target, timeout);
+        requests = new RequestBudget(target);
     }
 
     RequestBudget requests() { return requests; }
@@ -25,7 +24,6 @@ final class PixelsRequestBudget {
     void begin() throws IOException { requests.begin(null); }
 
     synchronized Admission admit() throws IOException {
-        requests.checkTime();
         if (requests.reached()) return Admission.STOP;
         if (admitted - completed == maximumInFlight) return Admission.WAIT;
         admitted = Math.addExact(admitted, 1);

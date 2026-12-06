@@ -6,7 +6,6 @@ import static org.sibench.capture.PixelsRequestBudget.Admission.*;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
-import java.time.Duration;
 import java.util.Map;
 import org.junit.Rule;
 import org.junit.Test;
@@ -32,7 +31,7 @@ public class PixelsRequestBudgetTest {
     }
 
     @Test public void countsExportedRequestsAfterCoalescingAndWaitsForTheCompletePrefix() throws Exception {
-        var budget = new PixelsRequestBudget(3, 2, Duration.ofSeconds(10));
+        var budget = new PixelsRequestBudget(3, 2);
         Path path = temporary.newFolder().toPath().resolve("trace");
         try (var trace = trace(path, budget)) {
             assertEquals(0L, budget.report().get("effective_requests")); // Baseline is excluded.
@@ -73,7 +72,7 @@ public class PixelsRequestBudgetTest {
     }
 
     @Test public void reachingTargetDoesNotDiscardAlreadyAdmittedTransactions() throws Exception {
-        var budget = new PixelsRequestBudget(1, 2, Duration.ofSeconds(10));
+        var budget = new PixelsRequestBudget(1, 2);
         try (var trace = trace(temporary.newFolder().toPath().resolve("trace"), budget)) {
             for (long tx : new long[] {10, 11}) {
                 assertEquals(ACCEPT, budget.admit());
@@ -92,8 +91,8 @@ public class PixelsRequestBudgetTest {
         }
     }
 
-    @Test public void exhaustedInputIsNotASuccessfulBudgetAndTimeoutStopsAdmission() throws Exception {
-        var budget = new PixelsRequestBudget(3, 1, Duration.ofSeconds(10));
+    @Test public void exhaustedInputIsNotASuccessfulBudget() throws Exception {
+        var budget = new PixelsRequestBudget(3, 1);
         try (var trace = trace(temporary.newFolder().toPath().resolve("trace"), budget)) {
             assertEquals(ACCEPT, budget.admit());
             trace.begin(10);
@@ -103,8 +102,6 @@ public class PixelsRequestBudgetTest {
             assertEquals(1L, budget.report().get("shortfall_requests"));
             assertTrue(assertThrows(IOException.class, budget::finish).getMessage().contains("2 / 3"));
         }
-        var expired = new PixelsRequestBudget(1, 1, Duration.ofNanos(1));
-        expired.begin();
-        assertTrue(assertThrows(IOException.class, expired::admit).getMessage().contains("timed out"));
     }
+
 }

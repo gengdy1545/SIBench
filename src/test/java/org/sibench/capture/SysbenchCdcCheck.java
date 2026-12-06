@@ -90,7 +90,9 @@ public class SysbenchCdcCheck {
         assertEquals("sysbench", CsvInput.benchmark(csv.manifest()));
         assertEquals(500, csv.manifest().getAsJsonObject("baseline_rows").get("sbtest1").getAsInt());
         var cdc = CdcInput.open(input);
-        assertEquals(101, cdc.counts().transactions());
+        assertEquals(100, cdc.counts().businessTransactions());
+        assertEquals(101 + cdc.counts().emptyTransactions(), cdc.counts().transactions());
+        assertEquals("passed", CdcInput.check(input, 100L).get("status"));
         assertEquals(1, cdc.counts().markers());
         assertFalse(Files.exists(input.resolve("database/data")));
         var operations = new java.util.ArrayList<SinkProto.RowRecord>();

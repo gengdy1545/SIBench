@@ -45,7 +45,7 @@ public final class PixelsExperiment {
         boolean tracing = bool(experiment, "trace");
         var timeout = Duration.ofSeconds(positive(experiment, "timeout_seconds"));
         var budget = integer(experiment, "workload_requests") == 0 ? null : new PixelsRequestBudget(
-                integer(experiment, "workload_requests"), positive(experiment, "max_in_flight_transactions"), timeout);
+                integer(experiment, "workload_requests"), positive(experiment, "max_in_flight_transactions"));
         Path sqlDirectory = root.resolve(string(object(experiment, "queries"), "directory"));
         List<Path> sql = List.of();
         if (bool(object(experiment, "queries"), "enabled")) {
@@ -116,7 +116,7 @@ public final class PixelsExperiment {
             Future<?> queryRun = null;
             if (bool(queries, "enabled") && string(queries, "timing").equals("during"))
                 queryRun = workers.submit(() -> { query(queryFiles, queries, trino, runOutput, answers); return null; });
-            CdcInput.Counts selected = new CdcInput.Counts(0, 0, 0, 0);
+            CdcInput.Counts selected = new CdcInput.Counts(0, 0, 0, 0, 0, 0);
             long updateStart = System.nanoTime();
             if (budget != null) budget.begin();
             if (bool(experiment, "updates")) {
@@ -126,11 +126,11 @@ public final class PixelsExperiment {
                         sink.finish(counts, timeout);
                         return counts;
                     });
-                    selected = await(update, queryRun, timeout);
+                    selected = await(update, queryRun);
                 }
             }
             timings.put("apply_and_drain_seconds", seconds(updateStart));
-            if (queryRun != null) await(queryRun, timeout);
+            if (queryRun != null) await(queryRun, null);
             if (bool(queries, "enabled") && string(queries, "timing").equals("after"))
                 query(queryFiles, queries, trino, output, answers);
             if (capture != null) {
@@ -247,18 +247,12 @@ public final class PixelsExperiment {
         }
     }
 
-    private static <T> T await(Future<T> task, Duration timeout) throws Exception {
-        return await(task, null, timeout);
-    }
-
-    static <T> T await(Future<T> task, Future<?> query, Duration timeout) throws Exception {
-        long deadline = System.nanoTime() + timeout.toNanos();
+    /** Wait for finite input completion while propagating companion failures and cancellation. */
+    static <T> T await(Future<T> task, Future<?> query) throws Exception {
         try {
             while (true) {
                 if (query != null && query.isDone()) query.get();
-                long remaining = deadline - System.nanoTime();
-                if (remaining <= 0) throw new TimeoutException("Pixels experiment task timed out");
-                try { return task.get(query == null ? remaining : Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(100)), TimeUnit.NANOSECONDS); }
+                try { return task.get(100, TimeUnit.MILLISECONDS); }
                 catch (TimeoutException pending) { /* Check the companion query before waiting again. */ }
             }
         }

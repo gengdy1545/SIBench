@@ -26,17 +26,27 @@ public final class PostgresDatabase implements AutoCloseable {
 
     /** Settings come from the engine configuration; the endpoint stays generator-owned. Without a socket nothing is captured. */
     public static PostgresDatabase create(Path runtime,Path root,Path captureSocket,Map<String,String> settings)throws IOException,InterruptedException {
-        return new PostgresDatabase(runtime.toRealPath(),root.toAbsolutePath().normalize(),captureSocket,settings);
+        return new PostgresDatabase(runtime.toRealPath(),root.toAbsolutePath().normalize(),captureSocket,settings,false);
     }
 
-    private PostgresDatabase(Path runtime,Path root,Path captureSocket,Map<String,String> settings)throws IOException,InterruptedException {
+    /** Reopen only a stopped cluster whose ownership and source identity the capture recovery verified. */
+    public static PostgresDatabase reopen(Path runtime,Path root,Map<String,String> settings)throws IOException,InterruptedException {
+        return new PostgresDatabase(runtime.toRealPath(),root.toRealPath(),null,settings,true);
+    }
+
+    private PostgresDatabase(Path runtime,Path root,Path captureSocket,Map<String,String> settings,boolean retained)throws IOException,InterruptedException {
         this.runtime=runtime;this.root=root;this.data=root.resolve("data");
-        if(Files.exists(root))throw new IOException("PostgreSQL output already exists: "+root);
-        Files.createDirectories(root.getParent());Files.createDirectory(root);
+        if(retained) {
+            if(!Files.isRegularFile(data.resolve("PG_VERSION")) || Files.exists(data.resolve("postmaster.pid")))
+                throw new IOException("Recovery requires a stopped retained PostgreSQL cluster: "+root);
+        } else {
+            if(Files.exists(root))throw new IOException("PostgreSQL output already exists: "+root);
+            Files.createDirectories(root.getParent());Files.createDirectory(root);
+        }
         socket=Files.createTempDirectory("sibench-pg-");
         try(var reserved=new ServerSocket(0,1,InetAddress.getLoopbackAddress())) {port=reserved.getLocalPort();}
         try {
-            command("initdb",List.of("-D",data.toString(),"--no-locale","--encoding=UTF8","--auth-local=trust",
+            if(!retained) command("initdb",List.of("-D",data.toString(),"--no-locale","--encoding=UTF8","--auth-local=trust",
                     "--auth-host=reject","--username=sibench"),Map.of(),60);
             // Only the private loopback port accepts the dedicated local benchmark role.
             Files.writeString(data.resolve("pg_hba.conf"),"local all sibench trust\nhost all sibench 127.0.0.1/32 trust\n"

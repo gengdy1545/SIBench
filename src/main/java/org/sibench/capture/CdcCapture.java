@@ -25,7 +25,7 @@ final class CdcCapture implements AutoCloseable {
     private final Thread reader;
     private IOException failure;
     private boolean ended, finished;
-    private long transactions, changes, markerChanges;
+    private long transactions, changes, markerChanges, emptyTransactions;
 
     static CdcCapture start(Path build, Map<String, Object> settings, Path root, Path schema, int port,
             Path output) throws Exception {
@@ -51,6 +51,7 @@ final class CdcCapture implements AutoCloseable {
                         if (count < 0) throw new IOException("Negative CDC change count");
                         transactions = Math.addExact(transactions, 1);
                         changes = Math.addExact(changes, count);
+                        if (count == 0) emptyTransactions++;
                         if (markers.contains(fields[1])) {
                             if (count != 1 || !completed.add(fields[1])) throw new IOException("Invalid or repeated CDC marker");
                             markerChanges++;
@@ -94,7 +95,8 @@ final class CdcCapture implements AutoCloseable {
     }
 
     synchronized CdcInput.Counts counts() {
-        return new CdcInput.Counts(transactions, changes, changes - markerChanges, markerChanges);
+        return new CdcInput.Counts(transactions, changes, changes - markerChanges, markerChanges,
+                emptyTransactions, transactions - markerChanges - emptyTransactions);
     }
 
     void finish() throws Exception {

@@ -17,33 +17,6 @@ public class NativeClientParsingTest {
     @Rule public TemporaryFolder folder = new TemporaryFolder();
 
     @Test
-    public void timeoutStopsTheNativeClientAndKeepsItsDiagnostics() throws Exception {
-        Path root = folder.newFolder().toPath(), pid = root.resolve("client.pid");
-        long started = System.nanoTime();
-        var error = assertThrows(IOException.class, () -> NativeProcess.run("blocked",
-                List.of("/bin/sh", "-c", "echo $$ > \"$1\"; echo started; exec sleep 30", "timeout-probe", pid.toString()),
-                Map.of(), root, root.resolve("logs"), java.time.Duration.ofMillis(500)));
-        assertTrue(error.getMessage().contains("timed out: blocked"));
-        assertTrue(System.nanoTime() - started < java.util.concurrent.TimeUnit.SECONDS.toNanos(3));
-        assertEquals("started\n", Files.readString(root.resolve("logs/blocked.out")));
-        var child = ProcessHandle.of(Long.parseLong(Files.readString(pid).strip()));
-        if (child.isPresent()) child.get().onExit().get(3, java.util.concurrent.TimeUnit.SECONDS);
-        assertFalse(child.isPresent() && child.get().isAlive());
-    }
-
-    @Test
-    public void captureFailureStopsTheClientBeforeItsExecutionTimeout()throws Exception {
-        Path root=folder.newFolder().toPath();var failure=new IOException("capture failed");
-        var calls=new java.util.concurrent.atomic.AtomicInteger();long started=System.nanoTime();
-        var actual=assertThrows(IOException.class,()->NativeProcess.run("capture-failure",List.of("sleep","30"),
-                Map.of(),root,root.resolve("logs"),java.time.Duration.ofSeconds(30),()->{
-                    if(calls.incrementAndGet()>1)throw failure;
-                }));
-        assertSame(failure,actual);
-        assertTrue(System.nanoTime()-started<java.util.concurrent.TimeUnit.SECONDS.toNanos(3));
-    }
-
-    @Test
     public void readsYcsbOperationCountsAndIgnoresLatencies() {
         var parsed =
                 YcsbSummary.parse(

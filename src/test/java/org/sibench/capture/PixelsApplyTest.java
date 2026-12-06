@@ -27,7 +27,7 @@ public class PixelsApplyTest {
     }
 
     private void run(boolean fail) throws Exception {
-        var budget = new PixelsRequestBudget(3, 1, Duration.ofSeconds(10));
+        var budget = new PixelsRequestBudget(3, 1);
         var source = SourceSchema.of("sysbench", Path.of("benchmark/sysbench"), Map.of("tables", 1L));
         try (var trace = new PixelsTrace(temporary.newFolder().toPath().resolve("trace"), source, budget);
              var listener = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
@@ -49,7 +49,7 @@ public class PixelsApplyTest {
                     assertTrue(apply.admit());
                     apply.frame(7, ByteBuffer.allocate(8).putLong(11).array());
                     assertFalse(apply.admit());
-                    apply.finish(new CdcInput.Counts(2, 2, 2, 0), Duration.ofSeconds(5));
+                    apply.finish(new CdcInput.Counts(2, 2, 2, 0, 0, 2), Duration.ofSeconds(5));
                     capture.synced(trace::finish, Duration.ofSeconds(5));
                     budget.finish();
                     assertEquals(4L, budget.report().get("effective_requests"));

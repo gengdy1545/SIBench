@@ -46,7 +46,7 @@ FAKE_JAVA = textwrap.dedent('''\
         sys.exit(7)
     if mode == 'orphan':
         sys.exit(0)
-    # A timed-out publisher may handle TERM and exit zero; it still did not finish publication.
+    # A publisher may handle TERM; group cleanup must still stop its descendants.
     if name == 'publish':
         signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
     time.sleep(60)
@@ -66,8 +66,7 @@ class CaptureSupervisorTest(unittest.TestCase):
             java.write_text('#!' + sys.executable + '\n' + FAKE_JAVA)
             java.chmod(0o755)
             budget = {'benchmark': 'sysbench', 'controller_heap': '1g', 'cpu_affinity_count': 1,
-                      'working_directory': 'results/capture/source', 'total_timeout_seconds': 10,
-                      'stage_timeouts_seconds': {'cdc': 5, 'publish-csv': 0.3}, 'poll_seconds': 0.02,
+                      'working_directory': 'results/capture/source', 'poll_seconds': 0.02,
                       'minimum_free_disk_bytes': 0, 'maximum_process_rss_bytes': 1 << 40}
             budget.update(overrides)
             (directory / 'budget.json').write_text(json.dumps(budget))
@@ -117,10 +116,8 @@ class CaptureSupervisorTest(unittest.TestCase):
         for mode, trigger, error in [('wait', 'signal', 'stop signal'),
                                      ('failure', None, 'exit 7'),
                                      ('orphan', None, 'live descendants'),
-                                     ('wait', 'deadline', 'stage deadline'),
                                      ('graceful', 'signal', 'stop signal')]:
-            with self.subTest(mode=mode, trigger=trigger), self.fixture(
-                    stage_timeouts_seconds={'cdc': 0.4 if trigger == 'deadline' else 5}) as (directory, work, fake_bin):
+            with self.subTest(mode=mode, trigger=trigger), self.fixture() as (directory, work, fake_bin):
                 with self.launch(directory, fake_bin, mode) as process:
                     children = self.wait_children(work)
                     if trigger == 'signal':
@@ -150,19 +147,20 @@ class CaptureSupervisorTest(unittest.TestCase):
                 self.assertEqual({}, status['active'])
                 self.assertFalse((directory / 'stages/check-csv').exists())
 
-    def test_publication_deadline_cleans_only_its_group_even_when_the_leader_exits_zero(self):
+    def test_publication_failure_cleans_only_its_group(self):
         with self.fixture() as (directory, work, fake_bin), patch.object(Supervisor, 'STOP_GRACE_SECONDS', 0.2):
             supervisor = Supervisor(directory)
             supervisor.java = [str(fake_bin / 'java')]
             try:
-                supervisor.start('publish-csv', ['publish'])
+                with patch.dict(os.environ, CAPTURE_TEST_MODE='failure'):
+                    supervisor.start('publish-csv', ['publish'])
                 publisher = self.wait_children(work, 'publish')
                 supervisor.start('cdc', ['foreground'])
                 foreground = self.wait_children(work, 'foreground')
                 supervisor.wait('publish-csv')
                 result = supervisor.completed['publish-csv']
-                self.assertEqual(0, result['returncode'])
-                self.assertIn('Publication deadline', result['stop_reason'])
+                self.assertEqual(7, result['returncode'])
+                self.assertEqual('Stage exited with live descendants', result['stop_reason'])
                 self.assertTrue(result['group_stopped'])
                 self.assert_stopped(publisher)
                 self.assertIsNone(supervisor.active['cdc']['process'].poll())
@@ -170,6 +168,29 @@ class CaptureSupervisorTest(unittest.TestCase):
             finally:
                 self.assertEqual([], supervisor.halt())
             self.assert_stopped(foreground)
+
+    def test_elapsed_time_does_not_stop_a_live_stage_but_resource_and_signal_guards_still_do(self):
+        with self.fixture() as (directory, work, fake_bin), patch.object(Supervisor, 'STOP_GRACE_SECONDS', 0.2):
+            supervisor = Supervisor(directory)
+            supervisor.java = [str(fake_bin / 'java')]
+            try:
+                supervisor.start('cdc', ['foreground'])
+                children = self.wait_children(work, 'foreground')
+                # Advancing the controller clock by a year must not cancel healthy finite work.
+                future = time.monotonic() + 365 * 86400
+                with patch('time.monotonic', return_value=future):
+                    supervisor.tick()
+                self.assertIsNone(supervisor.active['cdc']['process'].poll())
+                supervisor.budget['maximum_process_rss_bytes'] = 1
+                with self.assertRaisesRegex(RuntimeError, 'RSS exceeds'):
+                    supervisor.tick()
+                supervisor.budget['maximum_process_rss_bytes'] = 1 << 40
+                supervisor.stop_signal(signal.SIGTERM, None)
+                with self.assertRaisesRegex(RuntimeError, 'stop signal'):
+                    supervisor.tick()
+            finally:
+                self.assertEqual([], supervisor.halt())
+            self.assert_stopped(children)
 
     def test_detached_postgres_uses_its_runtime_and_existing_sources_are_not_adopted(self):
         with self.fixture() as (directory, work, fake_bin):
@@ -226,14 +247,13 @@ class CaptureSupervisorTest(unittest.TestCase):
     def test_pipeline_records_publication_outcome_and_preserves_existing_evidence(self):
         stages = ['cdc', 'check-csv', 'check-cdc', 'baseline', 'check-baseline', 'trace', 'check-replay',
                   'publish-csv', 'publish-cdc', 'publish-baseline', 'publish-trace']
-        for timeout in (False, True):
-            with self.subTest(publication_timeout=timeout), self.fixture(
+        for failed in (False, True):
+            with self.subTest(publication_failure=failed), self.fixture(
                     initial_rows=1, source_events=1, workload_requests=2, selection='sysbench',
-                    cos_uri='s3://test/inputs', cos_trace='s3://test/trace',
-                    stage_timeouts_seconds={stage: 0.3 if timeout and stage == 'publish-trace' else 5
-                                            for stage in stages}) as (directory, work, fake_bin):
+                    cos_uri='s3://test/inputs', cos_trace='s3://test/trace') as (directory, work, fake_bin):
                 supervisor = Supervisor(directory)
-                counts = dict(transactions=2, changes=2, businessChanges=1, markers=1)
+                counts = dict(transactions=7, changes=2, businessChanges=1, markers=1,
+                              emptyTransactions=5, businessTransactions=1)
                 artifacts = {
                     supervisor.cdc + '/manifest.json': dict(baseline_rows={'sbtest1': 1}, counts=counts,
                         source_evidence={'workloads': ['oltp_read_write_no_selects']}),
@@ -246,10 +266,11 @@ class CaptureSupervisorTest(unittest.TestCase):
                 # Presealed CLI outputs isolate orchestration from Java's artifact validation.
                 cli = textwrap.dedent('''\
                     import json, signal, sys, time
-                    if sys.argv[1] == 'publish-input' and sys.argv[-1].endswith('/trace'):
-                        signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
-                        time.sleep(''' + ('60' if timeout else '0') + ''')
-                    print(json.dumps({'status': 'passed'}))
+                    if sys.argv[1] == 'check-cdc-input':
+                        assert len(sys.argv) == 4 and sys.argv[3] == '1', sys.argv
+                    if sys.argv[1] == 'publish-input' and sys.argv[-1].endswith('/trace') and ''' + repr(failed) + ''':
+                        sys.exit(7)
+                    print(json.dumps({'status': 'passed', 'counts': ''' + repr(counts) + '''}))
                 ''')
                 supervisor.java = [sys.executable, '-c', cli]
                 try:
@@ -260,16 +281,47 @@ class CaptureSupervisorTest(unittest.TestCase):
                 status_file = directory / 'status.json'
                 previous = status_file.read_bytes()
                 status = json.loads(previous)
-                self.assertEqual('trace_complete_backup_failed' if timeout else 'complete', status['status'])
+                self.assertEqual('trace_complete_backup_failed' if failed else 'complete', status['status'])
                 self.assertEqual({}, status['active'])
                 self.assertEqual(set(stages), set(status['completed']))
                 self.assertEqual('passed', json.loads((directory / 'trace-acceptance.json').read_text())['status'])
                 publication = json.loads((directory / 'publication.json').read_text())
-                self.assertEqual(['publish-trace'] if timeout else [], publication['failures'])
-                self.assertEqual(3 if timeout else 4, len(publication['receipts']))
+                self.assertEqual(['publish-trace'] if failed else [], publication['failures'])
+                self.assertEqual(3 if failed else 4, len(publication['receipts']))
                 with self.assertRaises(FileExistsError):
                     Supervisor(directory)
                 self.assertEqual(previous, status_file.read_bytes())
+
+    def test_reuse_keeps_validation_and_never_prepares_source_or_baseline(self):
+        with self.fixture(reuse_cdc=True, reuse_baseline=True, source_events=1) as (directory, work, fake_bin):
+            supervisor = Supervisor(directory)
+            calls = []
+            def execute(name, arguments):
+                calls.append((name, arguments))
+                if name == 'check-cdc':
+                    raise RuntimeError('invalid retained CDC')
+            with patch('os.sched_setaffinity'), patch.object(supervisor, 'execute', side_effect=execute):
+                with self.assertRaisesRegex(RuntimeError, 'invalid retained CDC'):
+                    supervisor.run()
+            self.assertEqual(['check-csv', 'check-cdc'], [name for name, _ in calls])
+            self.assertEqual('check-cdc-input', calls[-1][1][0])
+            self.assertEqual('1', calls[-1][1][-1])
+            self.assertFalse(supervisor.source_started)
+        with self.fixture(reuse_baseline=True) as (directory, work, fake_bin):
+            with self.assertRaisesRegex(ValueError, 'sealed CDC'):
+                Supervisor(directory)
+
+    def test_source_recovery_is_an_explicit_owned_stage(self):
+        with self.fixture(recover_source={'working_directory': '/old/work', 'input_directory': '/old/input'}) as (directory, work, fake_bin):
+            supervisor = Supervisor(directory)
+            calls = []
+            def execute(name, arguments):
+                calls.append((name, arguments))
+                raise RuntimeError('invalid recovery source')
+            with patch('os.sched_setaffinity'), patch.object(supervisor, 'execute', side_effect=execute):
+                with self.assertRaisesRegex(RuntimeError, 'invalid recovery source'):
+                    supervisor.run()
+            self.assertEqual([('cdc', ['recover-cdc', supervisor.config, '/old/work', '/old/input'])], calls)
 
 
 if __name__ == '__main__':

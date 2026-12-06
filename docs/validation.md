@@ -231,17 +231,36 @@ replay and refusal to publish when the source input is too short. Ordinary unit 
 projection/coalescing counts, marker exclusion, ordered completion, pipe back pressure and
 sink-failure propagation without COS.
 
-`PixelsHostTest` sends configured long experiment timeouts through the real host protocol without
-starting services, and rejects a request above the limit. `PixelsExperimentConfigTest` covers invalid
-configuration values and the separate Trino bound. Run supervisor checks with
-`python3 -m unittest discover -s src/test/python -p test_capture_pixels.py`. They use isolated process
-groups to check early leader exit, signal handling, deadlines, publication isolation and source
-cleanup ownership; they do not run a capture or contact object storage.
+### Capture checks
 
-For the Sysbench source integration, run `mvn -Dtest=SysbenchCdcCheck
--Dsibench.pixels.build=build/services/pixels -Dsibench.sysbench.build=build/benchmarks/sysbench
-test`. It checks a 1,000-row baseline and 100 source transactions, zero client SELECTs, committed
-DELETE/reinsert identities, and an independently synchronized PostgreSQL case where concurrent
-replacement makes an UPDATE affect zero rows. It needs the built source PostgreSQL and Sysbench
-client, but no Pixels service or COS credentials. Final index correctness and full-scale acceptance
-require the separate Pixels and index replay workflows.
+These checks isolate source correctness and orchestration from deployed Pixels and Index Service
+acceptance. Use the required build properties with `mvn -Dtest=CLASS test`.
+
+| Check | Coverage | Prerequisites |
+| --- | --- | --- |
+| `CdcInputTest` | Transaction order and complete prefixes; required counters and source-event evidence; rejects missing business events replaced by empty transactions, mixed/repeated markers, false row counts and corrupt inputs | Root Maven prerequisites |
+| `CdcPreparationCheck#realPostgresPublishesPortableCompleteRowChangesWithoutPixels` | Real PostgreSQL/sink capture, independently observed commits and an unpublished-table commit retained as an empty transaction in source order | `sibench.pixels.build` |
+| `SysbenchCdcCheck` | 1,000-row baseline, 100 source transactions, zero client SELECTs, committed DELETE/reinsert identities and concurrent replacement causing a zero-row UPDATE | `sibench.pixels.build`, `sibench.sysbench.build` |
+| `NativeProcessTest`, `PixelsExperimentTest` | Finite source/application completion, failure propagation and cancellation; configured native-client timeout still enforced | Root Maven prerequisites |
+| `PixelsHostTest`, `PixelsExperimentConfigTest` | Per-operation host timeout, protocol limit rejection and separate Trino bound | Root Maven prerequisites |
+
+For example, the Sysbench source integration requires its built client and the Pixels build's source
+PostgreSQL, but no Pixels service or COS credentials:
+
+```bash
+mvn -Dtest=SysbenchCdcCheck -Dsibench.pixels.build=build/services/pixels \
+  -Dsibench.sysbench.build=build/benchmarks/sysbench test
+```
+
+Run the supervisor checks with:
+
+```bash
+python3 -m unittest discover -s src/test/python -p test_capture_pixels.py
+```
+
+They use isolated process groups to verify early leader exit, signal handling, resource guards,
+publication isolation and source cleanup ownership. Advancing the controller clock must not stop
+an active stage. These checks do not run a capture or contact object storage. Java owns CDC
+classification and source-event validation; Python tests verify command dispatch and acceptance
+receipt handling. Final index correctness and full-scale acceptance require the separate Pixels and
+index replay workflows.

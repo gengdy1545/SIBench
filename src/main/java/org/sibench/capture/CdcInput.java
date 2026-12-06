@@ -25,7 +25,8 @@ public final class CdcInput {
     static final int MAX_FRAME = 16 << 20;
     private CdcInput() {}
 
-    record Counts(long transactions, long changes, long businessChanges, long markers) {}
+    record Counts(long transactions, long changes, long businessChanges, long markers,
+            long emptyTransactions, long businessTransactions) {}
     record Verified(Path directory, JsonObject manifest, Counts counts, String manifestSha256) {}
 
     interface Frame { void accept(int table, byte[] bytes) throws Exception; }
@@ -38,7 +39,8 @@ public final class CdcInput {
 
     /** Admission is checked only before BEGIN; a stop still verifies the rest of the consumed file. */
     static Counts stream(Path directory, JsonObject document, long maximum, Admission admission, Frame target) throws Exception {
-        long transactions = 0, changes = 0, business = 0, markers = 0;
+        long transactions = 0, changes = 0, business = 0, markers = 0, empty = 0, businessTransactions = 0;
+        long transactionRows = 0, transactionMarkers = 0;
         boolean stopped = false;
         for (var item : document.getAsJsonArray("cdc_files")) {
             if (stopped || maximum > 0 && transactions == maximum) break;
@@ -63,11 +65,20 @@ public final class CdcInput {
                         }
                         target.accept(table, bytes);
                         if (table == -1) {
-                            if (SinkProto.TransactionMetadata.parseFrom(bytes).getStatus() == SinkProto.TransactionStatus.END)
+                            if (SinkProto.TransactionMetadata.parseFrom(bytes).getStatus() == SinkProto.TransactionStatus.END) {
                                 transactions++;
+                                if (transactionRows == 0) empty++;
+                                else if (transactionMarkers == 0) businessTransactions++;
+                                else require(transactionMarkers == 1 && transactionRows == 1, "CDC marker must be a standalone single-row transaction");
+                                transactionRows = transactionMarkers = 0;
+                            }
                         } else {
                             changes++;
-                            if (SinkProto.RowRecord.parseFrom(bytes).getSource().getTable().equals("sibench_marker")) markers++;
+                            transactionRows++;
+                            if (SinkProto.RowRecord.parseFrom(bytes).getSource().getTable().equals("sibench_marker")) {
+                                markers++;
+                                transactionMarkers++;
+                            }
                             else business++;
                         }
                     }
@@ -78,7 +89,7 @@ public final class CdcInput {
                     "CDC file changed during replay");
         }
         require(stopped || maximum == 0 || transactions == maximum, "Requested transaction prefix exceeds CDC input");
-        return new Counts(transactions, changes, business, markers);
+        return new Counts(transactions, changes, business, markers, empty, businessTransactions);
     }
 
     /**
@@ -143,8 +154,26 @@ public final class CdcInput {
     }
 
     public static Map<String, Object> check(Path directory) throws IOException {
+        return check(directory, null);
+    }
+
+    /** Optional source-event budget applies only to the supported Sysbench transactional write workload. */
+    public static Map<String, Object> check(Path directory, Long sourceEvents) throws IOException {
         var verified = open(directory);
+        if (sourceEvents != null) {
+            require(verified.manifest().has("source_evidence")
+                    && verified.manifest().getAsJsonObject("source_evidence").has("benchmark")
+                    && "sysbench".equals(verified.manifest().getAsJsonObject("source_evidence").get("benchmark").getAsString()),
+                    "Source-event validation requires a Sysbench CDC input");
+            requireSysbenchEvents(verified.counts(), sourceEvents);
+        }
         return Map.of("status", "passed", "counts", verified.counts(), "manifest_sha256", verified.manifestSha256());
+    }
+
+    static void requireSysbenchEvents(Counts counts, long events) throws IOException {
+        require(events > 0, "Sysbench source events must be positive");
+        require(counts.markers() == 1 && counts.businessTransactions() == events,
+                "Sysbench captured business transactions differ from completed source events: expected=" + events + ", actual=" + counts);
     }
 
     static Verified open(Path directory) throws IOException { return open(directory, true); }
@@ -173,7 +202,7 @@ public final class CdcInput {
         var paths = new java.util.HashSet<String>();
         var inventory = document.getAsJsonArray("cdc_files");
         require(inventory != null && !inventory.isEmpty(), "Missing closed CDC files");
-        long transactions = 0, changes = 0, business = 0, markers = 0;
+        long transactions = 0, changes = 0, business = 0, markers = 0, empty = 0, businessTransactions = 0;
         int number = 0;
         for (var item : inventory) {
             var file = item.getAsJsonObject();
@@ -185,16 +214,24 @@ public final class CdcInput {
             changes = Math.addExact(changes, counts.changes());
             business = Math.addExact(business, counts.businessChanges());
             markers = Math.addExact(markers, counts.markers());
+            empty = Math.addExact(empty, counts.emptyTransactions());
+            businessTransactions = Math.addExact(businessTransactions, counts.businessTransactions());
         }
         try (var files = Files.list(directory.resolve("cdc"))) {
             for (Path path : files.filter(p -> p.getFileName().toString().endsWith(".proto")).toList())
                 require(paths.contains("cdc/" + path.getFileName()), "Unlisted CDC file: " + path);
         }
-        var actual = new Counts(transactions, changes, business, markers);
+        var actual = new Counts(transactions, changes, business, markers, empty, businessTransactions);
         var declared = document.getAsJsonObject("counts");
         var expected = new Counts(number(declared, "transactions"), number(declared, "changes"),
-                number(declared, "businessChanges"), number(declared, "markers"));
+                number(declared, "businessChanges"), number(declared, "markers"),
+                number(declared, "emptyTransactions"), number(declared, "businessTransactions"));
         require(actual.equals(expected), "CDC input count mismatch");
+        var source = document.getAsJsonObject("source_evidence");
+        if (source != null && source.has("benchmark") && source.get("benchmark").getAsString().equals("sysbench")) {
+            requireSysbenchEvents(actual, number(source, "completed_source_events"));
+        } else require(source == null || !source.has("completed_source_events"),
+                "Completed source events require Sysbench evidence");
         return actual;
     }
 
@@ -203,6 +240,7 @@ public final class CdcInput {
         require(length == number(file, "bytes"), "CDC file size differs: " + path);
         var digest = Digests.digest();
         long remaining = length, rows = 0, transactions = 0, changes = 0, business = 0, markers = 0;
+        long empty = 0, businessTransactions = 0;
         String transaction = null;
         var tableCounts = new HashMap<String, Long>();
         try (var input = new DataInputStream(new DigestInputStream(Files.newInputStream(path), digest))) {
@@ -230,6 +268,10 @@ public final class CdcInput {
                             require(table.getEventCount() > 0 && expected.put(table.getDataCollection(), table.getEventCount()) == null,
                                     "Invalid CDC table count");
                         require(expected.equals(tableCounts), "CDC transaction table counts differ");
+                        long markerRows = tableCounts.getOrDefault("public.sibench_marker", 0L);
+                        if (rows == 0) empty++;
+                        else if (markerRows == 0) businessTransactions++;
+                        else require(markerRows == 1 && rows == 1, "CDC marker must be a standalone single-row transaction");
                         transactions++;
                         changes = Math.addExact(changes, rows);
                         transaction = null;
@@ -260,7 +302,7 @@ public final class CdcInput {
         require(transaction == null, "Incomplete CDC transaction at file end");
         require(transactions > 0 && transactions == number(file, "transactions"), "CDC file transaction count differs");
         require(java.util.HexFormat.of().formatHex(digest.digest()).equals(file.get("sha256").getAsString()), "CDC file digest differs");
-        return new Counts(transactions, changes, business, markers);
+        return new Counts(transactions, changes, business, markers, empty, businessTransactions);
     }
 
     private static void require(boolean valid, String message) throws IOException {

@@ -61,7 +61,7 @@ public final class PixelsBaseline {
         return prepare(root, configuration, csv, output, Duration.ofMinutes(positive(profile, "timeout_minutes")));
     }
 
-    /** Preparation uses the selected source profile's native timeout, like the CDC branch. */
+    /** The selected profile bounds each host operation, not total preparation time. */
     private static Map<String, Object> prepare(Path root, Path configuration, CsvInput.Verified csv, Path output, Duration timeout) throws Exception {
         InputFiles.requireSeparate(output, csv.directory());
         var runtime = SibenchConfig.read(root.resolve(configuration));

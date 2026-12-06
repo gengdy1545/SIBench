@@ -116,10 +116,10 @@ public class PixelsExperimentTest {
         }
         var files = new JsonArray(); var descriptor = InputFiles.file(csv, file);
         descriptor.addProperty("transactions", 1); files.add(descriptor); manifest.add("cdc_files", files);
-        manifest.add("counts", new Gson().toJsonTree(new CdcInput.Counts(1, 1, 0, 1)));
+        manifest.add("counts", new Gson().toJsonTree(new CdcInput.Counts(1, 1, 0, 1, 0, 0)));
         Files.writeString(csv.resolve("manifest.json"), manifest.toString());
         var settings = Map.<String, Object>of("updates", true, "max_transactions", 1);
-        assertEquals(new CdcInput.Counts(1, 1, 0, 1), PixelsExperiment.inputs(root, csv, baseline, settings).cdc().counts());
+        assertEquals(new CdcInput.Counts(1, 1, 0, 1, 0, 0), PixelsExperiment.inputs(root, csv, baseline, settings).cdc().counts());
         assertThrows(IllegalArgumentException.class, () -> PixelsExperiment.inputs(root, csv, baseline,
                 Map.of("updates", true, "max_transactions", 2)));
         manifest.getAsJsonObject("source_evidence").addProperty("csv_manifest_sha256", "f".repeat(64));
@@ -134,8 +134,28 @@ public class PixelsExperimentTest {
     @Test public void failedConcurrentQueryCancelsAnIncompleteApplication() {
         var application = new CompletableFuture<Void>();
         var query = CompletableFuture.failedFuture(new IOException("deliberate query failure"));
-        var error = assertThrows(IOException.class, () -> PixelsExperiment.await(application, query, Duration.ofSeconds(2)));
+        var error = assertThrows(IOException.class, () -> PixelsExperiment.await(application, query));
         assertEquals("deliberate query failure", error.getMessage());
         assertTrue(application.isCancelled());
+    }
+
+    @Test(timeout = 5000) public void applicationWaitsForCompletionAndCanStillBeInterrupted() throws Exception {
+        var worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+        var source = new CompletableFuture<String>();
+        try {
+            var result = worker.submit(() -> PixelsExperiment.await(source, null));
+            assertThrows(java.util.concurrent.TimeoutException.class,
+                    () -> result.get(150, java.util.concurrent.TimeUnit.MILLISECONDS));
+            assertFalse(source.isCancelled());
+            source.complete("complete");
+            assertEquals("complete", result.get(1, java.util.concurrent.TimeUnit.SECONDS));
+            var pending = new CompletableFuture<Void>();
+            var interrupted = worker.submit(() -> {
+                Thread.currentThread().interrupt();
+                assertThrows(InterruptedException.class, () -> PixelsExperiment.await(pending, null));
+                assertTrue(pending.isCancelled());
+            });
+            interrupted.get(1, java.util.concurrent.TimeUnit.SECONDS);
+        } finally { worker.shutdownNow(); }
     }
 }

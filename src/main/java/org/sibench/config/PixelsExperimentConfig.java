@@ -7,7 +7,7 @@ import java.util.Set;
 
 /** Independent switches for finite Pixels experiments over one published CDC input. */
 public final class PixelsExperimentConfig {
-    /** Shared bound for experiment configuration and local/remote host requests. */
+    /** Shared per-operation bound for experiment configuration and local/remote host requests. */
     public static final Duration MAX_TIMEOUT = Duration.ofHours(72);
 
     private PixelsExperimentConfig() {}

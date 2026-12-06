@@ -90,7 +90,7 @@ public class HybenchPixelsTypesCheck {
                 }
                 CdcPreparation.marker(database, capture, 1);
                 capture.finish();
-                assertEquals(new CdcInput.Counts(2, 9, 8, 1), capture.counts());
+                assertEquals(new CdcInput.Counts(2, 9, 8, 1, 0, 1), capture.counts());
             }
         }
         Files.writeString(work.resolve("postgres-identifiers.tsv"), observations);

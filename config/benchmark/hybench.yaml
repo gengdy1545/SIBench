@@ -4,6 +4,7 @@ benchmark: hybench
 source:
   path: benchmark/HyBench-2024
 native:
+  # Native Trace client and Pixels baseline operation timeout; Pixels source preparation has no run cutoff.
   timeout_minutes: 720
   build_directory: build/benchmarks/HyBench-2024
   sf: 10x

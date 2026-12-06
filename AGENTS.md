@@ -1,129 +1,125 @@
-# SIBench contributor instructions
+# Working on SIBench
 
-SIBench captures real benchmark index operations through instrumented engines into immutable
-Traces, then replays them against index services through a common protocol. Correct source semantics,
-backend comparisons and reproducible evidence are central to the project.
+SIBench captures benchmark index operations into immutable Traces and replays them against index
+services. Preserve source semantics, comparable measurements and reproducible evidence.
 
-## Task navigation
+## Start here
 
-Read the relevant contract before changing behavior, then verify it against source and consumers.
+Read the relevant contract, then check the implementation and its consumers.
 
-| Task | Start here |
+| Work | Contract |
 | --- | --- |
-| Engines, JNI, dependencies and builds | [Build](docs/build.md) |
+| Engines, JNI, dependencies and build entry points | [Build](docs/build.md) |
 | Workload selection, configuration and capture | [Generate a Trace](docs/generate.md) |
 | Trace encoding, versions and projection | [Trace contract](docs/trace.md) |
 | Replay, backends, ACK semantics and statistics | [Index Service](docs/index-service.md) |
 | Correctness acceptance and deployment checks | [Validation](docs/validation.md) |
-| Pixels CDC preparation and experiments | [Pixels experiments](docs/pixels-experiment.md) |
+| Pixels preparation and experiments | [Pixels experiments](docs/pixels-experiment.md) |
 | Plotting and report analysis | [Plotting](graph/README.md) |
 
-## Working boundaries
+## Workflow
 
-- Follow the requested scope and proceed autonomously within existing authorization. Discussion,
-  review and research do not authorize implementation or experiments; historical runs activate no work.
-- Preserve unrelated changes, staging boundaries, active jobs, comparison builds and submodule pins.
+- Stay within the requested scope. Review or research alone does not authorize implementation or
+  experiments; historical runs are evidence, not run requests. Proceed within existing authorization.
+- Preserve unrelated edits, staging boundaries, active jobs, comparison builds and submodule pins.
   Do not stage, commit, deploy or take over processes without authorization.
-- Run shell commands through `rtk`. Use CodeGraph for symbol lookup, callers/callees and impact when
-  its index is usable; use `rtk rg` for exact text, configuration, unsupported languages or a missing
-  or stale index. Refresh only when needed for the task.
-- For semantic changes, architectural changes and optimization, state the evidence, affected behavior
-  and intended validation before implementation. Small mechanical edits can be explained on completion.
-- Update affected consumers, configuration, build entry points, tests and documentation together.
-  Remove superseded APIs and fallbacks after checking real consumers and reproduction needs; add
-  compatibility or protocol negotiation only for an established consumer.
+- Prefix shell commands with `rtk`; use `rtk proxy` for unsupported commands. Use CodeGraph for
+  symbols, callers and impact when its index is current. Use `rtk rg` for exact text, configuration
+  and unavailable or stale indexes. Refresh an index only when needed and authorized.
+- Before changing semantics, architecture or performance, state the evidence, affected behavior and
+  intended validation. Update consumers, configuration, entry points, tests and documentation together.
+- Keep one implementation of each behavior. Remove superseded APIs, aliases and fallbacks after
+  checking consumers and reproduction needs. Do not add speculative compatibility or negotiation.
+- Report findings by severity with concrete triggers and file references. Distinguish confirmed
+  defects from hypotheses, and state what passed and what remains unverified.
 
-## Architecture and contracts
+## Ownership and invariants
 
-- Java owns configuration, generation, Trace interpretation, scheduling, replay adaptation and result
-  validation. Sources and tests live under `src/main/java/org/sibench/` and `src/test/java/org/sibench/`.
-  Python/Shell orchestrate the CLI or analyze reports without duplicating core semantics.
-- Native instrumentation and thin bindings belong in `src/main/native/`; engine mechanisms belong
-  upstream. Keep benchmark, index and general dependencies as pinned submodules in `benchmark/`,
-  `index/` and `third_party/`. Gitlinks own pins; builds/tests never update them. Record the verified
-  default branch for new submodules in `.gitmodules` and preserve upstream licenses.
-- Build engines from pinned sources and patch build copies, leaving upstream clean. Match headers,
-  libraries and JNI/Java artifacts to recorded build identities; Maven consumes these artifacts
-  without a prebuilt fallback or a second upstream pin. Follow the build guide's output requirements.
-- Keep build/capture/report entry points in `scripts/`, plotting code and styles in `graph/`.
-  Core, benchmark and index builds belong in `build/sibench/`, `build/benchmarks/` and `build/index/`;
-  local service state belongs in `build/services/`.
-- Give each setting one owner: benchmark profiles in `config/benchmark/`, backends in `config/index/`,
-  engines in `config/engine/`, runtime selections in `config/sibench.yaml`. Keep one public profile per
-  benchmark, named without a scale suffix. Experiment variants stay with results; test variants use
-  test resources or temporary files. Credentials stay in named environment variables, never snapshots.
-- **Capture and Trace:** upstream clients own workload behavior. Preserve source commit/snapshot
-  versions, Abort effects, transaction-local reads and complete transaction groups as defined by the
-  Trace contract. Keep input, completeness and integrity checks; reject unsupported capture semantics
-  explicitly. Publish only validated complete Traces and never overwrite existing inputs or evidence.
-- **Replay:** all backends share the scheduling and measurement contract. Preserve global Trace send
-  order, same-key write ACK and snapshot dependencies, and the distinction between logical operations
-  and RPCs. Batching, client routing and latency definitions belong in the Index Service guide.
-- **Index Service:** preserve timestamp visibility, retained versions, tombstones and request-scoped
-  private writes. The service exposes no transaction or Abort RPC; WriteBatch may partially execute
-  and promises neither atomic visibility nor rollback. Native snapshots/batches alone do not provide
-  the common versioned-index semantics. Unsupported operations must fail explicitly.
-- **Shutdown:** backend handles remain alive until transport, workers and asynchronous calls exit.
-  Use the owning shutdown boundary; a timeout must not release native state still used by active calls.
+| Area | Owner |
+| --- | --- |
+| Configuration, generation, Trace interpretation, scheduling, replay and validation | Java under `src/main/java/org/sibench/` |
+| Native instrumentation and thin bindings | `src/main/native/`; engine mechanisms stay upstream |
+| CLI orchestration and report analysis | `scripts/`; plotting code and styles in `graph/` |
+| Pinned dependencies | `benchmark/`, `index/`, `third_party/`; gitlinks own versions |
+| Source workloads, backends, engines, runtime selection | `config/benchmark/`, `config/index/`, `config/engine/`, `config/sibench.yaml`, respectively |
+| Core, benchmark and index builds; local service state | `build/sibench/`, `build/benchmarks/`, `build/index/`; `build/services/` |
+
+- Build from pinned sources and patch build copies, leaving upstream clean. Match headers,
+  libraries and JNI/Java artifacts to recorded build identities. Maven consumes those artifacts;
+  it has no prebuilt fallback or second upstream pin. Builds and tests never update gitlinks.
+  Record a verified default branch for new submodules in `.gitmodules` and preserve licenses.
+- Keep one public profile per benchmark, without scale suffixes. Put experiment variants with their
+  results and test variants in test resources or temporary files. Store credential environment
+  variable names in configuration; never put credential values in snapshots.
+- Preserve upstream workload behavior and the Trace contract's commit/snapshot versions, Abort
+  effects, transaction-local reads and complete transaction groups. Reject unsupported capture
+  semantics. Publish only validated complete inputs and never overwrite existing evidence.
+- All backends share replay order, same-key write ACK and snapshot dependencies, batching and latency
+  definitions. Keep logical-operation and RPC counts distinct.
+- Preserve timestamp visibility, retained versions, tombstones and request-scoped private writes.
+  Index Service has no transaction or Abort RPC; WriteBatch allows partial execution without atomic
+  visibility or rollback. Native snapshots and batches alone do not satisfy this contract.
+- Keep backend handles alive until transport, workers and asynchronous calls exit. Shutdown timeouts
+  must never release native state still in use. Unsupported operations must fail explicitly.
 
 ## Validation
 
-Use JDK 17 and root Maven for Java. Check build prerequisites before running suites; missing local
-engine artifacts or services are validation gaps to report, never passing checks. Apply the relevant
-rows below; expand coverage when a change crosses component or semantic boundaries.
+Use JDK 17 and root Maven. Check [build prerequisites](docs/build.md) before starting; a missing
+artifact or service is a validation gap, never a passing result.
 
-| Change | Validation |
+| Change | Required checks |
 | --- | --- |
-| Java, shared protocol or configuration semantics | Targeted `rtk mvn -Dtest=CLASS test`, then root `rtk mvn test`. |
-| Native / JNI | Owning component build and tests from the build guide, plus affected Java integration checks. SlateDB's build script already runs its pinned-toolchain Rust tests. |
-| Python / Shell build workflows | Relevant tests under `src/test/python/` or `src/test/native/`; expand to Java checks when its build or behavior is affected. |
-| Plotting | Run on bounded inputs, inspect figures and reconcile exported tables with input reports. |
-| Documentation only | Check links, command references and consistency with current behavior. |
-| Deployment or performance claims | Explicit acceptance or experiment with the budgets and evidence below. |
+| Java, protocol or configuration semantics | Targeted `rtk mvn -Dtest=CLASS test`, then root `rtk mvn test` |
+| Native / JNI | Owning build and native tests, plus affected Java integration checks; SlateDB's build script runs its pinned-toolchain Rust tests |
+| Python / Shell workflows | Relevant tests under `src/test/python/` or `src/test/native/`; include Java checks when its build or behavior changes |
+| Plotting | Bounded input, visual inspection, exported-table reconciliation with reports |
+| Documentation | Links, commands and consistency with current behavior |
+| Deployment or performance claims | Explicit acceptance or experiment under the rules below |
 
-- Semantic changes need a counterexample or independent oracle that distinguishes intended behavior
-  from the old or an incorrect implementation. Validators must reject deliberately wrong results.
-  Do not weaken assertions, skip failures or regenerate expectations merely to pass.
+- Test observable contracts with a counterexample or independent oracle. Validators must reject
+  deliberately wrong results. Do not weaken assertions, skip failures or regenerate expectations
+  just to pass. Reuse passing checks until inputs change or a failure reveals an unresolved risk.
 - Keep tests, fixtures and fault injection under `src/test/`, outside production artifacts. Native
-  test modules may use their language's layout when excluded from production builds. Avoid runtime
-  bypasses solely for tests. Verify that retained checks enforce the same invariants before removing
-  duplicates, including meaningful rejection coverage.
-- Keep Trace analysis semantics tested in Java. Add automated plotting checks only for a specific
-  regression not already covered by those tests or existing output checks.
-- Reuse successful validation while relevant inputs are unchanged. Repeat or broaden it for new
-  changes, failures or unresolved risks. Report what ran, what passed and what remains unverified.
+  language test layouts are allowed when excluded from production. Add no production test bypasses.
+- Extend the existing test that owns an invariant. Add separate coverage only for a distinct failure
+  mode or integration boundary; retain rejection coverage when removing duplicates. Avoid tests that
+  mirror implementation details. Trace analysis semantics belong in Java; add plotting tests only
+  for a specific regression not covered by those checks or output inspection.
 
 ## Experiments and evidence
 
-- Large captures, long benchmarks and paid runs need authorized inputs, resources, duration and stop
-  conditions. Bound setup, execution and teardown. Public profiles are full-scale inputs; use explicit
-  smaller configurations for short checks. Historical commands and results are not run requests.
-- Separate generation, backend evaluation and independent acceptance. Reuse Trace for backend work
-  and raw capture for compiler work. Unit tests and short runs do not certify full-input capacity,
-  real-service correctness or performance.
-- Before optimizing, identify a measured bottleneck and a bounded comparison. Preserve a correct
-  comparison build; match inputs, cache/storage conditions, resources and correctness checks. Report
-  variation and costs; stop when benefit is noise or complexity outweighs it.
-- For storage guarantees, verify publication primitives on the actual deployment. S3-compatible
-  access does not establish atomic publication or fencing. Measure ACK, remote durability and
-  cross-instance visibility separately, including adapter and maintenance costs.
-- Give each run unique outputs with matching source/build, input, effective configuration, correctness
-  and same-run resource evidence. Preserve the first failure and diagnostics; use the smallest check
-  that tests the failure hypothesis. Repeat expensive acceptance only after a fix or new evidence.
-- Keep the latest complete acceptance until a replacement passes, plus older evidence needed for
-  named comparisons, regressions or relevant negative results. Before pruning, check consumers,
-  reproduction inputs and copies; obtain a decision for necessary irrecoverable losses.
-  Preserve raw evidence when relocating it.
+- Large captures, long benchmarks and paid runs require authorized inputs, resources, duration and
+  stop conditions. Use explicit small configurations for checks; public profiles are full-scale inputs.
+  Bound setup, execution and teardown. Pixels capture pipelines need no duration budget: finite
+  inputs, workload settings, resource guards, failures and cancellation control completion. Add no
+  elapsed-time cutoff unless requested. Keep HyBench phase durations and connection/RPC/shutdown
+  timeouts separate from run limits.
+- Separate generation, backend evaluation and independent acceptance. Reuse Traces for backend work
+  and raw capture for compiler work. Small tests establish neither full-input capacity nor deployed
+  correctness or performance.
+- Optimize only a measured bottleneck with a bounded comparison and a preserved correct build.
+  Match inputs, cache/storage conditions, resources and correctness checks. Report variation and
+  costs; stop when benefit is noise or complexity outweighs it.
+- Verify publication, durability, visibility and fencing on the actual storage deployment. An
+  S3-compatible API establishes none of them. Measure ACK, remote durability and cross-instance
+  visibility separately, including adapter and maintenance costs.
+- Use unique outputs with matching source/build, input, effective configuration, correctness and
+  same-run resource evidence. Preserve the first failure. Repeat expensive acceptance only after a
+  fix or new evidence, starting with the smallest check of the failure hypothesis.
+- Keep the latest complete acceptance until a replacement passes, plus evidence needed for named
+  comparisons, regressions and negative results. Before pruning, check consumers, reproduction
+  inputs and copies; obtain a decision for necessary irrecoverable losses. Preserve raw evidence
+  when relocating it.
 
 ## Documentation and research
 
-- Use English for documentation, comments, docstrings, configuration explanations and CLI help.
-  Preserve required Unicode data and upstream content. Follow established naming and organize by
-  responsibility; keep iteration names out of product paths.
-- Keep durable agent rules here, public contracts in workflow-oriented `docs/`, and effective
-  experiment configurations with results. Maintain each fact in one home and update its references.
-  Keep README focused on prerequisites, usage, supported inputs and tests.
-- Keep temporary task lists and development plans in the conversation rather than repository files.
-  Do not publish session history or experiment schedules as product contracts.
-- For requested research, use primary sources and seek counterevidence. Separate facts, inferences,
-  hypotheses and measurements; assess novelty, significance, feasibility and evaluability separately.
+- Write documentation, comments, configuration explanations and CLI help in English. Preserve
+  required Unicode data and upstream content. Explain observable behavior and why decisions matter.
+- Give each fact one home. Keep durable agent rules here, public contracts in workflow-oriented
+  `docs/`, and effective run settings with results. README covers prerequisites, usage, supported
+  inputs and tests. Link to detailed contracts instead of duplicating them.
+- Write for a reader without the conversation. Remove obsolete design descriptions and compatibility
+  guidance when their code is removed. Keep temporary plans and session history out of the repository;
+  use established names and organize files by responsibility, without iteration names in product paths.
+- Research uses primary sources and seeks counterevidence. Separate facts, inferences, hypotheses
+  and measurements; assess novelty, significance, feasibility and evaluability separately.

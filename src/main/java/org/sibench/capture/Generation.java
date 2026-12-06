@@ -326,9 +326,9 @@ public final class Generation {
     static void deleteTree(Path root)throws IOException {
         try(var paths=Files.walk(root)){for(Path path:paths.sorted(java.util.Comparator.reverseOrder()).toList())Files.delete(path);}
     }
-    /** One upstream client process; PostgreSQL sessions are captured natively. */
+    /** One upstream client process; the caller owns its execution limit. */
     static void hybench(Input input,Path stage,boolean load,String phase,String url,
-            Path stop,NativeProcess.Check check)throws Exception {
+            Path stop,Duration timeout,NativeProcess.Check check)throws Exception {
         require(load == (phase == null),"HyBench data generation has no workload phase; execution requires one");
         Path nativeDirectory=input.output().resolve("native");Files.createDirectories(nativeDirectory);
         if(!load)HybenchInputs.requireRuntimeInputs(nativeDirectory.resolve("Data_"+string(input.nativeConfig(),"sf")),
@@ -347,7 +347,7 @@ public final class Generation {
         String cp=parameters+":"+input.build().resolve("target/classes")+":"+input.build().resolve("lib/*")+":"+NativeProcess.runtimeClasspath();
         var command=List.of(Path.of(System.getProperty("java.home"),"bin/java").toString(),"-Xmx512m","-cp",cp,Hybench.class.getName(),load?"generate":"run",resolved.toString(),input.build().resolve("conf/stmt_postgres.toml").toString(),stage.resolve("summary.json").toString());
         var result=NativeProcess.run(load?"generate":"run",command,stop==null?Map.of():Map.of("SIBENCH_BUDGET_STOP",stop.toString()),
-                nativeDirectory,stage,input.timeout(),check);
+                nativeDirectory,stage,timeout,check);
         require(result.exit()==0,"HyBench process failed: "+stage);
     }
 

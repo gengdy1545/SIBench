@@ -22,7 +22,7 @@ final class PostgresSysbench {
         long events=load?0:positive(object(object(config,"workloads"),workload),"events");
         Path script=build.resolve("src/lua/"+Generation.sysbenchScript(config,workload,load)+".lua");
         var result=execute(root,build,config,database,logs,workload,load,load?"":stop.toString(),
-                ()->{if(capture!=null)capture.check();});
+                Duration.ofMinutes(positive(config,"timeout_minutes")),()->{if(capture!=null)capture.check();});
         if(load)return Map.of();
         try(var control=database.connect("source-counts")){capture.awaitSources(control);}
         var sessions=new ArrayList<>(capture.completedSessions());sessions.removeAll(previous);
@@ -55,7 +55,7 @@ final class PostgresSysbench {
     /** CDC uses the same upstream driver, without native Index Trace instrumentation or request budgets. */
     static Map<String,Long> cdc(Generation.Plan plan,Generation.Input input,PostgresDatabase database,
             Path logs,boolean load,NativeProcess.Check check)throws Exception {
-        var result=execute(plan.root(),input.build(),input.nativeConfig(),database,logs,input.selection().singleWorkload(),load,"",check);
+        var result=execute(plan.root(),input.build(),input.nativeConfig(),database,logs,input.selection().singleWorkload(),load,"",null,check);
         if(load)return Map.of();
         var measured=SysbenchSummary.parse(result.stdout());
         long events=positive(object(object(input.nativeConfig(),"workloads"),input.selection().singleWorkload()),"events");
@@ -68,7 +68,7 @@ final class PostgresSysbench {
     }
 
     private static NativeProcess.Result execute(Path root,Path build,Map<String,Object> config,PostgresDatabase database,
-            Path logs,String workload,boolean load,String stop,NativeProcess.Check check)throws Exception {
+            Path logs,String workload,boolean load,String stop,Duration timeout,NativeProcess.Check check)throws Exception {
         long events=load?0:positive(object(object(config,"workloads"),workload),"events");
         Path script=build.resolve("src/lua/"+Generation.sysbenchScript(config,workload,load)+".lua");
         var command=new ArrayList<>(List.of(build.resolve("src/sysbench").toString(),script.toString(),
@@ -80,7 +80,7 @@ final class PostgresSysbench {
         var result=NativeProcess.run(load?"prepare":"run",command,
                 Map.of("LUA_PATH",build.resolve("src/lua")+"/?.lua;;","PGAPPNAME",load?"sibench-load":"sibench:sysbench",
                         "SIBENCH_BUDGET_STOP",stop),
-                root,logs,Duration.ofMinutes(positive(config,"timeout_minutes")),check);
+                root,logs,timeout,check);
         if(result.exit()!=0)throw new IOException("sysbench exited with "+result.exit()+"; see "+logs);
         return result;
     }

@@ -9,7 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
-/** Starts upstream native clients with bounded execution and retained diagnostics. */
+/** Starts upstream native clients with health checks and retained diagnostics. */
 final class NativeProcess {
     @FunctionalInterface interface Check {void run()throws Exception;}
     /** Assignments consumed by the shell entry points, including paths containing quotes. */
@@ -36,6 +36,7 @@ final class NativeProcess {
         return run(name,command,environment,directory,logs,timeout,()->{});
     }
 
+    /** A null timeout lets finite source preparation finish under its workload and health checks. */
     static Result run(String name,List<String> command,Map<String,String> environment,Path directory,
             Path logs,Duration timeout,Check check)throws Exception {
         Files.createDirectories(logs);
@@ -48,11 +49,11 @@ final class NativeProcess {
         builder.environment().putAll(environment);
         builder.redirectOutput(out.toFile()).redirectError(err.toFile());
         Process process = builder.start();
-        long deadline = System.nanoTime() + timeout.toNanos();
+        long deadline = timeout == null ? 0 : System.nanoTime() + timeout.toNanos();
         try {
             while (true) {
                 check.run();
-                long remaining = deadline - System.nanoTime();
+                long remaining = timeout == null ? TimeUnit.SECONDS.toNanos(1) : deadline - System.nanoTime();
                 if (remaining <= 0) throw new IOException("Native client timed out: " + name);
                 if (process.waitFor(Math.min(remaining, TimeUnit.SECONDS.toNanos(1)), TimeUnit.NANOSECONDS)) {
                     check.run();

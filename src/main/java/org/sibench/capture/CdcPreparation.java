@@ -36,6 +36,11 @@ public final class CdcPreparation {
         return generate(plan, csvDirectory == null ? null : CsvInput.bind(root.resolve(csvDirectory)));
     }
 
+    public static Map<String, Object> recover(Path root, Path configuration, Path working, Path input) throws Exception {
+        var plan = plan(root, configuration);
+        return generate(plan, null, CdcRecovery.verify(plan, root.resolve(working), root.resolve(input)));
+    }
+
     /** CDC needs only the source-side Pixels build; it consumes no target service or storage. */
     static Generation.Plan plan(Path root, Path configuration) throws Exception {
         root = root.toRealPath();
@@ -72,6 +77,10 @@ public final class CdcPreparation {
     }
 
     static Map<String, Object> generate(Generation.Plan plan, CsvInput.Verified csv) throws Exception {
+        return generate(plan, csv, null);
+    }
+
+    private static Map<String, Object> generate(Generation.Plan plan, CsvInput.Verified csv, CdcRecovery recovery) throws Exception {
         var input = plan.inputs().get(0);
         requireWorkload(input);
         var build = plan.engines().get(Engine.PIXELS);
@@ -89,7 +98,13 @@ public final class CdcPreparation {
         var settings = new LinkedHashMap<>(org.sibench.config.SibenchConfig.postgresSettings(
                 object(object(build.settings(), "source"), "settings")));
         settings.putAll(Map.of("wal_level", "logical", "max_wal_senders", "4", "max_replication_slots", "4"));
-        try (var database = PostgresDatabase.create(build.directory().resolve("postgres/runtime"), working.resolve("database"), settings)) {
+        if (recovery != null) {
+            json(output.resolve("recovery.json"), Map.of("previous_working", recovery.working().toString(), "previous_input", recovery.input().toString()));
+            recovery.relocateDatabase(working.resolve("database"));
+        }
+        try (var database = recovery == null
+                ? PostgresDatabase.create(build.directory().resolve("postgres/runtime"), working.resolve("database"), settings)
+                : PostgresDatabase.reopen(build.directory().resolve("postgres/runtime"), working.resolve("database"), settings)) {
             var cleanup = new Thread(() -> {
                 try { database.close(); }
                 catch (Exception ignored) { /* Failed preparation retains source diagnostics. */ }
@@ -102,9 +117,11 @@ public final class CdcPreparation {
                 String url = "jdbc:postgresql://127.0.0.1:" + database.port() + "/postgres?user=sibench&ApplicationName=sibench:hybench";
                 Path spec = output.resolve("pixels-schema.tsv");
                 if (sysbench) {
-                    PostgresSysbench.cdc(plan, input, database, working.resolve("load"), true, () -> {});
+                    if (recovery == null) PostgresSysbench.cdc(plan, input, database, working.resolve("load"), true, () -> {});
                     try (var connection = database.connect("baseline-export")) {
-                        csv = SysbenchInputs.export(output.resolve("baseline-input"), input, connection);
+                        if (recovery != null) CdcRecovery.requireBeforeCapture(connection);
+                        csv = SysbenchInputs.export(output.resolve("baseline-input"), input, connection,
+                                recovery == null ? null : recovery.input().resolve("baseline-input/baseline"));
                     }
                     // The CDC manifest references these nested CSVs directly. Only small descriptors
                     // are copied, so remote filesystems need neither hard links nor a second CSV set.
@@ -131,20 +148,20 @@ public final class CdcPreparation {
                         var before = capture.counts();
                         long workloadStart = System.nanoTime();
                         if (sysbench) PostgresSysbench.cdc(plan, input, database, stage, false, capture::check);
-                        else Generation.hybench(input, stage, false, workload, url, null, capture::check);
+                        else Generation.hybench(input, stage, false, workload, url, null, null, capture::check);
                         String id = marker(database, capture, ++markerNumber);
                         var after = capture.counts();
                         var phaseCounts = new CdcInput.Counts(after.transactions() - before.transactions(),
                                 after.changes() - before.changes(), after.businessChanges() - before.businessChanges(),
-                                after.markers() - before.markers());
+                                after.markers() - before.markers(), after.emptyTransactions() - before.emptyTransactions(),
+                                after.businessTransactions() - before.businessTransactions());
                         stages.put(workload, Map.of("marker_transaction", id, "counts", after, "phase_counts", phaseCounts,
                                 "seconds", seconds(workloadStart), "summary_sha256", Digests.sha256(stage.resolve("summary.json"))));
                     }
                     capture.finish();
                     if (sysbench) {
                         long events = positive(object(object(input.nativeConfig(), "workloads"), input.selection().singleWorkload()), "events");
-                        require(capture.counts().transactions() == events + 1 && capture.counts().markers() == 1,
-                                "Sysbench captured transaction count differs from completed source events");
+                        CdcInput.requireSysbenchEvents(capture.counts(), events);
                     }
                     database.close();
                     if (!working.equals(output)) CdcInput.awaitClosedFileSizes(output, DRAIN);
@@ -155,6 +172,8 @@ public final class CdcPreparation {
                     Path core = NativeProcess.self();
                     evidence.put("core_sha256", Files.isDirectory(core) ? PixelsBuild.treeSha256(core) : Digests.sha256(core));
                     evidence.put("benchmark", input.selection().benchmark());
+                    if (sysbench) evidence.put("completed_source_events",
+                            positive(object(object(input.nativeConfig(), "workloads"), input.selection().singleWorkload()), "events"));
                     evidence.put("workloads", input.selection().workloads());
                     evidence.put("workload_scope", sysbench
                             ? "Sysbench oltp_read_write; point/range SELECTs disabled; configured transaction events, no Index Trace request budget"

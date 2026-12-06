@@ -13,6 +13,7 @@ native:
   rand-type: zipfian
   threads: 8
   prepare_threads: 8
+  # Native Trace client and Pixels baseline operation timeout; Pixels source preparation has no run cutoff.
   timeout_minutes: 720
   build_directory: build/benchmarks/sysbench
   # Both runs use the upstream script and the same skew; only SELECT options differ.

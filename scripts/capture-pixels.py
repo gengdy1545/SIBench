@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a bounded Pixels capture pipeline from a per-run budget.json; persist every stage result."""
+"""Run a resource-guarded Pixels capture pipeline from budget.json; persist every stage result."""
 import argparse
 import fcntl
 import json
@@ -53,10 +53,13 @@ class Supervisor:
         self.budget = json.loads((self.directory / 'budget.json').read_text())
         self.root = Path(self.budget.get('worktree', str(self.directory / 'worktree'))).resolve()
         self.benchmark = self.budget['benchmark']
+        self.reuse_cdc = self.budget.get('reuse_cdc', False)
+        self.reuse_baseline = self.budget.get('reuse_baseline', False)
+        if self.reuse_baseline and not self.reuse_cdc:
+            raise ValueError('Reusing a Pixels baseline requires its sealed CDC input')
         self.last_input_check = 0.0
         self.last_input_bytes = 0
         self.started = time.time()
-        self.deadline = time.monotonic() + self.budget['total_timeout_seconds']
         self.active = {}
         self.completed = {}
         self.source_started = False
@@ -118,8 +121,7 @@ class Supervisor:
         directory = self.directory / 'stages' / name
         directory.mkdir(parents=True)
         command = self.java + arguments
-        write(directory / 'command.json', dict(command=command, cwd=str(self.root),
-              timeout_seconds=self.budget['stage_timeouts_seconds'][name], started_epoch=time.time()))
+        write(directory / 'command.json', dict(command=command, cwd=str(self.root), started_epoch=time.time()))
         output = (directory / 'stdout.json').open('w')
         errors = (directory / 'stderr.log').open('w')
         try:
@@ -135,8 +137,6 @@ class Supervisor:
     def tick(self):
         if self.interrupted:
             raise RuntimeError('Supervisor received a stop signal')
-        if time.monotonic() >= self.deadline:
-            raise RuntimeError('Overall {}-second deadline exceeded'.format(self.budget['total_timeout_seconds']))
         sample = self.resources()
         if self.budget.get('maximum_input_bytes') and time.monotonic() - self.last_input_check >= 60:
             directory = self.root / self.cdc
@@ -162,12 +162,7 @@ class Supervisor:
         for name, job in list(self.active.items()):
             process = job['process']
             code = process.poll()
-            elapsed = time.monotonic() - job['started']
-            if code is None and elapsed > self.budget['stage_timeouts_seconds'][name]:
-                if not name.startswith('publish-'):
-                    raise RuntimeError('{} exceeded its stage deadline'.format(name))
-                self.stop_jobs([name], 'Publication deadline exceeded; source capture remains independent')
-            elif code is not None:
+            if code is not None:
                 if code != 0 and not name.startswith('publish-'):
                     raise RuntimeError('{} failed with exit {}'.format(name, code))
                 # A leader's exit does not establish that its process group has stopped.
@@ -259,7 +254,13 @@ class Supervisor:
             os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:self.budget['cpu_affinity_count']])
             write(self.directory / 'started.json', dict(pid=os.getpid(), started_epoch=self.started,
                   cpu_affinity=sorted(os.sched_getaffinity(0)), budget=self.budget))
-            if self.benchmark == 'hybench':
+            if self.reuse_cdc:
+                self.execute('check-csv', ['check-csv-input', self.csv])
+            elif self.budget.get('recover_source'):
+                recovery = self.budget['recover_source']
+                self.execute('cdc', ['recover-cdc', self.config, recovery['working_directory'], recovery['input_directory']])
+                self.execute('check-csv', ['check-csv-input', self.csv])
+            elif self.benchmark == 'hybench':
                 if not (self.root / self.csv / 'manifest.json').exists():
                     self.execute('csv', ['prepare-csv', self.config, self.csv])
                 self.execute('check-csv', ['check-csv-input', self.csv])
@@ -268,7 +269,11 @@ class Supervisor:
             else:
                 self.execute('cdc', ['prepare-cdc', self.config])
                 self.execute('check-csv', ['check-csv-input', self.csv])
-            self.execute('check-cdc', ['check-cdc-input', self.cdc])
+            check_cdc = ['check-cdc-input', self.cdc]
+            if self.benchmark == 'sysbench':
+                check_cdc.append(str(self.budget['source_events']))
+            self.execute('check-cdc', check_cdc)
+            checked_counts = json.loads((self.directory / 'stages/check-cdc/stdout.json').read_text())['counts']
             document = json.loads((self.root / self.cdc / 'manifest.json').read_text())
             expected_rows = self.budget['initial_rows']
             if sum(document['baseline_rows'].values()) != expected_rows:
@@ -282,13 +287,12 @@ class Supervisor:
                 for phase in expected_workloads:
                     if document['source_evidence']['stages'][phase]['phase_counts']['businessChanges'] <= 0:
                         raise RuntimeError('HyBench phase has no business changes: ' + phase)
-            elif document['counts']['markers'] != 1 or document['counts']['transactions'] != self.budget['source_events'] + 1:
-                raise RuntimeError('Source transaction count or end marker differs from the run budget')
             write(self.directory / 'capture-acceptance.json', dict(status='passed', baseline_rows=expected_rows,
-                  counts=document['counts'], scope='Validated original CSV and complete source CDC input'))
-            if self.benchmark != 'hybench':
+                  counts=checked_counts, scope='Validated original CSV and complete source CDC input'))
+            if self.benchmark != 'hybench' or self.reuse_cdc:
                 self.publication('publish-csv', self.csv, self.budget['cos_uri'])
-            self.execute('baseline', ['prepare-pixels-baseline', self.config, self.csv, self.baseline])
+            if not self.reuse_baseline:
+                self.execute('baseline', ['prepare-pixels-baseline', self.config, self.csv, self.baseline])
             self.execute('check-baseline', ['check-pixels-baseline', self.baseline])
             self.wait('publish-csv')
             self.publication('publish-cdc', self.cdc, self.budget['cos_uri'])
@@ -300,7 +304,7 @@ class Supervisor:
             if manifest['workload_operations'] < self.budget['workload_requests']:
                 raise RuntimeError('Trace has fewer actual workload operations than requested')
             result = json.loads((self.root / self.experiment / 'result.json').read_text())
-            if result['status'] != 'complete' or result['selected_input'] != document['counts']:
+            if result['status'] != 'complete' or result['selected_input'] != checked_counts:
                 raise RuntimeError('Pixels did not apply the complete sealed CDC input')
             write(self.directory / 'trace-acceptance.json', dict(status='passed', baseline_rows=expected_rows,
                   workload_operations=manifest['workload_operations'], selected_input=result['selected_input'],
