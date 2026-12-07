@@ -19,6 +19,8 @@ public class SibenchTest {
         Path root = temporary.getRoot().toPath();
         var settings = org.sibench.config.ConfigValues.object(org.sibench.config.SibenchConfig.read(Path.of("config/sibench.yaml")), "pixels_experiment");
         settings.put("updates", false);
+        // A static experiment applies no updates, so it carries neither an operation target nor a minimum.
+        settings.put("workload_requests", 0);
         settings.put("minimum_workload_requests", 0);
         for (boolean trace : new boolean[] {false, true}) for (boolean configured : new boolean[] {false, true}) {
             settings.put("trace", trace);
@@ -56,6 +58,27 @@ public class SibenchTest {
             assertEquals(2, report.getAsJsonArray("profiles").size());
             assertEquals(0, errors.size());
         }
+    }
+
+    @Test
+    public void replayCheckIdentifiesTheValidatedTraceWithoutLoadingSourceProfiles() throws Exception {
+        Path root = temporary.getRoot().toPath();
+        var trace = org.sibench.adapters.IndexTestSupport.trace(temporary.newFolder().toPath());
+        var runtime = java.util.Map.of("schema_version", 1, "purpose", "sibench",
+                "benchmarks", java.util.Map.of("input", org.sibench.config.BenchmarkFixtures.entry(
+                        root.resolve("missing-source.yaml"), "postgres", root.relativize(trace), "oltp_read_write")),
+                "target", java.util.Map.of("secondary_indexes", java.util.Map.of("enabled", false)),
+                "replay", java.util.Map.of("client_count", 1, "max_in_flight", 8, "request_timeout_seconds", 5,
+                        "write_batch_operations", 1, "write_batch_bytes", 1024));
+        java.nio.file.Files.writeString(root.resolve("runtime.json"), new com.google.gson.Gson().toJson(runtime));
+        var output = new ByteArrayOutputStream(); var errors = new ByteArrayOutputStream();
+        try (var out = new PrintStream(output); var err = new PrintStream(errors)) {
+            assertEquals(errors.toString(), 0, Sibench.run(new String[]{"check-replay", "--root", root.toString(),
+                    "runtime.json", "input"}, out, err));
+        }
+        var report = JsonParser.parseString(output.toString(StandardCharsets.UTF_8)).getAsJsonObject();
+        assertEquals("trace_integrity_and_supply_valid", report.get("status").getAsString());
+        assertEquals(trace.toRealPath().toString(), report.get("trace_directory").getAsString());
     }
 
     @Test

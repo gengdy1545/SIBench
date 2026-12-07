@@ -59,7 +59,7 @@ public class ServiceAcceptanceTest {
         for (String answer : java.util.List.of("correct", "wrong", "missing")) {
             boolean wrong = !answer.equals("correct");
             Path root = temporary.newFolder().toPath();
-            Path trace = ServiceReplayTest.trace(Files.createDirectory(root.resolve("trace")));
+            Path trace = IndexTestSupport.trace(Files.createDirectory(root.resolve("trace")));
             try (var store = VersionedIndexBackend.create(root.resolve("index"), ValueKind.ROW_ID)) {
                 var backend = new IndexBackend() {
                     public IndexDescription describe() { return store.describe(); }
@@ -106,7 +106,7 @@ public class ServiceAcceptanceTest {
 
     @Test(timeout = 30000) public void fullValueCommandAdmitsConfiguredConcurrentWriters() throws Exception {
         Path root = temporary.newFolder().toPath();
-        Path trace = ServiceReplayTest.trace(Files.createDirectory(root.resolve("trace")), 3, 4);
+        Path trace = IndexTestSupport.trace(Files.createDirectory(root.resolve("trace")), 3, 4);
         var writers = new java.util.concurrent.CountDownLatch(3);
         try (var store = VersionedIndexBackend.create(root.resolve("index"), ValueKind.ROW_ID)) {
             var backend = new IndexTestSupport.BlockingBackend() {
@@ -164,7 +164,7 @@ public class ServiceAcceptanceTest {
                     new IndexOperationTrace.Range(IndexKey.ofInt(1), true,
                             IndexKey.ofInt(5), false, false, 0), 20, 4,
                     IndexOperationTrace.SNAPSHOT_SEARCH).withWorkUnitId(11));
-            Path trace = ServiceReplayTest.trace(Files.createDirectory(root.resolve("trace")), 4, 11, operations);
+            Path trace = IndexTestSupport.trace(Files.createDirectory(root.resolve("trace")), 4, 11, operations);
             var simultaneousBatches = new java.util.concurrent.CountDownLatch(2);
             var batches = new java.util.concurrent.atomic.AtomicInteger();
             try (var store = VersionedIndexBackend.create(root.resolve("index"), kind)) {

@@ -22,7 +22,7 @@ public class PixelsSourceCheck {
         String runtime = System.getProperty("sibench.postgres.runtime");
         assertNotNull("Set sibench.postgres.runtime", runtime);
         Path root = Path.of("").toRealPath(), data = temporary.newFolder("csv").toPath();
-        HybenchTest.fixture(data);
+        InputFixtures.hybenchRows(data);
         var source = SourceSchema.hybench(root.resolve("benchmark/HyBench-2024"));
         var engine = SibenchConfig.engine(root, SibenchConfig.read(root.resolve("config/sibench.yaml")), Engine.PIXELS);
         var settings = SibenchConfig.postgresSettings(object(object(engine, "source"), "settings"));

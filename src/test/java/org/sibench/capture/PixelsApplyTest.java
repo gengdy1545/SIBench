@@ -49,7 +49,7 @@ public class PixelsApplyTest {
                     assertTrue(apply.admit());
                     apply.frame(7, ByteBuffer.allocate(8).putLong(11).array());
                     assertFalse(apply.admit());
-                    apply.finish(new CdcInput.Counts(2, 2, 2, 0, 0, 2), Duration.ofSeconds(5));
+                    apply.finish(new CdcInput.Counts(2, 2, 2, 0), Duration.ofSeconds(5));
                     capture.synced(trace::finish, Duration.ofSeconds(5));
                     budget.finish();
                     assertEquals(4L, budget.report().get("effective_requests"));

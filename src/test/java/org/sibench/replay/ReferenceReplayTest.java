@@ -38,13 +38,13 @@ public class ReferenceReplayTest {
                 org.sibench.capture.TransferIndexFixtures.appendRow(writer, row(1, 0, 5, 50));
             }
             try (var writer = new ProtoTrace.Writer(workload, true)) {
-                writer.append(search(0, 1, 1));
-                writer.append(search(1, 10, 1));
-                writer.append(search(2, 20, 1));
-                writer.append(IndexOperationTrace.transaction(0, 6, 7, 7, 0));
+                writer.accept(search(0, 1, 1));
+                writer.accept(search(1, 10, 1));
+                writer.accept(search(2, 20, 1));
+                writer.accept(IndexOperationTrace.transaction(0, 6, 7, 7, 0));
                 org.sibench.capture.TransferIndexFixtures.appendRow(
                         writer, TestOps.op(3, 5, 5, 0, 0, 1, 7, 0, 0, 50, 10, 20, 0, 7, 1));
-                writer.append(IndexOperationTrace.transaction(0, 7, 7, 7, 1));
+                writer.accept(IndexOperationTrace.transaction(0, 7, 7, 7, 1));
             }
             assertThrows(
                     IOException.class,
@@ -95,7 +95,7 @@ public class ReferenceReplayTest {
                 org.sibench.capture.TransferIndexFixtures.appendRow(writer, row(1, 0, 5, 50));
             }
             try (var writer = new ProtoTrace.Writer(workload, true)) {
-                writer.append(IndexOperationTrace.transaction(0, 6, 1, 1, 0));
+                writer.accept(IndexOperationTrace.transaction(0, 6, 1, 1, 0));
                 org.sibench.capture.TransferIndexFixtures.appendRow(
                         writer, TestOps.op(1, 3, 5, 0, 2, 1, 1, 9, 0, 50, 10, 20, 0, 1, 1));
                 org.sibench.capture.TransferIndexFixtures.appendRow(
@@ -104,9 +104,9 @@ public class ReferenceReplayTest {
                         writer, TestOps.op(3, 3, 5, 0, 1, 2, 1, 9, 2, 51, 10, 20, 0, 1, 3));
                 org.sibench.capture.TransferIndexFixtures.appendRow(
                         writer, TestOps.op(4, 5, 5, 0, 0, 2, 1, 0, 0, 51, 10, 20, 0, 1, 4));
-                writer.append(IndexOperationTrace.transaction(0, 7, 1, 1, 4));
-                writer.append(TestOps.op(11, 2, 5, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1));
-                writer.append(TestOps.op(12, 2, 5, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0));
+                writer.accept(IndexOperationTrace.transaction(0, 7, 1, 1, 4));
+                writer.accept(TestOps.op(11, 2, 5, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1));
+                writer.accept(TestOps.op(12, 2, 5, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0));
             }
             for (boolean secondary : new boolean[] {true, false}) {
                 var groupedConfig = new ReplayConfig(secondary, 0, 0, 0, 0, 2, 4096, 60, 3, 1 << 20);

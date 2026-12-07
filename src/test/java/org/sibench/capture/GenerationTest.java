@@ -15,10 +15,10 @@ public class GenerationTest {
     @Rule public TemporaryFolder temporary=new TemporaryFolder();
 
     @Test public void hybenchSelectionAndClientSettingsAreSharedAcrossCapturePaths() throws Exception {
-        var document=GenerationConfigTest.profile("hybench");
+        var document=org.sibench.config.BenchmarkFixtures.profile("hybench");
         var nativeConfig=org.sibench.config.ConfigValues.object(document,"native");
         nativeConfig.putAll(Map.of("clients",3,"xp_transaction_clients",5,"xp_query_clients",7,
-                "phase_duration_minutes",Map.of("tp",2,"xp",4)));
+                "duration_minutes",2,"timeout_minutes",3));
         document.put("native",nativeConfig);
         for(var engine:java.util.List.of(org.sibench.config.Engine.POSTGRES,org.sibench.config.Engine.PIXELS)) {
             var mode=engine==org.sibench.config.Engine.PIXELS?org.sibench.config.BenchmarkSelection.Mode.CDC:org.sibench.config.BenchmarkSelection.Mode.CAPTURE;
@@ -26,70 +26,41 @@ public class GenerationTest {
                 var selection=new org.sibench.config.BenchmarkSelection(Path.of("profile"),"hybench",mode,engine,
                         "hybench",java.util.List.of(workload),Path.of("trace"),true,null);
                 var input=new Generation.Input(selection,document,null,null,null,Map.of(),Map.of(),Map.of());
-                var properties=Generation.hybenchWorkload(input,workload);
+                var properties=Generation.hybenchWorkload(input,false);
                 assertEquals(workload,properties.getProperty("sibench.phase"));
                 assertEquals("3",properties.getProperty("tpclient"));
                 assertEquals("5",properties.getProperty("xtpclient"));
                 assertEquals("7",properties.getProperty("xapclient"));
                 if (engine == org.sibench.config.Engine.PIXELS && workload.equals("xp"))
                     assertThrows(IllegalArgumentException.class, () -> CdcPreparation.requireWorkload(input));
-                assertEquals("2",properties.getProperty("tpRunMins"));
-                assertEquals("4",properties.getProperty("xpRunMins"));
+                else if (workload.equals("tp")) CdcPreparation.requireWorkload(input);
+                assertEquals("2",properties.getProperty(workload+"RunMins"));
+                assertNull(properties.getProperty(workload.equals("tp")?"xpRunMins":"tpRunMins"));
+                // Upstream starts a wall-clock timer only for a positive RunMins value.
+                assertEquals("A source change budget must disable the upstream run timer",
+                        "0",Generation.hybenchWorkload(input,true).getProperty(workload+"RunMins"));
             }
         }
         assertEquals(7,nativeConfig.get("xp_query_clients")); // CDC does not mutate the shared source profile.
     }
 
     @Test public void configuredZeroQueryClientsAreAcceptedWithoutAPathOverride() throws Exception {
-        var document = GenerationConfigTest.profile("hybench");
+        var document = org.sibench.config.BenchmarkFixtures.profile("hybench");
         var selection = new org.sibench.config.BenchmarkSelection(Path.of("profile"), "hybench",
                 org.sibench.config.BenchmarkSelection.Mode.CDC, org.sibench.config.Engine.PIXELS,
                 "hybench", java.util.List.of("xp"), Path.of("trace"), true, null);
         var input = new Generation.Input(selection, document, null, null, null, Map.of(), Map.of(), Map.of());
         CdcPreparation.requireWorkload(input);
-        assertEquals("0", Generation.hybenchWorkload(input,"xp").getProperty("xapclient"));
-        assertThrows(IllegalArgumentException.class, () -> Generation.hybenchWorkload(input,"tp"));
-        var ycsb = org.sibench.config.ConfigValues.object(GenerationConfigTest.profile("ycsb"), "native");
+        assertEquals("0", Generation.hybenchWorkload(input, false).getProperty("xapclient"));
+        var ycsb = org.sibench.config.ConfigValues.object(org.sibench.config.BenchmarkFixtures.profile("ycsb"), "native");
         ycsb.put("seed", 1);
         assertThrows(IllegalArgumentException.class, () -> Generation.validateNative("ycsb", ycsb));
-    }
-
-    @Test public void orderedCdcStagesRequireExplicitDispatchAndRejectIq() throws Exception {
-        var document=GenerationConfigTest.profile("hybench");
-        var n=org.sibench.config.ConfigValues.object(document,"native");
-        n.put("phase_duration_minutes",Map.of("tp",2,"xp",4));document.put("native",n);
-        var selection=new org.sibench.config.BenchmarkSelection(Path.of("profile"),"hybench",
-                org.sibench.config.BenchmarkSelection.Mode.CDC,org.sibench.config.Engine.PIXELS,
-                "hybench",java.util.List.of("tp","xp"),Path.of("trace"),true,null);
-        var input=new Generation.Input(selection,document,null,null,null,Map.of(),Map.of(),Map.of());
-        CdcPreparation.requireWorkload(input);
-        assertThrows(IllegalArgumentException.class,selection::singleWorkload);
-        assertThrows(IllegalArgumentException.class,()->Generation.hybenchWorkload(input,"ap"));
-        for(String phase:selection.workloads()) {
-            var properties=Generation.hybenchWorkload(input,phase);
-            assertEquals(phase,properties.getProperty("sibench.phase"));
-            assertEquals("2",properties.getProperty("tpRunMins"));assertEquals("4",properties.getProperty("xpRunMins"));
-        }
-        n.put("xp_query_clients",1);document.put("native",n);
-        assertThrows(IllegalArgumentException.class,()->CdcPreparation.requireWorkload(input));
-    }
-
-    @Test public void nativeGenerationRejectsStageListsBeforeCheckingBuilds() throws Exception {
-        var root=temporary.getRoot().toPath();
-        Files.writeString(root.resolve("hybench.yaml"),"benchmark: hybench\n");
-        var entry=org.sibench.config.BenchmarkFixtures.entry(root.resolve("hybench.yaml"),"postgres",root.resolve("trace"),"tp");
-        entry.put("workloads",java.util.List.of("tp","xp"));
-        var config=root.resolve("runtime.yaml");
-        Files.writeString(config,new org.yaml.snakeyaml.Yaml().dump(Map.of("schema_version",1,"purpose","sibench","benchmarks",Map.of("hybench",entry))));
-        assertTrue(assertThrows(IllegalArgumentException.class,()->Generation.plan(root,config))
-                .getMessage().contains("Ordered HyBench stages require prepare-cdc"));
-        assertFalse(Files.exists(root.resolve("trace")));
     }
 
     @Test public void disabledGenerationLeavesExistingTraceAndNeedsNoEngineOrCredentials() throws Exception {
         var root=temporary.getRoot().toPath();
         Files.writeString(root.resolve("hybench.yaml"),"benchmark: hybench\n");
-        var trace=InputStoreTest.traceFixture(root.resolve("trace"));
+        var trace=InputFixtures.emptyTrace(root.resolve("trace"));
         byte[] before=Files.readAllBytes(trace.resolve("manifest.json"));
         var entry=org.sibench.config.BenchmarkFixtures.entry(root.resolve("hybench.yaml"),"postgres",trace,"xp");
         entry.put("trace",Map.of("generate",false,"directory",trace.toString(),"upload",Map.of("enabled",true,"path","cos://bucket/traces/hybench")));
@@ -135,7 +106,7 @@ public class GenerationTest {
 
     @Test public void completedTraceMovesToItsSelectedDirectoryWithoutOverwriting() throws Exception {
         var root=temporary.getRoot().toPath();var source=Files.createDirectory(root.resolve("working"));
-        var trace=InputStoreTest.traceFixture(source.resolve("trace"));
+        var trace=InputFixtures.emptyTrace(source.resolve("trace"));
         byte[] before=Files.readAllBytes(trace.resolve("manifest.json"));
         var destination=root.resolve("persistent/ycsb-a");
         var selection=new org.sibench.config.BenchmarkSelection(root.resolve("profile"),"ycsb",
@@ -152,7 +123,7 @@ public class GenerationTest {
 
     @Test public void uploadSetupFailureRetainsThePersistentLocalBundleAndDiagnostic() throws Exception {
         var root=temporary.getRoot().toPath();var source=Files.createDirectory(root.resolve("working"));
-        InputStoreTest.traceFixture(source.resolve("trace"));
+        InputFixtures.emptyTrace(source.resolve("trace"));
         var destination=root.resolve("persistent");
         var selection=new org.sibench.config.BenchmarkSelection(root.resolve("profile"),"ycsb",
                 org.sibench.config.BenchmarkSelection.Mode.API,org.sibench.config.Engine.ROCKSDB,
@@ -183,7 +154,7 @@ public class GenerationTest {
     }
 
     @Test public void ycsbRunsEveryConfiguredWorkloadWithOrWithoutARequestTarget() throws Exception {
-        var document=GenerationConfigTest.profile("ycsb");
+        var document=org.sibench.config.BenchmarkFixtures.profile("ycsb");
         var expected=java.util.List.of("workloada","workloadb","workloadc","workloadf","workloadd","workloade");
         assertEquals(expected,RocksGeneration.workloads(input("ycsb","workloada",document)));
         document.remove("trace");
@@ -191,7 +162,7 @@ public class GenerationTest {
     }
 
     @Test public void queryOnlyWorkloadsRemainEligibleForTheRequestTarget() throws Exception {
-        var document=GenerationConfigTest.profile("sysbench");
+        var document=org.sibench.config.BenchmarkFixtures.profile("sysbench");
         var nativeConfig=org.sibench.config.ConfigValues.object(document,"native");
         nativeConfig.put("rand-type","uniform");
         nativeConfig.put("workloads",Map.of("oltp_point_select",Map.of("script","oltp_point_select","events",10)));

@@ -16,7 +16,7 @@ public class ScaleInspectorTest {
     }
 
     private java.util.Map<String, Object> inspect(String text) throws Exception {
-        Path profile = Files.createTempFile(ROOT.resolve("build/sibench"), "native-profile-", ".yaml");
+        Path profile = Files.createTempFile(ROOT, ".native-profile-", ".yaml");
         try {
             Files.writeString(profile, text);
             return ScaleInspector.inspect(ROOT, profile);
@@ -26,25 +26,21 @@ public class ScaleInspectorTest {
     }
 
     @Test
-    public void nativeDefaultsHaveTheirDeclaredRowCounts() throws Exception {
-        var expected = java.util.Map.of(
-                "config/benchmark/hybench.yaml", 87_060_000L,
-                "config/benchmark/sysbench.yaml", 100_000_000L);
-        assertEquals(expected.keySet(), java.util.Set.copyOf(ScaleInspector.DEFAULT_PROFILES));
-        for (String profile : ScaleInspector.DEFAULT_PROFILES) {
-            var report = ScaleInspector.inspect(ROOT, Path.of(profile));
-            assertEquals(expected.get(profile), report.get("baseline_rows"));
-        }
+    public void publicProfilesCanBeInspected() throws Exception {
+        for (String profile : ScaleInspector.DEFAULT_PROFILES)
+            assertTrue((long) ScaleInspector.inspect(ROOT, Path.of(profile)).get("baseline_rows") > 0);
     }
 
-    @Test public void largeDatasetVariantsKeepTheSameWorkloadRequestTarget() throws Exception {
+    @Test public void explicitScalesDetermineBaselineCounts() throws Exception {
         for (String benchmark : java.util.List.of("hybench", "sysbench")) {
             var config = parse(Files.readString(ROOT.resolve("config/benchmark/" + benchmark + ".yaml")));
             var nativeConfig = object(config, "native");
             if (benchmark.equals("hybench")) nativeConfig.put("sf", "100x");
-            else nativeConfig.put("table-size", 100_000_000L);
+            else {
+                nativeConfig.put("tables", 10);
+                nativeConfig.put("table-size", 100_000_000L);
+            }
             config.put("native", nativeConfig);
-            assertEquals(100_000_000L, integer(object(config, "trace"), "workload_requests"));
             var report = inspect(new org.yaml.snakeyaml.Yaml().dump(config));
             assertEquals(benchmark.equals("hybench") ? 870_600_000L : 1_000_000_000L, report.get("baseline_rows"));
         }

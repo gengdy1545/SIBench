@@ -21,7 +21,7 @@ public class DriverCapacityCheckTest {
                 IndexKey.ofInt(1), 10, 10, 1, 101).withTransaction(10, 1).withWorkUnitId(1).withExpansion(0, 1);
         var second = IndexOperationTrace.write(2, IndexOperationTrace.UPSERT, 1, 0,
                 IndexKey.ofInt(2), 10, 10, 2, 102).withTransaction(10, 2).withWorkUnitId(1).withExpansion(0, 1);
-        Path trace = ServiceReplayTest.trace(temporary.newFolder().toPath(), 2, 1, List.of(
+        Path trace = IndexTestSupport.trace(temporary.newFolder().toPath(), 2, 1, List.of(
                 IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_BEGIN, 10, 10, 0),
                 first, second,
                 IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_COMMIT, 10, 10, 2)));

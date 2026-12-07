@@ -105,6 +105,9 @@ public class CommittedTraceTest {
             writer.accept(transaction(0, TRANSACTION_COMMIT, 4, 4, 0));
         }
         assertEquals(6, budget.count());
+        assertEquals(6L, writer.statistics().get("effective_requests"));
+        var projection = (Map<?, ?>) writer.statistics().get("source_projection");
+        assertEquals(1L, projection.get("excluded_aborted_writes"));
         budget.end();
         var decoded = new ArrayList<Operation>();
         ProtoTrace.read(file, writer.sha256(), writer.logicalSha256(), decoded::add);

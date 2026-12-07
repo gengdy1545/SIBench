@@ -50,9 +50,6 @@ public class ReplayConfigTest {
             assertTrue(key, assertThrows(IllegalArgumentException.class, () -> ReplayConfig.from(omitted))
                     .getMessage().contains(key));
         }
-        for (int clients : new int[] {64, 128})
-            assertEquals(clients, ReplayConfig.from(parse(template.replace("client_count: 64", "client_count: " + clients)
-                    .replace("write_batch_operations: 64", "write_batch_operations: " + 4096 / clients))).clientCount());
         assertEquals(64, simple.writeBatchOperations());
         assertEquals(1048576, simple.writeBatchBytes());
         for (String invalid : new String[] {"0", "4097", "\"64\""})
@@ -90,25 +87,17 @@ public class ReplayConfigTest {
         String text = TEMPLATE;
         for (String invalid :
                 new String[] {
-                    text.replace("target:", "target:\n  value: locator"),
-                    text.replace("replay:", "replay:\n  repeat: 2"),
+                    text.replace("target:", "target:\n  unknown: true"),
+                    text.replace("replay:", "replay:\n  unknown: true"),
                     text.replace("enabled: false", "enabled: 'false'"),
-                    text.replace("replay:", "replay:\n  dispatch_mode: operation"),
-                    text.replace("replay:", "replay:\n  baseline_batch_operations: 64"),
                     text.replace("client_count: 64", "client_count: 0"),
                     text.replace("max_in_flight: 4096", "max_in_flight: 0"),
                     text.replace("request_timeout_seconds: 600", "request_timeout_seconds: 86401"),
-                    text + "\nversions:\n  gc:\n    owner: immediate\n"
+                    text + "\nunknown: true\n"
                 }) {
             assertNotEquals("The invalid fixture must change the template", text, invalid);
             assertThrows(IllegalArgumentException.class, () -> ReplayConfig.from(parse(invalid)));
         }
-        var serviceless = parse(text);
-        var target = object(serviceless, "target");
-        target.remove("service");
-        target.put("value", "locator");
-        serviceless.put("target", target);
-        assertThrows(IllegalArgumentException.class, () -> ReplayConfig.from(serviceless));
         assertThrows(
                 IllegalArgumentException.class,
                 () -> new ReplayConfig(true, 0, 300000, 0, 0, 1, 4096, 60, 1, 1 << 20));

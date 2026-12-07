@@ -27,9 +27,11 @@ public final class ReplayInput {
     }
 
     public static Map<String, Object> check(Path directory, ReplayConfig config) throws IOException {
+        directory = directory.toRealPath();
         var input = prepare(directory, config);
         var counts = checkStream(input.baseline(), config, false);
         input.preflight().put("baseline", counts);
+        input.preflight().put("trace_directory", directory.toString());
         return input.preflight();
     }
 

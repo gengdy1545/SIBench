@@ -75,11 +75,13 @@ public final class PixelsBaseline {
         json(output.resolve("effective-config.json"), runtime);
         json(output.resolve("engine-build.json"), identity);
         long started = System.nanoTime();
+        var timings = new LinkedHashMap<String, Double>();
         try {
             var expected = rows(document);
             Path prepared = output.resolve("load");
             var paths = tablePaths(csv);
             String spec = convert(csv, source, prepared, positive(object(settings, "load"), "rows_per_file"));
+            timings.put("conversion_seconds", (System.nanoTime() - started) / 1e9);
             String deployment = string(settings, "pixels_host");
             try (var host = deployment.equals("local") ? PixelsHost.local(build, output.resolve("pixels"), new Gson().toJsonTree(identity).getAsJsonObject())
                     : PixelsHost.Client.connect(deployment, PixelsExperiment.hostToken(), new Gson().toJsonTree(identity).getAsJsonObject())) {
@@ -89,6 +91,7 @@ public final class PixelsBaseline {
                 json(output.resolve("pixels-host.json"), Map.of("deployment", deployment, "directory", pixels.get("directory"),
                         "data_uri", pixels.get("data_uri"), "build", host.identity()));
                 host.call(Map.of("op", "create", "schema", "postgres", "table", "baseline", "spec", targetSchema(spec)), timeout);
+                long uploadStarted = System.nanoTime();
                 for (var table : paths.keySet()) {
                     try (var files = Files.list(prepared.resolve(table))) {
                         for (Path file : files.sorted().toList()) { host.upload(table, file.getFileName().toString(), file, timeout); Files.delete(file); }
@@ -96,12 +99,17 @@ public final class PixelsBaseline {
                     Files.delete(prepared.resolve(table));
                 }
                 Files.delete(prepared);
+                timings.put("upload_seconds", (System.nanoTime() - uploadStarted) / 1e9);
+                long loadStarted = System.nanoTime();
                 var loaded = host.call(Map.of("op", "load", "schema", "postgres", "tables", List.copyOf(expected.keySet()),
                         "rows_per_file", positive(object(settings, "load"), "rows_per_file"), "threads", positive(object(settings, "load"), "threads")), timeout);
+                timings.put("load_seconds", (System.nanoTime() - loadStarted) / 1e9);
                 var actual = new LinkedHashMap<String, Long>();
                 loaded.getAsJsonObject("rows").entrySet().forEach(e -> actual.put(e.getKey(), e.getValue().getAsLong()));
                 Generation.requireRows(expected, actual);
+                long exportStarted = System.nanoTime();
                 var inventory = host.call(Map.of("op", "export-baseline", "tables", List.copyOf(expected.keySet())), timeout).getAsJsonObject("baseline");
+                timings.put("export_seconds", (System.nanoTime() - exportStarted) / 1e9);
                 host.call(Map.of("op", "stop"), timeout);
                 for (String field : List.of("schema", "source_ddl")) {
                     var descriptor = document.getAsJsonObject(field);
@@ -122,7 +130,7 @@ public final class PixelsBaseline {
                 json(output.resolve("manifest.json"), manifest);
                 host.call(Map.of("op", "delete"), timeout);
                 var result = Map.<String, Object>of("status", "complete", "seconds", (System.nanoTime() - started) / 1e9,
-                        "manifest_sha256", Digests.sha256(output.resolve("manifest.json")), "data_uri", manifest.get("data_uri").getAsString());
+                        "timings", timings, "manifest_sha256", Digests.sha256(output.resolve("manifest.json")), "data_uri", manifest.get("data_uri").getAsString());
                 json(output.resolve("result.json"), result);
                 return result;
             }

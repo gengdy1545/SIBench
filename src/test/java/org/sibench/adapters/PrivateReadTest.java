@@ -62,10 +62,10 @@ public class PrivateReadTest {
             var futures = new ArrayList<java.util.concurrent.Future<?>>();
             try {
                 for (String value : List.of("left", "right")) futures.add(executor.submit(() -> {
-                    var channel = IndexServerTest.channel(server.port());
+                    var channel = IndexTestSupport.channel(server.port());
                     try {
                         start.await();
-                        var api = IndexServerTest.stub(channel);
+                        var api = IndexTestSupport.stub(channel);
                         var request = GetRequest.newBuilder().setKey(bytes("k")).addLocalWrites(put("k", value, 0)).build();
                         for (int i = 0; i < 10; i++) {
                             assertEquals(bytes(value), api.get(request).getValue());

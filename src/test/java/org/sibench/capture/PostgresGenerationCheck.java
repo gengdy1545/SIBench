@@ -49,10 +49,10 @@ public class PostgresGenerationCheck {
         Path root=Path.of("").toRealPath();
         Path output=Files.createTempDirectory(root.resolve("results/capture"),"hybench-query-stages-");
         Path configuration=settings(root,output);
-        var document=GenerationConfigTest.profile("hybench");var n=object(document,"native");
+        var document=org.sibench.config.BenchmarkFixtures.profile("hybench");var n=object(document,"native");
         String client=System.getProperty("sibench.hybench.build");assertNotNull("Set sibench.hybench.build",client);
         n.put("build_directory",client);n.put("sf","1x");n.put("timeout_minutes",2);
-        n.put("phase_duration_minutes",Map.of("tp",1,"xp",1));
+        n.put("duration_minutes",1);
         for(String key:java.util.List.of("clients","xp_transaction_clients","xp_query_clients"))n.put(key,1);
         n.put("parameters",Map.of("customer_number",300,"company_number",2,"transfer_number",6000,
                 "checking_number",600,"loanapps_number",600,"loantrans_number",600));
@@ -90,12 +90,12 @@ public class PostgresGenerationCheck {
         Path root = Path.of("").toRealPath();
         Path output = Files.createTempDirectory(root.resolve("results/capture"), "hybench-xp-no-iq-");
         Path configuration = settings(root, output);
-        var document = GenerationConfigTest.profile("hybench");
+        var document = org.sibench.config.BenchmarkFixtures.profile("hybench");
         var n = object(document, "native");
         n.put("build_directory", System.getProperty("sibench.hybench.build"));
         n.put("sf", "1x"); n.put("clients", 1); n.put("xp_transaction_clients", 1);
         n.put("xp_query_clients", 0); n.put("timeout_minutes", 1);
-        n.put("phase_duration_minutes", Map.of("tp",1,"xp",1));
+        n.put("duration_minutes", 1);
         n.put("parameters", Map.of("customer_number", 300, "company_number", 2, "transfer_number", 6000,
                 "checking_number", 600, "loanapps_number", 600, "loantrans_number", 600));
         document.put("native", n);
@@ -159,7 +159,7 @@ public class PostgresGenerationCheck {
     private static Path settings(Path root,Path output) throws Exception {
         String runtime=System.getProperty("sibench.postgres.runtime"),client=System.getProperty("sibench.sysbench.build");
         assertNotNull(runtime);assertNotNull(client);
-        var document=GenerationConfigTest.profile("sysbench");var config=object(document,"native");
+        var document=org.sibench.config.BenchmarkFixtures.profile("sysbench");var config=object(document,"native");
         config.put("tables",2);config.put("table-size",512);config.put("threads",2);config.put("prepare_threads",2);
         config.put("build_directory",client);
         config.put("rand-type","uniform");
@@ -180,7 +180,7 @@ public class PostgresGenerationCheck {
         String runtime=System.getProperty("sibench.postgres.runtime"),client=System.getProperty("sibench.sysbench.build");
         assertNotNull(runtime);assertNotNull(client);
         Path root=Path.of("").toRealPath(),output=temporary.getRoot().toPath(),sockets=Files.createTempDirectory("pg-generation-");
-        var document=GenerationConfigTest.profile("sysbench");var config=object(document,"native");
+        var document=org.sibench.config.BenchmarkFixtures.profile("sysbench");var config=object(document,"native");
         config.put("tables",2L);config.put("table-size",512L);config.put("threads",2L);config.put("prepare_threads",2L);
         config.put("timeout_minutes",1L);
         var workloads=new LinkedHashMap<String,Object>();

@@ -25,8 +25,7 @@ record CdcRecovery(Path working, Path input) {
         for (String file : List.of("manifest.json", "cdc", "result.json"))
             require(!Files.exists(input.resolve(file)), "Source recovery requires an unfinished pre-CDC input: " + file);
         require(!Files.exists(working.resolve("sink")), "Source recovery cannot resume an existing CDC sink");
-        for (String phase : selected.selection().workloads())
-            require(!Files.exists(working.resolve(phase)), "Source workload has already started");
+        require(!Files.exists(working.resolve(selected.selection().singleWorkload())), "Source workload has already started");
         require(Files.isRegularFile(working.resolve("load/prepare.command")), "Missing original source prepare evidence");
         require(Files.isRegularFile(working.resolve("database/data/PG_VERSION"))
                 && !Files.exists(working.resolve("database/data/postmaster.pid")), "Source recovery requires a stopped retained database");

@@ -71,7 +71,7 @@ public final class CdcPreparation {
 
     static void requireWorkload(Generation.Input input) {
         if (input.selection().benchmark().equals("sysbench")) SysbenchInputs.requireWorkload(input);
-        else if (input.selection().workloads().contains("xp"))
+        else if (input.selection().singleWorkload().equals("xp"))
             require(integer(input.nativeConfig(), "xp_query_clients") == 0,
                     "Pixels CDC requires HyBench native.xp_query_clients: 0; configure the upstream workload explicitly");
     }
@@ -86,8 +86,13 @@ public final class CdcPreparation {
         var build = plan.engines().get(Engine.PIXELS);
         boolean sysbench = input.selection().benchmark().equals("sysbench");
         if (!sysbench) HybenchInputs.requireCompatible(csv, input);
+        // The Pixels operation target bounds the captured changes; Sysbench counts its own events.
+        long operationTarget = sysbench ? 0 : Generation.pixelsRequestTarget(plan.runtime());
         Path working = input.output(), output = inputDirectory(working, build.settings());
         if (csv != null) InputFiles.requireSeparate(output, csv.directory());
+        String workload = input.selection().singleWorkload();
+        Path stage = working.resolve(workload);
+        var budget = SourceChangeBudget.of(input.nativeConfig(), workload, operationTarget, stage.resolve("budget.stop"));
         Files.createDirectories(working.getParent());
         Files.createDirectory(working);
         Files.createDirectories(output.getParent());
@@ -117,12 +122,18 @@ public final class CdcPreparation {
                 String url = "jdbc:postgresql://127.0.0.1:" + database.port() + "/postgres?user=sibench&ApplicationName=sibench:hybench";
                 Path spec = output.resolve("pixels-schema.tsv");
                 if (sysbench) {
-                    if (recovery == null) PostgresSysbench.cdc(plan, input, database, working.resolve("load"), true, () -> {});
+                    if (recovery == null) {
+                        long loadStarted = System.nanoTime();
+                        PostgresSysbench.cdc(plan, input, database, working.resolve("load"), true, () -> {});
+                        timings.put("baseline_load_seconds", seconds(loadStarted));
+                    }
+                    long exportStarted = System.nanoTime();
                     try (var connection = database.connect("baseline-export")) {
                         if (recovery != null) CdcRecovery.requireBeforeCapture(connection);
                         csv = SysbenchInputs.export(output.resolve("baseline-input"), input, connection,
                                 recovery == null ? null : recovery.input().resolve("baseline-input/baseline"));
                     }
+                    timings.put("baseline_export_seconds", seconds(exportStarted));
                     // The CDC manifest references these nested CSVs directly. Only small descriptors
                     // are copied, so remote filesystems need neither hard links nor a second CSV set.
                     for (String field : List.of("schema", "source_ddl")) {
@@ -132,8 +143,12 @@ public final class CdcPreparation {
                     }
                 }
                 try (var connection = database.connect("load")) {
-                    if (!sysbench) Generation.requireRows(input.baselineRows(), Hybench.load(connection, input.source().source(),
-                            output.resolve("native/Data_" + string(input.nativeConfig(), "sf"))));
+                    if (!sysbench) {
+                        long loadStarted = System.nanoTime();
+                        Generation.requireRows(input.baselineRows(), Hybench.load(connection, input.source().source(),
+                                output.resolve("native/Data_" + string(input.nativeConfig(), "sf"))));
+                        timings.put("baseline_load_seconds", seconds(loadStarted));
+                    }
                     prepareSource(connection, input.source());
                 }
                 timings.put("baseline_preparation_seconds", seconds(started));
@@ -141,27 +156,24 @@ public final class CdcPreparation {
                 try (var capture = CdcCapture.start(build.directory(), build.settings(), working.resolve("sink"),
                         spec, database.port(), output.resolve("cdc"))) {
                     awaitSlot(database, capture.process(), capture::check);
-                    var stages = new LinkedHashMap<String, Object>();
-                    int markerNumber = 0;
-                    for (String workload : input.selection().workloads()) {
-                        Path stage = Files.createDirectory(working.resolve(workload));
-                        var before = capture.counts();
-                        long workloadStart = System.nanoTime();
-                        if (sysbench) PostgresSysbench.cdc(plan, input, database, stage, false, capture::check);
-                        else Generation.hybench(input, stage, false, workload, url, null, null, capture::check);
-                        String id = marker(database, capture, ++markerNumber);
-                        var after = capture.counts();
-                        var phaseCounts = new CdcInput.Counts(after.transactions() - before.transactions(),
-                                after.changes() - before.changes(), after.businessChanges() - before.businessChanges(),
-                                after.markers() - before.markers(), after.emptyTransactions() - before.emptyTransactions(),
-                                after.businessTransactions() - before.businessTransactions());
-                        stages.put(workload, Map.of("marker_transaction", id, "counts", after, "phase_counts", phaseCounts,
-                                "seconds", seconds(workloadStart), "summary_sha256", Digests.sha256(stage.resolve("summary.json"))));
-                    }
+                    Files.createDirectory(stage);
+                    long workloadStart = System.nanoTime();
+                    if (sysbench) PostgresSysbench.cdc(plan, input, database, stage, false, capture::check);
+                    // The client polls the stop file this check writes once CDC has captured the bound.
+                    else Generation.hybench(input, stage, false, url, budget.enabled() ? budget.stop() : null,
+                            budget.enabled(), null, () -> { capture.check(); budget.observe(capture.counts()); });
+                    double clientSeconds = seconds(workloadStart);
+                    long drainStarted = System.nanoTime();
+                    String id = marker(database, capture, 1);
+                    var counts = capture.counts();
+                    var stageEvidence = new LinkedHashMap<String, Object>(Map.of("marker_transaction", id,
+                            "seconds", seconds(workloadStart), "client_seconds", clientSeconds,
+                            "drain_seconds", seconds(drainStarted), "summary_sha256", Digests.sha256(stage.resolve("summary.json"))));
+                    if (!sysbench) stageEvidence.put("source_budget", budget.accounting(counts));
                     capture.finish();
                     if (sysbench) {
                         long events = positive(object(object(input.nativeConfig(), "workloads"), input.selection().singleWorkload()), "events");
-                        CdcInput.requireSysbenchEvents(capture.counts(), events);
+                        CdcInput.requireSysbenchEvents(capture.counts(), capture.businessTransactions(), events);
                     }
                     database.close();
                     if (!working.equals(output)) CdcInput.awaitClosedFileSizes(output, DRAIN);
@@ -177,8 +189,10 @@ public final class CdcPreparation {
                     evidence.put("workloads", input.selection().workloads());
                     evidence.put("workload_scope", sysbench
                             ? "Sysbench oltp_read_write; point/range SELECTs disabled; configured transaction events, no Index Trace request budget"
-                            : "HyBench " + input.selection().workloads() + "; AP and IQ disabled; configured duration, no Index Trace request budget");
-                    evidence.put("stages", stages);
+                            : "HyBench " + workload + "; AP and IQ disabled; " + (budget.enabled()
+                                    ? "captured business-change budget; final index-operation target checked at Trace export"
+                                    : "configured workload duration"));
+                    evidence.put("stages", Map.of(workload, stageEvidence));
                     evidence.put("effective_config_sha256", Digests.sha256(output.resolve("effective-config.json")));
                     if (!sysbench) evidence.put("parameters_sha256", Digests.sha256(output.resolve("native/parameters/parameters.toml")));
                     var baseline = csv;

@@ -1,6 +1,7 @@
 package org.sibench.capture;
 
 import static org.junit.Assert.assertEquals;
+import static org.sibench.capture.VersionedOperations.*;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
@@ -26,82 +27,8 @@ import java.util.Random;
 public class IndexReferenceSpillTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
-    public static final int TABLE = 5, ROWS = 300, VALUES = 17;
-
     private static IndexReferenceReplay.Settings tiny(Path directory) {
         return new IndexReferenceReplay.Settings(directory, 40, 3, 200);
-    }
-
-    /** Baseline rows in shuffled order (the secondary run is not in PK order), then versions. */
-    public static List<Operation> stream(boolean rowIds, long seed) throws Exception {
-        var random = new Random(seed);
-        var operations = new ArrayList<Operation>();
-        var order = new ArrayList<Integer>();
-        for (int id = 1; id <= ROWS; id++) order.add(id);
-        java.util.Collections.shuffle(order, random);
-        long event = 0;
-        for (int id : order) {
-            Operation primary =
-                    IndexOperationTrace.write(
-                            ++event, IndexOperationTrace.INSERT, TABLE, 0, IndexKey.ofInt(id),
-                            0, 1 + id / 100, id, id);
-            operations.add(primary);
-            operations.add(primary.withIndex(1, IndexKey.ofInt(id % VALUES), IndexOperationTrace.INSERT));
-            operations.add(primary.withIndex(2, IndexKey.ofInt(id % 5), IndexOperationTrace.INSERT));
-        }
-        int top = ROWS + 41;
-        int[] value1 = new int[top], value2 = new int[top];
-        boolean[] alive = new boolean[top];
-        long[] rowId = new long[top];
-        for (int id = 1; id <= ROWS; id++) {
-            value1[id] = id % VALUES;
-            value2[id] = id % 5;
-            alive[id] = true;
-            rowId[id] = id;
-        }
-        long version = 0, nextRow = 1_000;
-        for (int round = 0; round < 120; round++) {
-            version++;
-            long transaction = version;
-            int ordinal = 0;
-            for (int n = 1 + random.nextInt(3); n > 0; n--) {
-                int id = 1 + random.nextInt(ROWS + 40);
-                ordinal++;
-                if (alive[id] && random.nextInt(5) == 0) {
-                    Operation delete =
-                            IndexOperationTrace.write(
-                                            ++event, IndexOperationTrace.LOGICAL_DELETE, TABLE, 0,
-                                            IndexKey.ofInt(id), version, 0, 0, rowId[id])
-                                    .withTransaction(transaction, ordinal);
-                    operations.add(delete);
-                    operations.add(delete.withIndex(1, IndexKey.ofInt(value1[id]), IndexOperationTrace.LOGICAL_DELETE));
-                    operations.add(delete.withIndex(2, IndexKey.ofInt(value2[id]), IndexOperationTrace.LOGICAL_DELETE));
-                    alive[id] = false;
-                    continue;
-                }
-                // An insert, or a reinsert after a delete, is a new row identity.
-                if (!alive[id]) rowId[id] = ++nextRow;
-                int newOne = random.nextInt(VALUES), newTwo = random.nextInt(5);
-                Operation upsert =
-                        IndexOperationTrace.write(
-                                        ++event, IndexOperationTrace.UPSERT, TABLE, 0, IndexKey.ofInt(id),
-                                        version, 77, event, rowId[id])
-                                .withTransaction(transaction, ordinal);
-                operations.add(upsert);
-                if (alive[id]) {
-                    if (value1[id] != newOne)
-                        operations.add(upsert.withIndex(1, IndexKey.ofInt(value1[id]), IndexOperationTrace.LOGICAL_DELETE));
-                    if (value2[id] != newTwo)
-                        operations.add(upsert.withIndex(2, IndexKey.ofInt(value2[id]), IndexOperationTrace.LOGICAL_DELETE));
-                }
-                operations.add(upsert.withIndex(1, IndexKey.ofInt(newOne), IndexOperationTrace.UPSERT));
-                operations.add(upsert.withIndex(2, IndexKey.ofInt(newTwo), IndexOperationTrace.UPSERT));
-                value1[id] = newOne;
-                value2[id] = newTwo;
-                alive[id] = true;
-            }
-        }
-        return operations;
     }
 
     private static void apply(IndexReferenceReplay model, List<Operation> operations) throws Exception {
@@ -157,7 +84,7 @@ public class IndexReferenceSpillTest {
     public void spilledAndInMemoryModelsGiveTheSameAnswers() throws Exception {
         for (boolean rowIds : new boolean[] {false, true}) {
             for (long seed : new long[] {1, 2, 3}) {
-                var operations = stream(rowIds, seed);
+                var operations = stream(seed);
                 long last = operations.stream().mapToLong(Operation::version).max().orElse(0);
                 Path directory = temporary.newFolder().toPath().resolve("spill");
                 try (var memory = new IndexReferenceReplay(rowIds, true);
@@ -176,7 +103,7 @@ public class IndexReferenceSpillTest {
     @Test
     public void modelsSharingAConfiguredDirectoryNeverMeetEachOthersFiles() throws Exception {
         Path directory = temporary.newFolder().toPath().resolve("shared");
-        var operations = stream(false, 2);
+        var operations = stream(2);
         try (var first = new IndexReferenceReplay(false, true, tiny(directory));
                 var second = new IndexReferenceReplay(false, true, tiny(directory))) {
             apply(first, operations);
@@ -199,7 +126,7 @@ public class IndexReferenceSpillTest {
     public void closeRemovesTheTemporaryDirectoryOfAnUnnamedWorkspace() throws Exception {
         var settings = new IndexReferenceReplay.Settings(null, 10, 2, 100);
         var model = new IndexReferenceReplay(true, true, settings);
-        apply(model, stream(true, 4));
+        apply(model, stream(4));
         assertNotNull(model.lookupPrimary(TABLE, IndexKey.ofInt(1), 0));
         model.close();
         // A closed model holds no spill state of its own and can be closed again.
@@ -210,7 +137,7 @@ public class IndexReferenceSpillTest {
     public void aModelThatNeverSpillsLeavesNoFiles() throws Exception {
         Path directory = temporary.getRoot().toPath().resolve("untouched");
         try (var model = new IndexReferenceReplay(true, true, new IndexReferenceReplay.Settings(directory, 1_000_000, 1_000_000, 1 << 20))) {
-            apply(model, stream(true, 6));
+            apply(model, stream(6));
             assertFalse(Files.exists(directory));
         }
         assertFalse(Files.exists(directory));

@@ -48,7 +48,7 @@ public class IndexOperationTraceTest {
                     IndexOperationTrace.search(
                             4, 5, 0, new Range(null, false, null, false, false, 0), 0, 9, IndexOperationTrace.SNAPSHOT_SEARCH));
             try (var writer = new ProtoTrace.Writer(file, true)) {
-                for (Operation operation : written) writer.append(operation);
+                for (Operation operation : written) writer.accept(operation);
             }
             var decoded = new ArrayList<Operation>();
             ProtoTrace.read(file, null, null, decoded::add);
@@ -98,7 +98,7 @@ public class IndexOperationTraceTest {
                             IndexOperationTrace.write(
                                     1, IndexOperationTrace.INSERT, 70000, 0, IndexKey.ofInt(1), 0,
                                     1, 0, 1)))
-                assertThrows(IOException.class, () -> writer.append(invalid));
+                assertThrows(IOException.class, () -> writer.accept(invalid));
         } finally {
             Files.deleteIfExists(file);
         }
@@ -122,14 +122,14 @@ public class IndexOperationTraceTest {
             var end = IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_COMMIT, 1, 1, 0);
             try (var writer = new ProtoTrace.Writer(file, true)) {
                 // Resolve a source slot before querying its committed snapshot.
-                writer.append(begin);
-                writer.append(end);
-                writer.append(search);
+                writer.accept(begin);
+                writer.accept(end);
+                writer.accept(search);
                 // A search that also carries a version is ambiguous and must not be written.
                 assertThrows(
                         IOException.class,
                         () ->
-                                writer.append(
+                                writer.accept(
                                         new Operation(
                                                 1, 2, 3, 0, 0, null, null, 1, 0, 0, 0, 1, 0, 0,
                                                 1, 0, 0, 0, IndexKey.ofInt(1), IndexKey.ofInt(1),
@@ -163,7 +163,7 @@ public class IndexOperationTraceTest {
                             IndexOperationTrace.search(3, 5, 1, point, null, 0, 2, union, 0, 2),
                             IndexOperationTrace.search(3, 5, 1, Range.equal(IndexKey.ofInt(8)), null, 0, 2, union, 1, 2));
             try (var writer = new ProtoTrace.Writer(file, true)) {
-                for (Operation operation : written) writer.append(operation);
+                for (Operation operation : written) writer.accept(operation);
             }
             var decoded = new ArrayList<Operation>();
             ProtoTrace.read(file, null, null, decoded::add);
@@ -191,7 +191,7 @@ public class IndexOperationTraceTest {
             Path target = Files.createTempFile("sibench-invalid-", ".pb.zst");
             Files.delete(target);
             try (var writer = new ProtoTrace.Writer(target, true)) {
-                assertThrows(IOException.class, () -> writer.append(invalid));
+                assertThrows(IOException.class, () -> writer.accept(invalid));
             } finally {
                 Files.deleteIfExists(target);
             }

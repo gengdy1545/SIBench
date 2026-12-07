@@ -23,29 +23,8 @@ public class InputStoreTest {
     private java.util.function.Consumer<String> afterGet = key -> {};
     private int uploads;
 
-    static Path traceFixture(Path directory) throws Exception {
-        Files.createDirectories(directory);
-        var manifest = new com.google.gson.JsonObject();
-        manifest.addProperty("output", "proto");
-        manifest.add("value_kinds", new com.google.gson.Gson().toJsonTree(java.util.List.of("row_id")));
-        for (String count : java.util.List.of("baseline_rows", "source_work_units", "baseline_operations", "workload_operations", "last_resolved_version"))
-            manifest.addProperty(count, 0);
-        var streams = new com.google.gson.JsonObject();
-        for (String stream : java.util.List.of("baseline", "workload")) {
-            var writer = new ProtoTrace.Writer(directory.resolve(stream + ".pb.zst"), false);
-            writer.close();
-            streams.add(stream, new com.google.gson.Gson().toJsonTree(ProtoTrace.file(writer)));
-            manifest.addProperty(stream + "_trace_sha256", ProtoTrace.identity(writer.logicalSha256(), writer.count()));
-        }
-        manifest.add("proto_files", streams);
-        try (var units = new com.github.luben.zstd.ZstdOutputStream(Files.newOutputStream(directory.resolve(WorkUnits.FILE)))) { }
-        manifest.addProperty("work_units_sha256", java.util.HexFormat.of().formatHex(org.sibench.config.Digests.digest().digest(new byte[0])));
-        Files.writeString(directory.resolve("manifest.json"), manifest.toString());
-        return directory;
-    }
-
     @Test public void traceRoundTripPreservesEveryByteAndRejectsIncompleteSources() throws Exception {
-        Path trace = traceFixture(temporary.getRoot().toPath().resolve("trace"));
+        Path trace = InputFixtures.emptyTrace(temporary.getRoot().toPath().resolve("trace"));
         try (var store = store()) {
             var receipt = store.publish(trace);
             Path restored = temporary.getRoot().toPath().resolve("restored-trace");
@@ -59,7 +38,7 @@ public class InputStoreTest {
     }
 
     @Test public void tracePublicationDetectsSameSizeRemoteCorruptionBeforePublishingInventory() throws Exception {
-        Path trace = traceFixture(temporary.getRoot().toPath().resolve("trace"));
+        Path trace = InputFixtures.emptyTrace(temporary.getRoot().toPath().resolve("trace"));
         beforeHead = key -> {
             if (objects.containsKey(key)) {
                 byte[] corrupted = objects.get(key).clone(); corrupted[0] ^= 1; objects.put(key, corrupted);
@@ -73,7 +52,7 @@ public class InputStoreTest {
     }
 
     @Test public void tracePublicationRejectsChangedWorkUnitBytes() throws Exception {
-        Path trace = traceFixture(temporary.getRoot().toPath().resolve("trace"));
+        Path trace = InputFixtures.emptyTrace(temporary.getRoot().toPath().resolve("trace"));
         try (var units = new com.github.luben.zstd.ZstdOutputStream(Files.newOutputStream(trace.resolve(WorkUnits.FILE)))) {
             units.write("wrong source events".getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
@@ -84,7 +63,7 @@ public class InputStoreTest {
     }
 
     @Test public void traceInventoryCannotSubstitutePayloadBytesOrSizes() throws Exception {
-        Path trace = traceFixture(temporary.getRoot().toPath().resolve("trace"));
+        Path trace = InputFixtures.emptyTrace(temporary.getRoot().toPath().resolve("trace"));
         try (var store = store()) {
             var receipt = store.publish(trace);
             for (boolean resize : new boolean[] {false, true}) {
@@ -114,7 +93,7 @@ public class InputStoreTest {
     }
 
     @Test public void fetchKeepsTheManifestHiddenUntilValidationFinishes() throws Exception {
-        Path trace = traceFixture(temporary.getRoot().toPath().resolve("trace"));
+        Path trace = InputFixtures.emptyTrace(temporary.getRoot().toPath().resolve("trace"));
         Path output = temporary.getRoot().toPath().resolve("download");
         try (var store = store()) {
             var receipt = store.publish(trace);
@@ -126,7 +105,7 @@ public class InputStoreTest {
     }
 
     @Test public void publishesContentOnceAndRestoresAVerifiedIndependentInput() throws Exception {
-        var input = CsvInputTest.fixture(temporary.newFolder("source").toPath());
+        var input = InputFixtures.csv(temporary.newFolder("source").toPath());
         Files.writeString(input.output().resolve("private-settings.properties"), "secret=local-only");
         String original = CsvInput.open(input.output()).sha256();
         try (var store = store()) {
@@ -145,7 +124,7 @@ public class InputStoreTest {
     }
 
     @Test public void columnarManifestRoundTripPreservesRemoteBindingsWithoutCopyingData() throws Exception {
-        Path input = PixelsBaselineTest.fixture(temporary.newFolder("csv").toPath(), temporary.newFolder("baseline").toPath());
+        Path input = InputFixtures.pixelsBaseline(temporary.newFolder("csv").toPath(), temporary.newFolder("baseline").toPath());
         var original = PixelsBaseline.open(input);
         try (var store = store()) {
             var receipt = store.publish(input);
@@ -158,7 +137,7 @@ public class InputStoreTest {
     }
 
     @Test public void corruptRemoteObjectsCannotPublishALocalManifest() throws Exception {
-        var input = CsvInputTest.fixture(temporary.newFolder("source").toPath());
+        var input = InputFixtures.csv(temporary.newFolder("source").toPath());
         try (var store = store()) {
             var receipt = store.publish(input.output());
             var manifest = CsvInput.open(input.output()).manifest();
@@ -171,7 +150,7 @@ public class InputStoreTest {
     }
 
     @Test public void inventoryFilesOutsideTheInputManifestAreRejected() throws Exception {
-        var input = CsvInputTest.fixture(temporary.newFolder("source").toPath());
+        var input = InputFixtures.csv(temporary.newFolder("source").toPath());
         try (var store = store()) {
             var receipt = store.publish(input.output());
             var inventory = com.google.gson.JsonParser.parseString(new String(objects.get("inputs/manifests/"
@@ -270,7 +249,7 @@ public class InputStoreTest {
     }
 
     @Test public void publishNeverStoresBytesThatChangedAfterValidation() throws Exception {
-        var input = CsvInputTest.fixture(temporary.newFolder("source").toPath());
+        var input = InputFixtures.csv(temporary.newFolder("source").toPath());
         var file = CsvInput.open(input.output()).manifest().getAsJsonObject("baseline_files").getAsJsonObject("customer.csv");
         Path csv = input.output().resolve(file.get("path").getAsString());
         String key = "inputs/objects/" + file.get("sha256").getAsString();

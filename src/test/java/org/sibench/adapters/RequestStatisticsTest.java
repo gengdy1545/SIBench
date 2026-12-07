@@ -7,7 +7,7 @@ import java.util.Arrays;
 import java.util.stream.Collectors;
 import org.junit.Test;
 
-public class CloudRocksStoreTest {
+public class RequestStatisticsTest {
     @Test
     public void requestLatencyBoundsIncludeFailedRequestsAndMatchHandComputedRanks() throws Exception {
         // Nine observed durations: 0, 1, 2, 5, 6, 7, 8, 17, 32 us. Nearest-rank p50=6, p95=p99=32.

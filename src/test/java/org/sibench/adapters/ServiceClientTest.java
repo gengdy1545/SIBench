@@ -1,7 +1,7 @@
 package org.sibench.adapters;
 
 import static org.junit.Assert.*;
-import static org.sibench.adapters.TraceRequestsTest.send;
+import static org.sibench.adapters.IndexTestSupport.send;
 
 import org.junit.Test;
 import com.google.protobuf.Message;
@@ -140,7 +140,7 @@ public class ServiceClientTest {
     private static org.sibench.replay.ReplayTarget.SendHandle batch(ServiceClient client, long sequence, Operation... operations)
             throws IOException {
         var stored = new ArrayList<TraceOperation>();
-        for (var operation : operations) stored.add(TraceRequestsTest.stored(operation));
+        for (var operation : operations) stored.add(IndexTestSupport.stored(operation));
         return client.sendBatch(sequence, List.of(operations), stored);
     }
 

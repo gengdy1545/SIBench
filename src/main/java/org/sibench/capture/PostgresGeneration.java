@@ -107,7 +107,7 @@ final class PostgresGeneration {
     /** Upstream CSVs are generated once and loaded with the same native DDL/COPY as PostgreSQL. */
     private static void loadHybench(Generation.Plan plan,Generation.Input input,PostgresDatabase database,Path output,String url)throws Exception {
         Path load=Files.createDirectory(output.resolve("load"));
-        Generation.hybench(input,load,true,null,url,null,input.timeout(),()->{});
+        Generation.hybench(input,load,true,url,null,false,input.timeout(),()->{});
         Path data=output.resolve("native/Data_"+string(input.nativeConfig(),"sf"));
         Path script=input.source().source().resolve("conf/load_data_pg.sql"),manifest=load.resolve("inputs.json");
         HybenchInputs.record(data,script,manifest);
@@ -120,7 +120,7 @@ final class PostgresGeneration {
     private static Map<String,Object> runHybench(Generation.Plan plan,Generation.Input input,PostgresDatabase database,
             PostgresCapture capture,Path batch,String phase,String url,Path stop)throws Exception {
         Files.createDirectory(batch);var previous=capture.completedSessions();
-        Generation.hybench(input,batch,false,phase,url,stop,input.timeout(),capture::check);
+        Generation.hybench(input,batch,false,url,stop,false,input.timeout(),capture::check);
         try(var control=database.connect("source-counts")){capture.awaitSources(control);}
         var sessions=new java.util.ArrayList<>(capture.completedSessions());sessions.removeAll(previous);
         if(sessions.isEmpty())throw new java.io.IOException("HyBench window opened no captured PG session: "+batch);

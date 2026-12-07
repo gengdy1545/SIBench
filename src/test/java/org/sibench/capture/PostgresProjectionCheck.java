@@ -378,7 +378,7 @@ public class PostgresProjectionCheck {
             }
             Path exported=root.resolve("committed.pb.zst");
             var writer=new ProtoTrace.Writer(exported, true);
-            try(writer){for(var operation:operations)writer.append(operation);}
+            try(writer){for(var operation:operations)writer.accept(operation);}
             var committed=new ArrayList<IndexOperationTrace.Operation>();
             ProtoTrace.read(exported,writer.sha256(),writer.logicalSha256(),committed::add);
             assertEquals(5,committed.stream().filter(o->IndexOperationTrace.isMutation(o)&&o.index()==0).count());

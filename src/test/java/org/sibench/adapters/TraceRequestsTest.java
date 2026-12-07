@@ -16,23 +16,6 @@ import java.util.List;
 
 public class TraceRequestsTest {
 
-    /** Supplies the current Trace payload to transport tests using hand-specified operations. */
-    static TraceOperation stored(Operation operation) throws IOException {
-        var request = new TraceRequests(ValueKind.ROW_ID).request(operation);
-        var stored = TraceOperation.newBuilder();
-        if (request instanceof GetRequest get) stored.setGet(get);
-        else if (request instanceof ScanRequest scan) stored.setScan(scan);
-        else if (request instanceof PutRequest put) stored.setPut(put);
-        else if (request instanceof DeleteRequest delete) stored.setDelete(delete);
-        else throw new AssertionError("Unexpected data request");
-        return stored.build();
-    }
-
-    static org.sibench.replay.ReplayTarget.SendHandle send(
-            org.sibench.replay.ReplayTarget client, long sequence, Operation operation) throws IOException {
-        return client.send(sequence, operation, stored(operation));
-    }
-
     private static Operation query(long sourceEvent, long key, long count) {
         return IndexOperationTrace.search(
                         sourceEvent,

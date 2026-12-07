@@ -43,7 +43,8 @@ public final class TraceRequests {
 
     /**
      * Stored operations already contain the data RPC payload; only the selected value encoding changes.
-     * {@code operation} is the view ProtoTrace decoded from {@code stored}, so their shapes agree.
+     * {@code stored} must have passed ProtoTrace validation, and {@code operation} must be its
+     * decoded view. The immutable payload retains the validated shape and private locators.
      */
     public Message forward(TraceOperation stored, Operation operation) throws IOException {
         return switch (stored.getRequestCase()) {
@@ -99,16 +100,15 @@ public final class TraceRequests {
     Message forwardRead(ReadRequest read) throws IOException {
         return forwardRead(read(read), read.getLocalLocatorsList());
     }
-    private Message forwardRead(Message request, List<ByteString> locators) throws IOException {
+    private Message forwardRead(Message request, List<ByteString> locators) {
+        // ProtoTrace validated locator count and encoding before admitting this immutable payload.
         var writes = request instanceof GetRequest get ? get.getLocalWritesList() : ((ScanRequest) request).getLocalWritesList();
-        if (locators.size() != writes.size()) throw new IOException("Private locator count mismatch");
         if (valueKind != ValueKind.LOCATOR || writes.isEmpty()) return request;
         var converted = new java.util.ArrayList<Mutation>(writes.size());
         for (int i = 0; i < writes.size(); i++) {
             var write = writes.get(i);
             if (write.hasPut()) {
                 var locator = locators.get(i).isEmpty() ? IndexEntry.locator(0, 0) : locators.get(i);
-                if (locator.size() != 16) throw new IOException("Invalid private Locator");
                 write = write.toBuilder().setPut(write.getPut().toBuilder().setValue(locator)).build();
             }
             converted.add(write);

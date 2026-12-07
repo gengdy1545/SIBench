@@ -63,7 +63,7 @@ public class UpdateLocalityTest {
     private IndexOperationTrace.Source export(List<Operation> operations) throws Exception {
         Path file = temporary.newFolder().toPath().resolve("workload.pb.zst");
         try (var writer = new ProtoTrace.Writer(file, true)) {
-            for (var operation : operations) writer.append(operation);
+            for (var operation : operations) writer.accept(operation);
         }
         return consumer -> ProtoTrace.read(file, null, null, consumer);
     }

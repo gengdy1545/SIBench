@@ -10,7 +10,7 @@ import org.sibench.adapters.proto.*;
 import org.sibench.capture.IndexOperationTrace.Range;
 import org.sibench.capture.IndexReferenceReplay;
 import org.sibench.capture.IndexReferenceReplay.LookupResult;
-import org.sibench.capture.IndexReferenceSpillTest;
+import org.sibench.capture.VersionedOperations;
 import org.sibench.trace.IndexEntry;
 import org.sibench.trace.IndexKey;
 
@@ -35,9 +35,9 @@ public class ValueResultsTest {
         var initial = List.of(bytes("z"), bytes("a"), bytes("z"), ByteString.EMPTY);
         try (var backend = VersionedIndexBackend.create(temporary.getRoot().toPath().resolve("rpc"), ValueKind.ROW_ID);
              var server = IndexTestSupport.start(0, backend)) {
-            var channel = IndexServerTest.channel(server.port());
+            var channel = IndexTestSupport.channel(server.port());
             try {
-                var api = IndexServerTest.stub(channel);
+                var api = IndexTestSupport.stub(channel);
                 for (int i = 0; i < keys.size(); i++)
                     api.put(PutRequest.newBuilder().setKey(keys.get(i)).setValue(initial.get(i)).build());
                 api.put(PutRequest.newBuilder().setKey(keys.get(1)).setTs(1).setValue(bytes("updated")).build());
@@ -69,8 +69,8 @@ public class ValueResultsTest {
 
     private static ScanRequest query(int index, Range range, long timestamp) {
         return ScanRequest.newBuilder().setReadTs(timestamp).setReverse(range.descending()).setLimit(range.limit())
-                .setStartKey(IndexEntry.bound(IndexReferenceSpillTest.TABLE, index, range.lower(), range.lower() != null && !range.lowerInclusive()))
-                .setEndKey(IndexEntry.bound(IndexReferenceSpillTest.TABLE, index, range.upper(), range.upper() == null || range.upperInclusive())).build();
+                .setStartKey(IndexEntry.bound(VersionedOperations.TABLE, index, range.lower(), range.lower() != null && !range.lowerInclusive()))
+                .setEndKey(IndexEntry.bound(VersionedOperations.TABLE, index, range.upper(), range.upper() == null || range.upperInclusive())).build();
     }
 
     private static ByteString value(LookupResult row, boolean rowIds) {
@@ -103,7 +103,7 @@ public class ValueResultsTest {
     @Test(timeout = 60000) public void rowIdAndLocatorGroupsMatchThePkOracleAcrossSnapshots() throws Exception {
         for (boolean rowIds : new boolean[] {true, false}) for (long seed : new long[] {1, 2, 3}) {
             var kind = rowIds ? ValueKind.ROW_ID : ValueKind.LOCATOR;
-            var operations = IndexReferenceSpillTest.stream(rowIds, seed);
+            var operations = VersionedOperations.stream(seed);
             var requests = new TraceRequests(kind);
             try (var model = new IndexReferenceReplay(rowIds, true);
                  var backend = VersionedIndexBackend.create(temporary.getRoot().toPath().resolve(kind + "-" + seed), kind)) {
@@ -112,11 +112,11 @@ public class ValueResultsTest {
                     assertEquals(IndexStatus.OK, IndexTestSupport.execute(backend, requests.request(operation)).status());
                 }
                 for (long ts : new long[] {0, 1, 17, 60, 120}) for (boolean reverse : new boolean[] {false, true}) {
-                    for (int a = 0; a < IndexReferenceSpillTest.VALUES; a += 3) for (int b = 0; b < 5; b++) {
+                    for (int a = 0; a < VersionedOperations.VALUES; a += 3) for (int b = 0; b < 5; b++) {
                         var firstRange = new Range(IndexKey.ofInt(a), true, IndexKey.ofInt(a + 2), true, reverse, 7);
                         var secondRange = new Range(IndexKey.ofInt(b), true, IndexKey.ofInt(b), true, !reverse, 0);
-                        var first = model.search(IndexReferenceSpillTest.TABLE, 1, firstRange, ts);
-                        var second = model.search(IndexReferenceSpillTest.TABLE, 2, secondRange, ts);
+                        var first = model.search(VersionedOperations.TABLE, 1, firstRange, ts);
+                        var second = model.search(VersionedOperations.TABLE, 2, secondRange, ts);
                         var firstQuery = query(1, firstRange, ts);
                         var secondQuery = query(2, secondRange, ts);
                         var answers = List.of(IndexTestSupport.scan(backend, firstQuery), IndexTestSupport.scan(backend, secondQuery));

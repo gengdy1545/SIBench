@@ -21,21 +21,17 @@ public record BenchmarkSelection(Path config, String benchmark, Mode mode, Engin
         workloads = parseWorkloads(workloads);
     }
 
-    /** Native capture runs one selected workload; CDC dispatches the ordered list explicitly. */
+    /** Every capture path runs the single workload established by construction. */
     public String singleWorkload() {
-        require(workloads.size() == 1, "Expected one workload for " + name + ": " + workloads);
         return workloads.get(0);
     }
 
     private static List<String> parseWorkloads(Object value) {
-        require(value instanceof List<?> && !((List<?>) value).isEmpty(), "workloads must be a nonempty list");
-        var result = new ArrayList<String>();
-        for (Object item : (List<?>) value) {
-            require(item instanceof String && !((String) item).isBlank(), "Workloads must be nonempty strings");
-            require(!result.contains(item), "Duplicate workload stage: " + item);
-            result.add((String) item);
-        }
-        return List.copyOf(result);
+        require(value instanceof List<?> && ((List<?>) value).size() == 1,
+                "workloads must contain exactly one native workload");
+        Object item = ((List<?>) value).get(0);
+        require(item instanceof String && !((String) item).isBlank(), "Workload must be a nonempty string");
+        return List.of((String) item);
     }
 
     public static void validate(Object value) {
@@ -101,13 +97,12 @@ public record BenchmarkSelection(Path config, String benchmark, Mode mode, Engin
             String previous = sources.putIfAbsent(benchmark, source);
             require(previous == null || previous.equals(source), "Conflicting source configurations for " + benchmark);
             var supportedWorkloads = benchmark.equals("hybench") ? Set.of("tp", "xp") : object(object(profile, "native"), "workloads").keySet();
-            var ordered = parseWorkloads(item.get("workloads"));
-            require(benchmark.equals("hybench") || ordered.size() == 1, "Only HyBench supports ordered workload stages");
-            for (String workload : ordered)
-                require(supportedWorkloads.contains(workload), "Unknown workload for " + name + ": " + workload);
-            require(identities.add(Map.entry(benchmark, ordered)), "Duplicate benchmark workload: " + benchmark + "/" + ordered);
+            var workloads = parseWorkloads(item.get("workloads"));
+            String workload = workloads.get(0);
+            require(supportedWorkloads.contains(workload), "Unknown workload for " + name + ": " + workload);
+            require(identities.add(Map.entry(benchmark, workloads)), "Duplicate benchmark workload: " + benchmark + "/" + workload);
             var trace = object(item, "trace"); var upload = object(trace, "upload");
-            result.add(new BenchmarkSelection(path, benchmark, mode, engine, name, ordered, directories.get(name),
+            result.add(new BenchmarkSelection(path, benchmark, mode, engine, name, workloads, directories.get(name),
                     bool(trace, "generate"), bool(upload, "enabled") ? string(upload, "path") : null));
         }
         return List.copyOf(result);

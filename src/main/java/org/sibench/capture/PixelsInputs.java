@@ -55,20 +55,23 @@ final class PixelsInputs {
                 for (String line; (line = reader.readLine()) != null;) {
                     List<String> fields = csv(line);
                     if (fields.size() != types.size()) throw new IOException("CSV column count differs: " + table.name() + " row " + (rows + 1));
-                    var text = new StringBuilder(line.length() + 32);
+                    var text = directory == null ? null : new StringBuilder(line.length() + 32);
                     for (int i = 0; i < fields.size(); i++) {
-                        if (i > 0) text.append('|');
+                        if (text != null && i > 0) text.append('|');
                         String value = fields.get(i);
                         if (value == null) {
                             if (!table.columns().get(i).nullable()) throw new IOException("NULL in required column " + table.name());
-                            text.append("\\N");
+                            if (text != null) text.append("\\N");
                             continue;
                         }
                         if (value.indexOf('|') >= 0 || value.indexOf('\\') >= 0 || value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0)
                             throw new IOException("Value needs unsupported Pixels LOAD escaping: " + table.name());
                         String type = types.get(i);
                         if (type.equals("date")) {
-                            try { value = java.time.LocalDate.parse(value.substring(0, Math.min(10, value.length()))).toString(); }
+                            try {
+                                var date = java.time.LocalDate.parse(value.substring(0, Math.min(10, value.length())));
+                                if (text != null) value = date.toString();
+                            }
                             catch (RuntimeException invalid) { throw new IOException("Invalid HyBench date in " + table.name(), invalid); }
                         }
                         if (type.startsWith("char(")) {
@@ -77,11 +80,11 @@ final class PixelsInputs {
                             if (length > width) {
                                 int end = value.offsetByCodePoints(0, width);
                                 if (!value.substring(end).chars().allMatch(c -> c == ' ')) throw new IOException("Overlong CHAR in " + table.name());
-                                value = value.substring(0, end);
-                            } else value += " ".repeat(width - length);
+                                if (text != null) value = value.substring(0, end);
+                            } else if (text != null) value += " ".repeat(width - length);
                         }
                         if (type.equals("varchar")) maximum[i] = Math.max(maximum[i], value.getBytes(StandardCharsets.UTF_8).length);
-                        text.append(value);
+                        if (text != null) text.append(value);
                     }
                     if (directory != null && rows % shardRows == 0) {
                         if (writer != null) writer.close();

@@ -39,7 +39,7 @@ public final class IndexServiceCheck {
         var headers = new Metadata();
         headers.put(GrpcService.INDEX_BINDING, binding);
         headers.put(GrpcService.VALUE_KIND, kind.name());
-        return IndexServerTest.stub(channel).withDeadlineAfter(300, TimeUnit.SECONDS)
+        return IndexTestSupport.stub(channel).withDeadlineAfter(300, TimeUnit.SECONDS)
                 .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers));
     }
     static void value(IndexServiceGrpc.IndexServiceBlockingStub api, String key, long ts, String expected) {
@@ -150,8 +150,8 @@ public final class IndexServiceCheck {
         try (var actual = new GrpcIndexCheck(config, binding, replay.requestTimeoutSeconds());
              var server = IndexTestSupport.start(0, actual)) {
             evidence.put("service", actual.describe());
-            var writerChannel = IndexServerTest.channel(server.port());
-            var readerChannel = IndexServerTest.channel(server.port());
+            var writerChannel = IndexTestSupport.channel(server.port());
+            var readerChannel = IndexTestSupport.channel(server.port());
             try {
                 var writer = bound(writerChannel, binding, config.value());
                 var reader = bound(readerChannel, binding, config.value());

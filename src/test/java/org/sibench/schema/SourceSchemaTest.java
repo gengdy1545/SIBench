@@ -25,6 +25,21 @@ public class SourceSchemaTest {
             assertThrows(IOException.class, () -> SourceSchema.captured(ddl, "captured-source", digest, "hybench"));
         } finally { Files.delete(ddl);Files.delete(directory); }
     }
+
+    @Test(timeout = 60_000) public void gitStderrStaysOutOfValuesAndExplainsFailures() throws Exception {
+        Path directory = Files.createTempDirectory("sibench-git-");
+        // More stderr than a pipe buffers: reading the streams in sequence would block forever.
+        Path git = Files.writeString(directory.resolve("git"), "#!/bin/sh\necho value\n"
+                + "if [ \"$1\" = 0 ]; then echo 'warning: unable to access ignore' >&2; head -c 1048576 /dev/zero >&2\n"
+                + "else echo 'fatal: not a git repository' >&2; fi\nexit \"$1\"\n");
+        try {
+            assertTrue(git.toFile().setExecutable(true));
+            assertEquals("value", SourceSchema.stdout(List.of(git.toString(), "0")));
+            var failure = assertThrows(IOException.class, () -> SourceSchema.stdout(List.of(git.toString(), "1")));
+            assertEquals("Cannot verify source: exit 1: fatal: not a git repository", failure.getMessage());
+        } finally { Files.delete(git);Files.delete(directory); }
+    }
+
     static Map<String, Object> config(String path) throws IOException {
         return ConfigValues.parse(Files.readString(Path.of(path)));
     }

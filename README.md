@@ -5,10 +5,10 @@ against Relive, RocksDB-Cloud and SlateDB through one gRPC protocol.
 
 | Benchmark | Capture path | Workload |
 | --- | --- | --- |
-| HyBench | PostgreSQL | TP or XP; IQ clients are configurable and default to zero. |
+| HyBench | PostgreSQL | One native workload per Trace: TP by default, or XP. IQ clients are configurable and default to zero. |
 | Sysbench | PostgreSQL | Upstream `oltp_read_write`, with or without SELECTs; both use Zipfian exponent 0.99. |
 | YCSB | RocksDB | Official A–F workloads, restored from one initial load. |
-| HyBench / Sysbench | PostgreSQL CDC → pixels-sink → Pixels | Committed updates; HyBench AP/IQ and Sysbench client SELECTs disabled. Exports Pixels primary-index calls. |
+| HyBench / Sysbench | PostgreSQL CDC → pixels-sink → Pixels | Committed updates from one selected workload; HyBench AP/IQ and Sysbench client SELECTs disabled. Exports Pixels primary-index calls. |
 
 Upstream clients own workload behavior. SIBench configures and observes them during generation;
 replay consumes the Trace. See [workload selection and client patches](docs/generate.md).
@@ -44,7 +44,7 @@ service and replay in separate terminals:
 
 ```bash
 java -jar build/sibench/sibench.jar index-server config/sibench.yaml config/index/rocksdb_cloud.yaml
-java -jar build/sibench/sibench.jar replay-service config/sibench.yaml hybench-tp-xp results/service.json
+java -jar build/sibench/sibench.jar replay-service config/sibench.yaml hybench-tp results/service.json
 ```
 
 All services use the same Trace and protocol. Replay checks completion and result counts;

@@ -52,8 +52,21 @@ public final class Hybench {
                 counts.put(group+(i+1),((Number)invoke(item,"getN")).longValue());
             }
         }
-        if(counts.values().stream().mapToLong(Long::longValue).sum()==0)throw new IOException("HyBench phase made no progress: "+phase);
+        // Diagnostic call counts are independent of the captured-change budget. Only calls that
+        // avoid a SQL failure reach their response-time sample.
+        Class<?> client=Class.forName("com.hybench.workload.Client");
+        long attempts=((Number)client.getMethod("callAttempts").invoke(null)).longValue();
+        String business=phase.equals("xp")?"at":"tp";
+        long sampled=0,queries=0;
+        for(var count:counts.entrySet())if(count.getKey().startsWith(business))sampled+=count.getValue();else queries+=count.getValue();
+        if(sampled==0)throw new IOException("HyBench phase made no business progress: "+phase);
+        if(attempts<sampled)throw new IOException("HyBench sampled more calls than it attempted: "+sampled+" > "+attempts);
         report.put(phase,counts);
+        // A LinkedHashMap keeps this evidence byte-stable; summary.json is hashed by the caller.
+        var calls=new LinkedHashMap<String,Object>();
+        calls.put("attempts",attempts);calls.put("sampled",sampled);calls.put("sql_failures",attempts-sampled);
+        calls.put("query_samples",queries);
+        report.put("calls",calls);
         Files.writeString(Path.of(args[3]),new com.google.gson.GsonBuilder().setPrettyPrinting().create().toJson(report),java.nio.file.StandardOpenOption.CREATE_NEW);
     }
     private static Object invoke(Object object,String method)throws Exception {

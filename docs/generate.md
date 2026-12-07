@@ -8,9 +8,10 @@ index Trace for reuse across services. Build the selected engines and clients fi
 
 The default benchmark selection and `inspect-scale` cover HyBench SF10 and Sysbench with
 100,000,000 rows. Both benchmark profiles target at least 100,000,000 native workload requests.
-The Pixels runtime exports complete CDC input and requires at least 100,000,000 actual workload
-index operations, excluding baseline and transaction markers. HyBench includes both TP and XP;
-the minimum is their combined total. Complete transactions may exceed the minimum.
+The Pixels runtime targets 100,000,000 actual workload index operations, excluding baseline and
+transaction markers. It stops admitting CDC transactions at the target and drains admitted work;
+complete transactions may exceed the target. HyBench selects TP by default; XP is an explicit
+alternative with its own source run and Trace.
 
 | Dataset | Source scale | Initial rows | Minimum workload index operations |
 | --- | --- | ---: | ---: |
@@ -49,9 +50,11 @@ committed CDC separately; `trace: true` exports their primary-index calls.
 
 ## Workload selection
 
-Each entry requires a nonempty `workloads` list. Order is explicit and duplicate stages are rejected.
-Native capture, Sysbench and YCSB select one workload per entry. HyBench CDC can select multiple
-stages on one source database.
+Each entry requires a `workloads` list containing exactly one native workload. HyBench defaults to
+`[tp]`; select `[xp]` for an independent XP run. Mixed lists are rejected before source setup on
+both native and CDC capture paths. `native.duration_minutes` sizes each HyBench window on the direct
+PostgreSQL Trace path; a Pixels CDC capture sizes the source from its operation target instead, with
+a [source change budget](pixels-experiment.md#source-change-budget).
 
 The upstream client owns transaction selection, SQL, random draws and retry rules. SIBench selects
 and configures that client, observes execution and exports supported index accesses. The client is
@@ -62,7 +65,7 @@ needed during generation; replay needs only the Trace.
 | HyBench / PostgreSQL | `tp` runs TP-1–TP-18; `xp` runs AT-1–AT-6 and IQ-1–IQ-6 with explicit client counts. `native.xp_query_clients: 0` maps to upstream `xapclient=0`. Positive IQ counts are supported on PG. Each entry loads a fresh database; upstream generation does not promise identical baseline contents. |
 | Sysbench / PostgreSQL | `oltp_read_write` and `oltp_read_write_no_selects` use the upstream `oltp_read_write` script and Zipfian exponent 0.99. The latter sets `point-selects: 0` and `range-selects: false`. They compare different transaction mixes at the same skew. |
 | YCSB / RocksDB | Official A–F workloads, each restored from the same initial files. Native caches start fresh; OS caches are not cleared. F retains separate Read and Update calls. |
-| HyBench or Sysbench / Pixels | Applies committed PostgreSQL CDC. HyBench accepts ordered `workloads`, such as `[tp, xp]`; XP requires zero IQ clients. Sysbench requires business SELECTs disabled. See [CDC preparation](pixels-experiment.md#prepare-once-restore-for-each-run) for stage execution and [request controls](pixels-experiment.md#request-budget) for full-input validation or transaction-boundary stopping. |
+| HyBench or Sysbench / Pixels | Applies committed PostgreSQL CDC from one selected workload. HyBench selects `[tp]` or `[xp]`; XP requires zero IQ clients. Sysbench requires business SELECTs disabled. See [CDC preparation](pixels-experiment.md#prepare-once-restore-for-each-run) for source execution, [request controls](pixels-experiment.md#request-budget) for full-input validation or transaction-boundary stopping, and the [source change budget](pixels-experiment.md#source-change-budget) for how the operation target bounds the source run. |
 
 These are index projections, not official benchmark throughput scores. PG includes supported native
 reads; Pixels excludes source SQL reads, read-only and aborted transactions and secondary indexes.

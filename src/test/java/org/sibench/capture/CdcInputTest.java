@@ -21,7 +21,7 @@ public class CdcInputTest {
 
     @Test public void emptyTransactionsAreValidatedRetainedAndExcludedFromSourceEvents() throws Exception {
         Path root = transactions(2, 0, 1, 0, 0, 1, 0, 2, 0);
-        var counts = new CdcInput.Counts(8, 3, 2, 1, 5, 2);
+        var counts = new CdcInput.Counts(8, 3, 2, 1);
         assertEquals(counts, CdcInput.check(root, 2L).get("counts"));
         var ends = new java.util.ArrayList<String>();
         assertEquals(counts, CdcInput.stream(root, read(root), 0, (table, bytes) -> {
@@ -31,7 +31,7 @@ public class CdcInputTest {
             }
         }));
         assertEquals(java.util.List.of("1", "2", "3", "4", "5", "6", "7", "8"), ends);
-        assertEquals(new CdcInput.Counts(1, 0, 0, 0, 1, 0),
+        assertEquals(new CdcInput.Counts(1, 0, 0, 0),
                 CdcInput.stream(root, read(root), 1, (table, bytes) -> {}));
         assertThrows(IOException.class, () -> CdcInput.check(root, 1L));
         assertThrows(IOException.class, () -> CdcInput.check(root, 0L));
@@ -48,6 +48,8 @@ public class CdcInputTest {
         for (int[] kinds : new int[][] {{1, 0, 2}, {1, 1, 1, 2}, {1, 1, 0}, {1, 1, 2, 2}}) {
             Path root = transactions(2, kinds);
             assertThrows(IOException.class, () -> CdcInput.check(root));
+            var bound = CdcInput.bind(root);
+            assertThrows(IOException.class, () -> CdcInput.stream(bound.directory(), bound.manifest(), 0, (table, bytes) -> {}));
         }
     }
 
@@ -56,32 +58,53 @@ public class CdcInputTest {
             Path root = transactions(1, 1, kind);
             var failure = assertThrows(IOException.class, () -> CdcInput.check(root));
             assertTrue(failure.getMessage(), failure.getMessage().contains("standalone"));
+            var bound = CdcInput.bind(root);
+            assertThrows(IOException.class, () -> CdcInput.stream(bound.directory(), bound.manifest(), 0, (table, bytes) -> {}));
         }
     }
 
-    @Test public void transactionClassificationMustMatchFrames() throws Exception {
-        Path root = transactions(1, 1, 0, 2);
-        var document = read(root);
-        document.getAsJsonObject("counts").addProperty("emptyTransactions", 2);
-        document.getAsJsonObject("counts").addProperty("businessTransactions", 0);
-        write(root, document);
-        assertThrows(IOException.class, () -> CdcInput.check(root));
-    }
-
-    @Test public void everyTransactionCounterIsRequired() throws Exception {
+    @Test public void commonCountersAreRequiredAndMustMatchFrames() throws Exception {
         Path root = transactions(1, 1, 0, 2);
         var original = read(root);
+        assertEquals(java.util.Set.of("transactions", "changes", "businessChanges", "markers"),
+                original.getAsJsonObject("counts").keySet());
         for (String field : original.getAsJsonObject("counts").keySet()) {
-            var document = original.deepCopy();
-            document.getAsJsonObject("counts").remove(field);
-            write(root, document);
+            var missing = original.deepCopy();
+            missing.getAsJsonObject("counts").remove(field);
+            write(root, missing);
+            assertThrows(field, IOException.class, () -> CdcInput.check(root));
+            var wrong = original.deepCopy();
+            wrong.getAsJsonObject("counts").addProperty(field, original.getAsJsonObject("counts").get(field).getAsLong() + 1);
+            write(root, wrong);
             assertThrows(field, IOException.class, () -> CdcInput.check(root));
         }
-        var document = original.deepCopy();
-        document.getAsJsonObject("counts").remove("emptyTransactions");
-        document.getAsJsonObject("counts").remove("businessTransactions");
-        write(root, document);
+        var extra = original.deepCopy();
+        extra.getAsJsonObject("counts").addProperty("unknown", 0);
+        write(root, extra);
         assertThrows(IOException.class, () -> CdcInput.check(root));
+        // Internally consistent declared totals still have to agree with the consumed frames.
+        var wrongTotals = original.deepCopy();
+        wrongTotals.getAsJsonObject("counts").addProperty("changes", 3);
+        wrongTotals.getAsJsonObject("counts").addProperty("businessChanges", 2);
+        write(root, wrongTotals);
+        var bound = CdcInput.bind(root);
+        assertThrows(IOException.class, () -> CdcInput.stream(bound.directory(), bound.manifest(), 0, (table, bytes) -> {}));
+    }
+
+    @Test public void hybenchUsesCommonCountersAndRetainsEmptyTransactionsInPrefixes() throws Exception {
+        Path root = transactions(1, 0, 1, 2, 0, 1, 2);
+        var document = read(root);
+        document.add("source_evidence", new Gson().toJsonTree(Map.of("benchmark", "hybench")));
+        write(root, document);
+        assertEquals(new CdcInput.Counts(6, 4, 2, 2), CdcInput.check(root).get("counts"));
+        var ends = new java.util.ArrayList<String>();
+        assertEquals(new CdcInput.Counts(2, 1, 1, 0), CdcInput.stream(root, document, 2, (table, bytes) -> {
+            if (table == -1) {
+                var metadata = SinkProto.TransactionMetadata.parseFrom(bytes);
+                if (metadata.getStatus() == SinkProto.TransactionStatus.END) ends.add(metadata.getId());
+            }
+        }));
+        assertEquals(java.util.List.of("1", "2"), ends);
     }
 
     @Test public void completedSourceEventsAreRequiredOnlyForSysbench() throws Exception {
@@ -102,26 +125,65 @@ public class CdcInputTest {
     @Test public void admissionStopsBeforeBeginAndStillHashesTheUnreadTail() throws Exception {
         Path root = fixture(1, 1), file = root.resolve("cdc/00000000.proto");
         byte[] original = Files.readAllBytes(file);
-        try (var output = Files.newOutputStream(file, java.nio.file.StandardOpenOption.APPEND)) { output.write(original); }
+        int transactions = 2048;
+        try (var output = Files.newOutputStream(file, java.nio.file.StandardOpenOption.APPEND)) {
+            for (int i = 1; i < transactions; i++) output.write(original);
+        }
         var document = read(root);
-        var entry = InputFiles.file(root, file); entry.addProperty("transactions", 2);
+        var entry = InputFiles.file(root, file); entry.addProperty("transactions", transactions);
         var files = new JsonArray(); files.add(entry); document.add("cdc_files", files);
+        document.add("counts", new Gson().toJsonTree(new CdcInput.Counts(transactions, transactions, transactions, 0)));
         var frames = new java.util.ArrayList<Integer>();
         int[] admissions = {0};
-        assertEquals(new CdcInput.Counts(1, 1, 1, 0, 0, 1), CdcInput.stream(root, document, 2,
+        assertEquals(new CdcInput.Counts(1, 1, 1, 0), CdcInput.stream(root, document, transactions,
                 () -> ++admissions[0] == 1, (table, bytes) -> frames.add(table)));
         assertEquals(java.util.List.of(-1, 1, -1), frames);
         assertEquals(2, admissions[0]);
-        byte[] changed = Files.readAllBytes(file); changed[changed.length - 1] ^= 1; Files.write(file, changed);
+        // Corruption beyond the first read buffer must still fail after admission stops.
+        byte[] changed = Files.readAllBytes(file);
+        var tail = java.nio.ByteBuffer.wrap(changed);
+        tail.position(original.length * (transactions - 1));
+        boolean replaced = false;
+        while (tail.hasRemaining()) {
+            int table = tail.getInt(), size = tail.getInt(), offset = tail.position();
+            byte[] bytes = new byte[size]; tail.get(bytes);
+            if (table == -1) continue;
+            var row = SinkProto.RowRecord.parseFrom(bytes);
+            byte[] replacement = row.toBuilder().setAfter(row.getAfter().toBuilder().setValues(0,
+                    row.getAfter().getValues(0).toBuilder().setValue(ByteString.copyFrom(new byte[]{0, 0, 0, 2})))).build().toByteArray();
+            assertEquals(size, replacement.length);
+            System.arraycopy(replacement, 0, changed, offset, size);
+            replaced = true;
+            break;
+        }
+        assertTrue(replaced);
+        Files.write(file, changed);
         admissions[0] = 0;
         assertTrue(assertThrows(IOException.class, () -> CdcInput.stream(root, document, 0,
-                () -> ++admissions[0] == 1, (table, bytes) -> {})).getMessage().contains("changed during replay"));
+                () -> ++admissions[0] == 1, (table, bytes) -> {})).getMessage().contains("digest differs"));
     }
 
     @Test public void rejectingFirstAdmissionSendsNoPartialTransaction() throws Exception {
         Path root = fixture(1, 1);
-        assertEquals(new CdcInput.Counts(0, 0, 0, 0, 0, 0), CdcInput.stream(root, read(root), 0,
+        assertEquals(new CdcInput.Counts(0, 0, 0, 0), CdcInput.stream(root, read(root), 0,
                 () -> false, (table, bytes) -> fail("No frame should be forwarded")));
+    }
+
+    @Test public void prefixValidatesConsumedFilesWithoutReadingLaterPayloads() throws Exception {
+        Path root = fixture(1, 1);
+        Path later = root.resolve("cdc/00000001.proto");
+        Files.copy(root.resolve("cdc/00000000.proto"), later);
+        var document = read(root);
+        var descriptor = InputFiles.file(root, later); descriptor.addProperty("transactions", 1);
+        document.getAsJsonArray("cdc_files").add(descriptor);
+        document.add("counts", new Gson().toJsonTree(new CdcInput.Counts(2, 2, 2, 0)));
+        write(root, document);
+        byte[] bytes = Files.readAllBytes(later); bytes[bytes.length - 1] ^= 1; Files.write(later, bytes);
+        var bound = CdcInput.bind(root);
+        assertEquals(new CdcInput.Counts(1, 1, 1, 0),
+                CdcInput.stream(bound.directory(), bound.manifest(), 1, (table, frame) -> {}));
+        assertThrows(IOException.class, () -> CdcInput.stream(bound.directory(), bound.manifest(), 0, (table, frame) -> {}));
+        assertThrows(IOException.class, () -> CdcInput.check(root));
     }
 
     @Test public void portableInputChecksWithoutAnEngineOrSourceCheckout() throws Exception {
@@ -152,28 +214,24 @@ public class CdcInputTest {
         assertThrows(IOException.class, () -> CdcInput.awaitClosedFileSizes(root, java.time.Duration.ofSeconds(2)));
     }
 
-    @Test public void replayForwardsWholeTransactionsAndRechecksMutableFileBytes() throws Exception {
+    @Test public void replayRejectsOversizedPrefixesAndPropagatesSinkFailures() throws Exception {
         Path root = fixture(1, 1);
-        CdcInput.check(root);
-        var frames = new java.util.ArrayList<Integer>();
-        assertEquals(new CdcInput.Counts(1, 1, 1, 0, 0, 1), CdcInput.stream(root, read(root), 1, (table, bytes) -> frames.add(table)));
-        assertEquals(java.util.List.of(-1, 1, -1), frames);
         assertThrows(IOException.class, () -> CdcInput.stream(root, read(root), 2, (table, bytes) -> {}));
-        var document = read(root);
-        byte[] changed = Files.readAllBytes(root.resolve("cdc/00000000.proto"));
-        changed[changed.length - 1] ^= 1;
-        Files.write(root.resolve("cdc/00000000.proto"), changed);
-        assertThrows(IOException.class, () -> CdcInput.stream(root, document, 0, (table, bytes) -> {}));
+        var sinkFailure = new IOException("deliberate sink failure");
+        assertSame(sinkFailure, assertThrows(IOException.class,
+                () -> CdcInput.stream(root, read(root), 0, (table, bytes) -> { throw sinkFailure; })));
     }
 
     @Test public void structurallyWrongFilesAreRejectedEvenWithMatchingHashes() throws Exception {
         for (int[] wrong : new int[][] {{2, 1}, {1, 2}, {1, 0}}) {
             Path root = fixture(wrong[0], wrong[1]);
             assertThrows(IOException.class, () -> CdcInput.check(root));
+            var bound = CdcInput.bind(root);
+            assertThrows(IOException.class, () -> CdcInput.stream(bound.directory(), bound.manifest(), 0, (table, bytes) -> {}));
         }
     }
 
-    @Test public void truncationAndMutationAreRejected() throws Exception {
+    @Test public void truncatedFramesAreRejectedWithMatchingFileDescriptors() throws Exception {
         Path root = fixture(1, 1), file = root.resolve("cdc/00000000.proto");
         byte[] data = Files.readAllBytes(file);
         Files.write(file, java.util.Arrays.copyOf(data, data.length - 1));
@@ -182,12 +240,9 @@ public class CdcInputTest {
         item.addProperty("transactions", 1);
         var files = new JsonArray(); files.add(item); document.add("cdc_files", files); write(root, document);
         assertThrows(IOException.class, () -> CdcInput.check(root));
-        Path second = fixture(1, 1);
-        Files.writeString(second.resolve("baseline/a.csv"), "2\n");
-        assertThrows(IOException.class, () -> CdcInput.check(second));
     }
 
-    @Test public void experimentBindingSkipsUnreadCsvContentButStillChecksCdcFrames() throws Exception {
+    @Test public void experimentBindingChecksDescriptorsAndReplayChecksConsumedContents() throws Exception {
         Path root = fixture(1, 1);
         // A same-size CSV change is caught only by full input checks; experiments never read the copy.
         Files.writeString(root.resolve("baseline/a.csv"), "2\n");
@@ -199,7 +254,8 @@ public class CdcInputTest {
         byte[] data = Files.readAllBytes(file);
         data[data.length - 1] ^= 1;
         Files.write(file, data);
-        assertThrows(IOException.class, () -> CdcInput.bind(frames));
+        var bound = CdcInput.bind(frames);
+        assertThrows(IOException.class, () -> CdcInput.stream(bound.directory(), bound.manifest(), 0, (table, bytes) -> {}));
     }
 
     @Test public void missingExtraAndUnorderedFilesAreRejected() throws Exception {
@@ -238,7 +294,7 @@ public class CdcInputTest {
     /** Handwritten frames: 0 empty, 1 business, 2 marker, 3 mixed, 4 repeated marker rows. */
     private Path transactions(long expectedEvents, int... kinds) throws Exception {
         Path root = fixture(1, 1), file = root.resolve("cdc/00000000.proto");
-        long changes = 0, business = 0, markers = 0, empty = 0, businessTransactions = 0;
+        long changes = 0, business = 0, markers = 0;
         try (var output = new DataOutputStream(Files.newOutputStream(file))) {
             for (int i = 0; i < kinds.length; i++) {
                 String id = Integer.toString(i + 1);
@@ -251,8 +307,6 @@ public class CdcInputTest {
                     case 4 -> new String[]{"sibench_marker", "sibench_marker"};
                     default -> throw new AssertionError(kind);
                 };
-                if (kind == 0) empty++;
-                if (kind == 1) businessTransactions++;
                 frame(output, -1, SinkProto.TransactionMetadata.newBuilder().setId(id).setStatus(SinkProto.TransactionStatus.BEGIN).build());
                 var tableCounts = new java.util.LinkedHashMap<String, Long>();
                 for (int n = 0; n < tables.length; n++) {
@@ -278,7 +332,7 @@ public class CdcInputTest {
         var files = new JsonArray();
         var entry = InputFiles.file(root, file); entry.addProperty("transactions", kinds.length); files.add(entry);
         document.add("cdc_files", files);
-        document.add("counts", new Gson().toJsonTree(new CdcInput.Counts(kinds.length, changes, business, markers, empty, businessTransactions)));
+        document.add("counts", new Gson().toJsonTree(new CdcInput.Counts(kinds.length, changes, business, markers)));
         document.add("source_evidence", new Gson().toJsonTree(Map.of("benchmark", "sysbench", "completed_source_events", expectedEvents)));
         write(root, document);
         return root;
@@ -307,7 +361,7 @@ public class CdcInputTest {
         var baselines = new JsonObject();var entry = InputFiles.file(root, csv); entry.addProperty("table", "a");entry.addProperty("rows", 1);
         baselines.add("a.csv", entry);document.add("baseline_files", baselines);
         var files = new JsonArray(); var value = InputFiles.file(root, file);value.addProperty("transactions", 1);files.add(value);document.add("cdc_files", files);
-        document.add("counts", new Gson().toJsonTree(new CdcInput.Counts(1, 1, 1, 0, 0, 1)));write(root, document);return root;
+        document.add("counts", new Gson().toJsonTree(new CdcInput.Counts(1, 1, 1, 0)));write(root, document);return root;
     }
 
     private static void frame(DataOutputStream output, int key, com.google.protobuf.MessageLite message) throws IOException {

@@ -55,7 +55,7 @@ public final class PixelsExperiment {
             if (sql.isEmpty()) throw new IOException("Query directory contains no .sql files");
         }
         var answers = bool(object(experiment, "queries"), "enabled") ? answers(sqlDirectory, experiment, columnar) : null;
-        // Validate every option and input before creating working state or starting target services.
+        // Bind input descriptors before starting target services; CDC content is validated during application.
         Files.createDirectories(output.getParent());
         Files.createDirectory(output);
         json(output.resolve("effective-config.json"), runtime);
@@ -116,7 +116,7 @@ public final class PixelsExperiment {
             Future<?> queryRun = null;
             if (bool(queries, "enabled") && string(queries, "timing").equals("during"))
                 queryRun = workers.submit(() -> { query(queryFiles, queries, trino, runOutput, answers); return null; });
-            CdcInput.Counts selected = new CdcInput.Counts(0, 0, 0, 0, 0, 0);
+            CdcInput.Counts selected = new CdcInput.Counts(0, 0, 0, 0);
             long updateStart = System.nanoTime();
             if (budget != null) budget.begin();
             if (bool(experiment, "updates")) {

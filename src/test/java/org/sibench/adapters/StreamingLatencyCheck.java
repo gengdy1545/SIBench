@@ -1,6 +1,6 @@
 package org.sibench.adapters;
 
-import static org.sibench.adapters.TraceRequestsTest.stored;
+import static org.sibench.adapters.IndexTestSupport.stored;
 
 import com.google.gson.GsonBuilder;
 import org.sibench.capture.IndexOperationTrace;

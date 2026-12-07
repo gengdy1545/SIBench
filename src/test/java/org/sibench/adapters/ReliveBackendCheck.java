@@ -96,8 +96,8 @@ public class ReliveBackendCheck {
              var readerBackend = new ReliveBackend(config, 2, ValueKind.ROW_ID);
              var writerServer = IndexTestSupport.start(0, writerBackend);
              var readerServer = IndexTestSupport.start(0, readerBackend)) {
-            var writerChannel = IndexServerTest.channel(writerServer.port());
-            var readerChannel = IndexServerTest.channel(readerServer.port());
+            var writerChannel = IndexTestSupport.channel(writerServer.port());
+            var readerChannel = IndexTestSupport.channel(readerServer.port());
             try {
                 var writer = IndexServiceCheck.bound(writerChannel, "trace-grpc", ValueKind.ROW_ID)
                         .withDeadlineAfter(30, TimeUnit.SECONDS);
@@ -120,7 +120,7 @@ public class ReliveBackendCheck {
         }
         try (var backend = new ReliveBackend(config, 1, ValueKind.ROW_ID);
              var server = IndexTestSupport.start(0, backend)) {
-            var channel = IndexServerTest.channel(server.port());
+            var channel = IndexTestSupport.channel(server.port());
             try {
                 var reader = IndexServiceCheck.bound(channel, "trace-grpc", ValueKind.ROW_ID)
                         .withDeadlineAfter(30, TimeUnit.SECONDS);
@@ -247,10 +247,10 @@ public class ReliveBackendCheck {
             for (int i = 1; i <= 20; i++) {
                 var write = org.sibench.capture.IndexOperationTrace.write(i, org.sibench.capture.IndexOperationTrace.UPSERT, 3, 0,
                         IndexKey.ofInt(i), i, 1, i, i).withWorkUnitId(1);
-                TraceRequestsTest.send(client, 2L * i, write).response().toCompletableFuture().get(60, TimeUnit.SECONDS);
+                IndexTestSupport.send(client, 2L * i, write).response().toCompletableFuture().get(60, TimeUnit.SECONDS);
                 var read = org.sibench.capture.IndexOperationTrace.search(i, 3, 0,
                         org.sibench.capture.IndexOperationTrace.Range.equal(IndexKey.ofInt(i)), i, 1, 0).withWorkUnitId(1);
-                TraceRequestsTest.send(client, 2L * i + 1, read).response().toCompletableFuture().get(60, TimeUnit.SECONDS);
+                IndexTestSupport.send(client, 2L * i + 1, read).response().toCompletableFuture().get(60, TimeUnit.SECONDS);
             }
             assertEquals(20L, backend.statistics().get("queries"));
         }

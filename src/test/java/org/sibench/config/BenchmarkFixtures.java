@@ -1,13 +1,30 @@
 package org.sibench.config;
 
+import static org.sibench.config.ConfigValues.*;
+
 import java.nio.file.Path;
+import java.nio.file.Files;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.List;
 
-/** Complete runtime entries for source integration tests. */
+/** Benchmark profiles and runtime entries for generation and integration tests. */
 public final class BenchmarkFixtures {
     private BenchmarkFixtures() {}
+
+    /** Callers supply their own input scale; public request budgets do not bound these fixtures. */
+    public static Map<String, Object> profile(String benchmark) throws java.io.IOException {
+        var document = parse(Files.readString(Path.of("config/benchmark/" + benchmark + ".yaml")));
+        if (document.containsKey("trace")) {
+            var trace = object(document, "trace");
+            trace.remove("workload_requests");
+            document.put("trace", trace);
+        }
+        var nativeConfig = object(document, "native");
+        nativeConfig.put("timeout_minutes", 1);
+        document.put("native", nativeConfig);
+        return document;
+    }
 
     public static Map<String, Object> entry(Path config, String engine, Path trace, String... workloads) {
         return new LinkedHashMap<>(Map.of("config", config.toString(), "engine", engine,

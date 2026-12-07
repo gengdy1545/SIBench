@@ -53,10 +53,7 @@ public record ReplayConfig(
                         "request_timeout_seconds",
                         "write_batch_operations", "write_batch_bytes",
                         "trace_budget"));
-        // The runtime configuration owns every dispatch setting; an omitted key must not select a hidden default.
-        for (String key : Set.of("client_count", "max_in_flight", "request_timeout_seconds",
-                "write_batch_operations", "write_batch_bytes"))
-            require(replay.containsKey(key), "Missing replay setting: " + key);
+        // Typed accessors below require every dispatch setting; none has a hidden default.
         long seconds = 0, rate = 0, warmup = 0;
         int reserve = 0;
         if (replay.containsKey("trace_budget")) {

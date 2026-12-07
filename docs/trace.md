@@ -182,6 +182,7 @@ reads; completed nested reads stay valid even if later source work rolls back.
 `check-replay CONFIG BENCHMARK` validates without an adapter, and ordinary replay runs the same
 preflight. It checks identities and digests, catalog, counts, version coverage, final-write
 uniqueness, provenance, snapshots and private contexts, routing, value capability and supply.
+The standalone report identifies the validated input by its absolute, resolved `trace_directory`.
 Baseline validation is fused with loading and accepts only timestamp-zero Puts.
 
 Optional `replay.trace_budget` requires `duration_seconds`, `planned_operations_per_second`,
@@ -210,7 +211,7 @@ table.
 | YCSB | UTF-8 keys, binary fields, one primary index; independent official A–F workloads. F stays separate Read and Update calls. |
 | sysbench | `sbtest` tables with `id` primary and `k` secondary indexes; configured supported scripts, including native conflict retries. Skewed ids are not scrambled, so each table's hottest rows are its smallest ids. |
 | HyBench native | Eight tables, eight primary and thirteen secondary indexes; TP runs TP-1–TP-18, XP runs AT/IQ. Native transaction conflicts roll back and continue; other SQL errors fail. |
-| HyBench CDC | Same CSV baseline in uninstrumented PostgreSQL and Pixels; explicitly selected TP/AT stages share one source database in configured order, with one Pixels transaction per committed source transaction. SQL reads, read-only or aborted transactions and secondary indexes are outside the exported scope. |
+| HyBench CDC | Same CSV baseline in uninstrumented PostgreSQL and Pixels; one selected workload (`tp` or `xp`) runs against its own fresh source database, with one Pixels transaction per committed source transaction. TP and XP Traces may share a sealed CSV and Pixels baseline but never a source database or CDC input. SQL reads, read-only or aborted transactions and secondary indexes are outside the exported scope. |
 | Sysbench CDC | Baseline exported from the same PostgreSQL database that runs `oltp_read_write` with point and range SELECTs disabled. Pixels applies the actual committed changes, including DELETE/reinsert; UPDATEs affecting zero rows produce no row changes. The Trace covers Pixels primary-index calls, not source SQL reads or secondary indexes. |
 
 Native capture rejects primary-key assignments, including those of later-aborted attempts. Pixels

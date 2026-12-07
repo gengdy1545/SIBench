@@ -55,7 +55,7 @@ public class IndexExecutorTest {
         try (var executor = IndexTestSupport.executor(backend)) {
             var calls = new java.util.ArrayList<java.util.concurrent.CompletableFuture<IndexResponse>>();
             try {
-                for (int i = 0; i < count; i++) calls.add(executor.submit(IndexServerTest.put(i, 1, i)));
+                for (int i = 0; i < count; i++) calls.add(executor.submit(IndexTestSupport.put(i, 1, i)));
                 assertTrue("queued writes must reach storage before earlier ACKs", admitted.await(3, TimeUnit.SECONDS));
                 assertTrue(calls.stream().noneMatch(java.util.concurrent.CompletableFuture::isDone));
                 assertEquals(IndexStatus.INVALID, executor.submit(WriteBatchRequest.getDefaultInstance()).get(2, TimeUnit.SECONDS).status());
@@ -73,7 +73,7 @@ public class IndexExecutorTest {
         var closer = java.util.concurrent.Executors.newSingleThreadExecutor();
         try (var executor = IndexTestSupport.executor(asynchronousBackend(ack, admitted, flushes))) {
             try {
-                var call = executor.submit(IndexServerTest.put(1, 1, 1));
+                var call = executor.submit(IndexTestSupport.put(1, 1, 1));
                 assertTrue(admitted.await(2, TimeUnit.SECONDS));
                 call.cancel(false);
                 var closed = closer.submit(() -> { executor.close(); return null; });
@@ -167,7 +167,7 @@ public class IndexExecutorTest {
                     };
                 });
         var executor = new IndexExecutor(backend, execution);
-        assertEquals(IndexStatus.OK, executor.submit(IndexServerTest.put(1, 1, 1)).get(2, TimeUnit.SECONDS).status());
+        assertEquals(IndexStatus.OK, executor.submit(IndexTestSupport.put(1, 1, 1)).get(2, TimeUnit.SECONDS).status());
         var error = assertThrows(IOException.class, executor::close);
         assertEquals("original persistence error", error.getCause().getMessage());
         var sample = com.google.gson.JsonParser.parseString(java.nio.file.Files.readString(execution.statistics())).getAsJsonObject();
@@ -194,7 +194,7 @@ public class IndexExecutorTest {
         var backend = asynchronousBackend(java.util.concurrent.CompletableFuture.completedFuture(null),
                 new java.util.concurrent.CountDownLatch(1), flushes);
         try (var executor = new IndexExecutor(backend, execution)) {
-            assertEquals(IndexStatus.OK, executor.submit(IndexServerTest.put(7, 1, 70))
+            assertEquals(IndexStatus.OK, executor.submit(IndexTestSupport.put(7, 1, 70))
                     .get(2, TimeUnit.SECONDS).status());
             // Observe the real scheduled task, including a second cycle after the input goes idle.
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(14);
@@ -236,7 +236,7 @@ public class IndexExecutorTest {
                     }
                 });
         var executor = new IndexExecutor(backend, execution);
-        var write = IndexServerTest.put(7, 1, 70);
+        var write = IndexTestSupport.put(7, 1, 70);
         try {
             assertEquals(IndexStatus.OK, executor.submit(write).get(2, TimeUnit.SECONDS).status());
             assertTrue(sampled.await(8, TimeUnit.SECONDS));
@@ -322,7 +322,7 @@ public class IndexExecutorTest {
             maintenance.setAccessible(true);
             ((java.util.concurrent.ExecutorService) maintenance.get(executor)).submit(() -> {}).get(2, TimeUnit.SECONDS);
             executor.requireHealthy();
-            assertEquals(IndexStatus.OK, executor.submit(IndexServerTest.put(7, 1, 70)).get(2, TimeUnit.SECONDS).status());
+            assertEquals(IndexStatus.OK, executor.submit(IndexTestSupport.put(7, 1, 70)).get(2, TimeUnit.SECONDS).status());
         } finally {
             release.countDown();
             assertEquals("Statistics output failed", assertThrows(IOException.class, executor::close).getMessage());
@@ -348,7 +348,7 @@ public class IndexExecutorTest {
             rejected.close();
             assertEquals("A validation rejection changes no state", 0, flushes.get());
             var failed = IndexTestSupport.executor(partial);
-            assertEquals(IndexStatus.UNAVAILABLE, failed.submit(IndexServerTest.put(7, 1, 70)).get(2, TimeUnit.SECONDS).status());
+            assertEquals(IndexStatus.UNAVAILABLE, failed.submit(IndexTestSupport.put(7, 1, 70)).get(2, TimeUnit.SECONDS).status());
             failed.close();
             assertEquals(1, flushes.get());
         }
@@ -379,7 +379,7 @@ public class IndexExecutorTest {
                         catch (java.lang.reflect.InvocationTargetException error) { throw error.getCause(); }
                     });
             try (var executor = IndexTestSupport.executor(blocked)) {
-                var written = executor.submit(IndexServerTest.put(7,0,70));
+                var written = executor.submit(IndexTestSupport.put(7,0,70));
                 assertTrue(entered.await(2, TimeUnit.SECONDS));
                 var closed = pool.submit(() -> { executor.close(); return null; });
                 assertThrows(java.util.concurrent.TimeoutException.class, () -> closed.get(100, TimeUnit.MILLISECONDS));

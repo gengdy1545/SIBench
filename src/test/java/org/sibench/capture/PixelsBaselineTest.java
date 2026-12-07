@@ -25,7 +25,7 @@ public class PixelsBaselineTest {
 
     /** Binding checks only descriptors; the single conversion read must still reject a same-size change before use. */
     @Test public void conversionRejectsACsvChangedAfterBinding() throws Exception {
-        var input = CsvInputTest.fixture(temporary.newFolder("csv").toPath());
+        var input = InputFixtures.csv(temporary.newFolder("csv").toPath());
         var csv = CsvInput.bind(input.output());
         var source = CsvInput.source(csv.directory(), csv.manifest());
         PixelsBaseline.convert(csv, source, temporary.getRoot().toPath().resolve("ok"), 1000);
@@ -108,36 +108,7 @@ public class PixelsBaselineTest {
     }
 
     private Path fixture() throws Exception {
-        return fixture(temporary.newFolder("csv").toPath(), temporary.newFolder("baseline").toPath());
+        return InputFixtures.pixelsBaseline(temporary.newFolder("csv").toPath(), temporary.newFolder("baseline").toPath());
     }
 
-    static Path fixture(Path csvDirectory, Path root) throws Exception {
-        var csv = CsvInput.open(CsvInputTest.fixture(csvDirectory).output());
-        var document = new JsonObject();
-        document.addProperty("kind", "pixels_baseline_input"); document.addProperty("status", "complete");
-        document.addProperty("csv_manifest_sha256", csv.sha256());
-        String base = "cos://bucket/sibench/pixels/runs/test/data";
-        document.addProperty("data_uri", base);
-        document.add("engine", new Gson().toJsonTree(java.util.Map.of("java", java.util.Map.of("pixels_commit", "a".repeat(40), "pixels_patch_sha256", "b".repeat(64)))));
-        document.add("storage", new Gson().toJsonTree(java.util.Map.of("endpoint", "https://cos.example.com", "region", "test", "bucket", "bucket")));
-        for (String field : List.of("schema", "source_ddl")) {
-            var file = csv.manifest().getAsJsonObject(field);
-            Files.copy(csv.directory().resolve(file.get("path").getAsString()), root.resolve(file.get("path").getAsString()));
-            document.add(field, file);
-        }
-        document.add("baseline_rows", csv.manifest().get("baseline_rows"));
-        document.add("source_evidence", csv.manifest().get("source_evidence"));
-        var inventory = new JsonObject(); inventory.addProperty("max_timestamp", 10); inventory.addProperty("index_buckets", 8);
-        var files = new JsonArray();
-        for (String table : csv.manifest().getAsJsonObject("baseline_rows").keySet()) {
-            var file = new JsonObject(); file.addProperty("table", table);
-            file.addProperty("uri", base + "/postgres/" + table + "/v-0-ordered/part.pixels");
-            file.addProperty("sha256", "a".repeat(64)); file.addProperty("bytes", 100);
-            file.addProperty("rows", 1); file.addProperty("row_groups", 1); file.addProperty("max_timestamp", 10);
-            files.add(file);
-        }
-        inventory.add("files", files); document.add("inventory", inventory);
-        Files.writeString(root.resolve("manifest.json"), document.toString());
-        return root;
-    }
 }

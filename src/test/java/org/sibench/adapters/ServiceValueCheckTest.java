@@ -216,7 +216,7 @@ public class ServiceValueCheckTest {
         var reference = new Answers(null, java.util.Collections.nCopies(17000, bytes("wrong")));
         try (var check = new ServiceValueCheck(actual, reference)) {
             var server = IndexTestSupport.start(0, check);
-            var channel = IndexServerTest.channel(server.port());
+            var channel = IndexTestSupport.channel(server.port());
             try {
                 var results = IndexServiceGrpc.newBlockingStub(channel).scan(ScanRequest.getDefaultInstance());
                 int[] received = {0};

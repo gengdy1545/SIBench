@@ -49,20 +49,13 @@ public class PixelsExperimentConfigTest {
         return object(SibenchConfig.read(java.nio.file.Path.of("config/sibench.yaml")), "pixels_experiment");
     }
 
+    /** The published template targets an operation count; these cases start from no budget at all. */
     private static Map<String, Object> unbudgeted() throws Exception {
         var settings = published();
         settings.put("trace", false);
+        settings.put("workload_requests", 0);
         settings.put("minimum_workload_requests", 0);
         return settings;
-    }
-
-    @Test public void publicTraceDefaultRequiresOneHundredMillionRequestsWithoutTruncatingStages() throws Exception {
-        var settings = PixelsExperimentConfig.settings(Map.of("pixels_experiment", published()));
-        assertTrue(bool(settings, "trace"));
-        assertTrue(bool(settings, "updates"));
-        assertEquals(100_000_000L, integer(settings, "minimum_workload_requests"));
-        assertEquals(0, integer(settings, "workload_requests"));
-        assertEquals(0, integer(settings, "max_transactions"));
     }
 
     @Test public void fullInputMinimumRequiresTraceAndRejectsAnyCutoff() throws Exception {

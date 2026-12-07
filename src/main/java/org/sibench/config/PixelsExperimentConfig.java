@@ -14,17 +14,14 @@ public final class PixelsExperimentConfig {
 
     public static Map<String, Object> settings(Map<String, Object> runtime) {
         var settings = object(runtime, "pixels_experiment");
-        settings.putIfAbsent("workload_requests", 0L);
+        settings.put("workload_requests", workloadRequests(settings));
         settings.putIfAbsent("minimum_workload_requests", 0L);
         settings.putIfAbsent("max_in_flight_transactions", 64L);
         SibenchConfig.keys(settings, Set.of("trace", "updates", "max_transactions", "workload_requests", "minimum_workload_requests", "max_in_flight_transactions",
                 "timeout_seconds", "queries", "freshness", "trino"), "Pixels experiment");
         bool(settings, "trace");
         bool(settings, "updates");
-        require(integer(settings, "workload_requests") >= 0, "Pixels workload_requests must be nonnegative (zero disables the budget)");
         require(positive(settings, "max_in_flight_transactions") <= 65536, "Pixels max_in_flight_transactions exceeds 65536");
-        require(integer(settings, "workload_requests") == 0 || bool(settings, "trace") && bool(settings, "updates"),
-                "Pixels workload_requests requires trace and updates");
         require(integer(settings, "max_transactions") >= 0, "max_transactions must be nonnegative (zero means all)");
         long minimum = integer(settings, "minimum_workload_requests");
         require(minimum >= 0, "Pixels minimum_workload_requests must be nonnegative (zero disables the minimum)");
@@ -82,6 +79,15 @@ public final class PixelsExperimentConfig {
                 "Queries and freshness require trino.server or trino.deployment_directory");
         require(!bool(queries, "enabled") || !string(queries, "directory").isBlank(), "Enabled queries require a SQL directory");
         return settings;
+    }
+
+    /** The request target is shared by source sizing and Trace export. */
+    public static long workloadRequests(Map<String, Object> settings) {
+        long target = settings.containsKey("workload_requests") ? integer(settings, "workload_requests") : 0;
+        require(target >= 0, "Pixels workload_requests must be nonnegative (zero disables the budget)");
+        require(target == 0 || bool(settings, "trace") && bool(settings, "updates"),
+                "Pixels workload_requests requires trace and updates");
+        return target;
     }
 
     private static long bytes(String value) {

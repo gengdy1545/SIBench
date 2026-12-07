@@ -36,13 +36,13 @@ benchmarks:
   # Prospective inputs. Generate explicitly before replay; this repository ships no Trace artifacts.
   # Default datasets: HyBench SF10 and Sysbench 100 million rows.
   # Pixels preparation requires one selected entry; keep large-scale variants with run results.
-  hybench-tp-xp:
+  hybench-tp:
     config: config/benchmark/hybench.yaml
     engine: postgres
-    workloads: [tp, xp]
+    workloads: [tp] # Select exactly one native workload: tp (default) or xp.
     trace:
       generate: false
-      directory: results/traces/hybench-tp-xp
+      directory: results/traces/hybench-tp
       upload:
         enabled: false
   sysbench-no-selects:
@@ -59,13 +59,15 @@ engines:
   rocksdb: config/engine/rocksdb.yaml
   pixels: config/engine/pixels/pixels.yaml
 # pixels-experiment CONFIG [CDC_INPUT_DIRECTORY] PIXELS_BASELINE_DIRECTORY OUTPUT_DIRECTORY; independent of prepare-cdc.
-# With updates: false, omit the CDC input directory and set minimum_workload_requests to zero.
+# With updates: false, omit the CDC input directory and set both workload request controls to zero.
 pixels_experiment:
   trace: true
   updates: true
-  max_transactions: 0 # Complete source transaction prefix; zero consumes all files once.
-  workload_requests: 0 # Stop admitting CDC transactions at this exported-request target; zero consumes all.
-  minimum_workload_requests: 100000000 # Complete CDC export; HyBench retains both TP and XP.
+  max_transactions: 0 # Optional source transaction cap; a request target can stop admission earlier.
+  # Target exported workload index operations, excluding baseline and markers. Also sizes HyBench's
+  # source change budget; Sysbench keeps its explicit events. Zero disables request-based stopping.
+  workload_requests: 100000000
+  minimum_workload_requests: 0 # Optional full-input minimum when workload_requests and max_transactions are zero.
   max_in_flight_transactions: 64 # Bound admitted, not-yet-exported CDC transactions when the budget is enabled.
   # Per target operation/barrier/drain, not a deadline for applying the whole CDC input.
   timeout_seconds: 172800

@@ -1,7 +1,7 @@
 package org.sibench.adapters;
 
 import static org.junit.Assert.*;
-import static org.sibench.adapters.TraceRequestsTest.stored;
+import static org.sibench.adapters.IndexTestSupport.stored;
 import java.nio.file.*;
 import java.util.concurrent.TimeUnit;
 import org.junit.Rule;

@@ -901,7 +901,7 @@
          }
 --- a/src/main/java/com/hybench/workload/Client.java
 +++ b/src/main/java/com/hybench/workload/Client.java
-@@ -28,7 +28,24 @@
+@@ -28,7 +28,39 @@
  public abstract class Client {
      public static Logger logger = LogManager.getLogger(Client.class);
  
@@ -913,6 +913,10 @@
 +    private static final java.util.concurrent.atomic.AtomicReference<Throwable> failure =
 +            new java.util.concurrent.atomic.AtomicReference<>();
 +
++    // Diagnostic attempts, counted when a business call starts,
++    // so it covers read-only calls, business rollbacks and calls that end in a SQL failure alike.
++    private static final java.util.concurrent.atomic.AtomicLong ATTEMPTS = new java.util.concurrent.atomic.AtomicLong();
++
 +    public static void recordFailure(Throwable cause) {
 +        if (failure.compareAndSet(null, cause)) logger.error("HyBench source failed", cause);
 +    }
@@ -920,6 +924,17 @@
 +    public static void checkFailure() {
 +        if (failure.get() != null) throw new IllegalStateException("HyBench source failed", failure.get());
 +    }
++
++    protected static void countCall() {
++        ATTEMPTS.incrementAndGet();
++    }
++
++    /** Withdraws the count of an iteration that issued no business call. */
++    protected static void uncountCall() {
++        ATTEMPTS.decrementAndGet();
++    }
++
++    public static long callAttempts() { return ATTEMPTS.get(); }
 +
 +    protected boolean budgetStopped() {
 +        return failure.get() != null || (STOP_FILE != null && STOP_FILE.exists());
@@ -1657,24 +1672,39 @@
              }
          }
          return cr;
-@@ -2212,7 +2232,7 @@
+@@ -2212,7 +2232,8 @@
              Class<TPClient> tpClass = (Class<TPClient>)Class.forName("com.hybench.workload.TPClient");
              if(type == 1){
  
 -                while(!exitFlag) {
 +                while(!exitFlag && !budgetStopped()) {
++                    countCall();
                      int rand = ThreadLocalRandom.current().nextInt(1, 100);
                      if(rand < tp1_percent){
                          cr = execTxn1(conn);
-@@ -2296,7 +2316,7 @@
+@@ -2296,7 +2317,8 @@
                  ret.setRt(totalElapsedTime);
              }
              else if(type == 0 || type == 4){
 -                while(!exitFlag){
 +                while(!exitFlag && !budgetStopped()){
++                    countCall();
                      int rand = ThreadLocalRandom.current().nextInt(1, 100);
                      if(type == 4 && Thread.currentThread().getName().equalsIgnoreCase("T1")){
  //                        if(rand < fresh_percent){
+@@ -2308,8 +2330,10 @@
+                         else if(rand < fresh_percent){
+                            cr= execFresh(conn);
+                         }
+-                        else
+-                            continue;
++                        else {
++                            uncountCall();
++                            continue;
++                        }
+                     }
+                     else{
+                         if(rand < at1_percent){
 @@ -2339,13 +2359,13 @@
              }
  

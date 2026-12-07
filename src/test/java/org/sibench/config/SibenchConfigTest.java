@@ -57,6 +57,9 @@ public class SibenchConfigTest {
         Path root = Path.of("").toAbsolutePath();
         Path config = root.resolve("config/sibench.yaml");
         var document = SibenchConfig.read(config);
+        BenchmarkSelection.read(root, document);
+        for (var engine : java.util.List.of(Engine.POSTGRES, Engine.ROCKSDB))
+            SibenchConfig.engine(root, document, engine);
         ReplayConfig.from(document);
         ServiceTarget.of(document);
         UpdateLocality.Config.from(document);
@@ -77,34 +80,9 @@ public class SibenchConfigTest {
     }
 
     @Test
-    public void publicRuntimeDeclaresProspectiveInputsAndOwnsEngineBuildLocations() throws Exception {
-        Path root = Path.of("").toAbsolutePath();
-        var document = SibenchConfig.read(root.resolve("config/sibench.yaml"));
-        var selected = BenchmarkSelection.read(root, document);
-        assertEquals(java.util.List.of("hybench-tp-xp", "sysbench-no-selects"),
-                selected.stream().map(BenchmarkSelection::name).toList());
-        assertTrue(selected.stream().noneMatch(BenchmarkSelection::generate));
-        assertTrue(selected.stream().allMatch(s -> s.upload() == null));
-        assertTrue(selected.stream().allMatch(s -> s.engine() == Engine.POSTGRES));
-        assertEquals(java.util.List.of(java.util.List.of("tp","xp"), java.util.List.of("oltp_read_write_no_selects")),
-                selected.stream().map(BenchmarkSelection::workloads).toList());
-        for (var selection : selected)
-            assertEquals(root.resolve("results/traces").resolve(selection.name()), selection.directory());
-        var postgres = SibenchConfig.engine(root, document, Engine.POSTGRES);
-        assertEquals("build/services/postgres", ConfigValues.string(postgres, "build_directory"));
-        SibenchConfig.postgresSettings(ConfigValues.object(postgres, "settings"));
-        assertEquals("build/services/rocksdb", ConfigValues.string(SibenchConfig.engine(root, document, Engine.ROCKSDB), "build_directory"));
-        assertThrows(IllegalArgumentException.class, () -> Engine.of("duckdb"));
-        assertFalse(document.containsKey("generation"));
-        // Engine settings live in their own files; the runtime only selects them.
-        assertThrows(IllegalArgumentException.class, () -> SibenchConfig.validate(
-                Map.of("schema_version", 1, "purpose", "sibench", "postgres", Map.of("build_directory", "build/services/postgres"))));
-        assertThrows(IllegalArgumentException.class, () -> SibenchConfig.validate(
-                Map.of("schema_version", 1, "purpose", "sibench", "engines", Map.of("mysql", "config/engine/mysql.yaml"))));
-    }
-
-    @Test
     public void engineConfigsRejectUnknownOptionsAndGeneratorOwnedPostgresSettings() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> SibenchConfig.validate(
+                Map.of("schema_version", 1, "purpose", "sibench", "engines", Map.of("unknown", "unknown.yaml"))));
         Path root = temporary.getRoot().toPath();
         Files.writeString(root.resolve("postgres.yaml"), "schema_version: 1\npurpose: engine\nengine: postgres\n"
                 + "build_directory: build/services/postgres\nsettings:\n  port: 5432\n");

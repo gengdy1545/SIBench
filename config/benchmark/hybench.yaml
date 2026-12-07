@@ -12,9 +12,15 @@ native:
   xp_transaction_clients: 32
   # Set to zero to disable IQ clients in the source workload.
   xp_query_clients: 0
-  phase_duration_minutes:
-    tp: 180
-    xp: 180
+  duration_minutes: 180 # Native Trace window and zero-target CDC duration; disabled by a source budget.
+  # Captured-change supply for the Pixels operation target; see docs/pixels-experiment.md.
+  source_budget:
+    margin_percent: 10 # Supply reserve; only exported operations establish that the target was reached.
+    # Exported index operations per 1000 committed business changes. Recalibrate for the intended
+    # scale and deployment as in docs/validation.md#source-change-budget.
+    operations_per_1000_changes:
+      tp: 1353
+      # Add XP only after calibration from an independent XP run.
 trace:
   secondary_indexes: false
   workload_requests: 100000000

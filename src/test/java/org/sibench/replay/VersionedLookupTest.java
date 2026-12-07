@@ -47,9 +47,9 @@ public class VersionedLookupTest {
         Path trace = directory.resolve("workload.pb.zst");
         try {
             try (var writer = new ProtoTrace.Writer(trace, true)) {
-                writer.append(IndexOperationTrace.transaction(version, 6, version, version, 0));
+                writer.accept(IndexOperationTrace.transaction(version, 6, version, version, 0));
                 for (Operation row : rows) org.sibench.capture.TransferIndexFixtures.appendRow(writer, row);
-                writer.append(IndexOperationTrace.transaction(version, 7, version, version, rows.length));
+                writer.accept(IndexOperationTrace.transaction(version, 7, version, version, rows.length));
             }
             ProtoTrace.read(trace, null, null, target);
         } finally {
@@ -210,20 +210,20 @@ public class VersionedLookupTest {
                         writer, TestOps.op(0, 1, 5, 0, 0, 1, 0, 5, 0, 50, 10, 20, 0));
             }
             try (var writer = new ProtoTrace.Writer(workload, true)) {
-                writer.append(IndexOperationTrace.transaction(100, 6, 100, 100, 0));
+                writer.accept(IndexOperationTrace.transaction(100, 6, 100, 100, 0));
                 org.sibench.capture.TransferIndexFixtures.appendRow(
                         writer, row(5, 1, 100, 1, 50, 3, 1));
                 org.sibench.capture.TransferIndexFixtures.appendRow(
                         writer, row(5, 1, 100, 2, 50, 3, 2));
-                writer.append(IndexOperationTrace.transaction(100, 7, 100, 100, 2));
-                writer.append(IndexOperationTrace.transaction(110, 6, 110, 110, 0));
+                writer.accept(IndexOperationTrace.transaction(100, 7, 100, 100, 2));
+                writer.accept(IndexOperationTrace.transaction(110, 6, 110, 110, 0));
                 org.sibench.capture.TransferIndexFixtures.appendRow(
                         writer, row(5, 1, 110, 0, 50, 5, 1));
-                writer.append(IndexOperationTrace.transaction(110, 7, 110, 110, 1));
-                writer.append(snapshot(5, 0, 1, 105, 1));
-                writer.append(snapshot(5, 1, 10, 105, 1));
-                writer.append(snapshot(5, 2, 20, 0, 1));
-                writer.append(snapshot(5, 0, 1, 110, 0));
+                writer.accept(IndexOperationTrace.transaction(110, 7, 110, 110, 1));
+                writer.accept(snapshot(5, 0, 1, 105, 1));
+                writer.accept(snapshot(5, 1, 10, 105, 1));
+                writer.accept(snapshot(5, 2, 20, 0, 1));
+                writer.accept(snapshot(5, 0, 1, 110, 0));
             }
             for (boolean secondary : new boolean[] {false, true}) {
                 List<?> previous = null;

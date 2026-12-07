@@ -41,7 +41,7 @@ public class PixelsInputsTest {
     @Test public void hybenchTransferIdIsBigintAndOtherIdentifiersStayInt() throws Exception {
         Path csv = temporary.newFolder().toPath();
         HybenchIdentifierFixture.write(csv);
-        var source = SourceSchema.hybench(HybenchTest.source());
+        var source = SourceSchema.hybench(InputFixtures.hybenchSource());
         Path output = temporary.getRoot().toPath().resolve("pixels");
         var prepared = PixelsInputs.prepare(source, csv, output, 2);
         for (var table : source.tables()) {
@@ -62,13 +62,13 @@ public class PixelsInputsTest {
     }
 
     @Test public void shardsPreservePostgresNullAndCharSemanticsAndAllRows() throws Exception {
-        Path csv = temporary.newFolder().toPath(); HybenchTest.fixture(csv);
+        Path csv = temporary.newFolder().toPath(); InputFixtures.hybenchRows(csv);
         Files.writeString(csv.resolve("customer.csv"), Files.readString(csv.resolve("customer.csv"))
                 .replace(",2023-01-01,", ",2023-01-01 03:04:05.123,"));
         Files.writeString(csv.resolve("company.csv"), "2,\"\",\"a,b\",10,100000,123,Province,City,1,1,1,0,2023-01-01,2023-01-02 00:00:00\n");
         Files.writeString(csv.resolve("transfer.csv"),
-                "10,2,1,50,salary ,2023-01-01 00:00:00,\n11,2,1,60,salary,2023-01-01 00:00:00,\n12,2,1,70,,2023-01-01 00:00:00,\n");
-        var source = SourceSchema.hybench(HybenchTest.source());
+                "10,2,1,50,salary       ,2023-01-01 00:00:00,\n11,2,1,60,salary,2023-01-01 00:00:00,\n12,2,1,70,,2023-01-01 00:00:00,\n");
+        var source = SourceSchema.hybench(InputFixtures.hybenchSource());
         Path output = temporary.getRoot().toPath().resolve("pixels");
         var prepared = PixelsInputs.prepare(source, csv, output, 2);
         assertEquals(prepared, PixelsInputs.inspect(source, csv));
@@ -80,7 +80,18 @@ public class PixelsInputsTest {
         assertTrue(Files.readString(output.resolve("customer/part-000000.tbl")).contains("|2023-01-01|"));
         assertTrue(prepared.schema().text().contains("name:varchar(256)"));
         assertEquals("bigint", prepared.schema().keyTypes().get("sibench_marker"));
-        Files.writeString(csv.resolve("company.csv"), Files.readString(csv.resolve("company.csv")).replace("a,b", "a|b"));
-        assertThrows(IOException.class, () -> PixelsInputs.prepare(source, csv, temporary.getRoot().toPath().resolve("invalid"), 2));
+        for (String[] invalid : List.of(
+                new String[]{"company", "a,b", "a|b"},
+                new String[]{"customer", "2023-01-01", "2023-02-30"},
+                new String[]{"transfer", "salary       ", "salaryxxxxx"},
+                new String[]{"transfer", "10,2,1,50", "10,2,1"})) {
+            Path file = csv.resolve(invalid[0] + ".csv");
+            String original = Files.readString(file);
+            Files.writeString(file, original.replace(invalid[1], invalid[2]));
+            assertThrows(invalid[0], IOException.class, () -> PixelsInputs.inspect(source, csv));
+            Path rejected = temporary.newFolder().toPath().resolve("rejected");
+            assertThrows(invalid[0], IOException.class, () -> PixelsInputs.prepare(source, csv, rejected, 2));
+            Files.writeString(file, original);
+        }
     }
 }

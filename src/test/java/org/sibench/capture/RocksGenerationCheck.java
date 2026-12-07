@@ -18,7 +18,7 @@ public class RocksGenerationCheck {
         String runtime = System.getProperty("sibench.rocksdb.build"), client = System.getProperty("sibench.ycsb.build");
         assertNotNull("Set sibench.rocksdb.build", runtime); assertNotNull("Set sibench.ycsb.build", client);
         Path run = Files.createTempDirectory(root.resolve("results/capture"), "rocks-generation-check-");
-        var document = GenerationConfigTest.profile("ycsb"); var n = object(document, "native");
+        var document = org.sibench.config.BenchmarkFixtures.profile("ycsb"); var n = object(document, "native");
         n.put("recordcount", 1000); n.put("build_directory", client);
         var workloads = object(n, "workloads");
         for (String name : workloads.keySet()) { var workload = object(workloads, name); workload.put("operationcount", 320); workloads.put(name, workload); }

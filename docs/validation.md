@@ -11,13 +11,27 @@ mvn test
 python3 -m unittest discover -s src/test/python -p 'test_*.py'
 ```
 
-Use JDK 17 and local socket access. `-Dsibench.build.directory=ABSOLUTE_PATH` isolates Maven
-outputs; custom engine locations also need the properties in [Build](build.md). Native `*Check` and
-`*IT` classes are opt-in through `mvn -Dtest=CLASS test` with their required build/storage
-properties. Native component checks live in [src/test/native/](../src/test/native/).
+Use JDK 17 and local socket access. During editing, select affected classes with
+`mvn -Dtest=CLASS test`; run the root suite after the related changes are complete.
+`-Dsibench.build.directory=ABSOLUTE_PATH` isolates Maven outputs; custom engine locations also need
+the properties in [Build](build.md). After deleting or renaming tests, use a fresh output directory
+or `mvn clean test` on the output directory owned by this check. Otherwise Maven can run obsolete
+compiled classes and leave reports for tests that no longer exist.
+
+JUnit `*Check` and `*IT` classes are opt-in through `mvn -Dtest=CLASS test` with their required
+build/storage properties. Diagnostic classes with a `main` entry point use the explicit Java
+commands below. Native component checks live in [src/test/native/](../src/test/native/).
 
 Python tests cover build and installation workflows. Validate [plotting](../graph/README.md#style-and-validation)
 by running the scripts and inspecting their outputs; it has no separate test suite.
+
+Tests follow the contract owner: configuration parsing under `config`, Trace encoding and
+transaction visibility under `capture`, key encoding under `trace`, scheduling under `replay`,
+service and backend behavior under `adapters`, and report semantics under `analysis` in
+[src/test/java/org/sibench/](../src/test/java/org/sibench/). Shared setup lives in fixture/support
+classes, including `BenchmarkFixtures`, `InputFixtures`, `VersionedOperations` and `IndexTestSupport`.
+Keep expected results independent of the production behavior being checked; a fixture builder is
+not a correctness oracle.
 
 ## Trace diagnostics
 
@@ -231,6 +245,29 @@ replay and refusal to publish when the source input is too short. Ordinary unit 
 projection/coalescing counts, marker exclusion, ordered completion, pipe back pressure and
 sink-failure propagation without COS.
 
+### Source change budget
+
+`SourceChangeBudgetTest` covers the bound arithmetic, refusal of an uncalibrated workload, the stop
+file and failure of a bounded run that never reaches its bound. It needs no PostgreSQL. The rate
+itself comes from captures.
+
+Every HyBench `trace-acceptance.json` records `calibration` for the selected input. Its
+`operations_per_1000_changes` divides `workload_operations` by `exported_changes`, the business
+changes in the exported prefix, not by `captured_changes`. That denominator matches what the
+source budget counts, so the value can be configured directly.
+
+To set or check a rate, run bounded captures of the selected workload at the intended scale, client
+count and host, and read `calibration` from each acceptance. Configure the lowest observed value
+in `native.source_budget.operations_per_1000_changes` so the bound does not under-provision. A
+rate measured at one scale or client count does not establish another.
+
+Check the margin from the same runs. The CDC input's `manifest.json` records the bound at
+`source_evidence.stages.<workload>.source_budget.budget_changes`, and `counts.businessChanges`
+records what was captured; the difference is the in-flight tail. The margin alone sufficed when
+`exported_changes` does not exceed `budget_changes`. A run that reached its target only by
+consuming the tail had too small a margin for that scale. Before reducing `margin_percent`,
+recompute the bound with the smaller margin and confirm that `exported_changes` stays within it.
+
 ### Capture checks
 
 These checks isolate source correctness and orchestration from deployed Pixels and Index Service
@@ -238,7 +275,7 @@ acceptance. Use the required build properties with `mvn -Dtest=CLASS test`.
 
 | Check | Coverage | Prerequisites |
 | --- | --- | --- |
-| `CdcInputTest` | Transaction order and complete prefixes; required counters and source-event evidence; rejects missing business events replaced by empty transactions, mixed/repeated markers, false row counts and corrupt inputs | Root Maven prerequisites |
+| `CdcInputTest` | Four common counters, transaction order and complete prefixes; descriptor-only replay setup and content validation during consumption; rejects missing Sysbench business events replaced by empty transactions, mixed/repeated markers, false row counts and corrupt inputs | Root Maven prerequisites |
 | `CdcPreparationCheck#realPostgresPublishesPortableCompleteRowChangesWithoutPixels` | Real PostgreSQL/sink capture, independently observed commits and an unpublished-table commit retained as an empty transaction in source order | `sibench.pixels.build` |
 | `SysbenchCdcCheck` | 1,000-row baseline, 100 source transactions, zero client SELECTs, committed DELETE/reinsert identities and concurrent replacement causing a zero-row UPDATE | `sibench.pixels.build`, `sibench.sysbench.build` |
 | `NativeProcessTest`, `PixelsExperimentTest` | Finite source/application completion, failure propagation and cancellation; configured native-client timeout still enforced | Root Maven prerequisites |
@@ -261,6 +298,7 @@ python3 -m unittest discover -s src/test/python -p test_capture_pixels.py
 They use isolated process groups to verify early leader exit, signal handling, resource guards,
 publication isolation and source cleanup ownership. Advancing the controller clock must not stop
 an active stage. These checks do not run a capture or contact object storage. Java owns CDC
-classification and source-event validation; Python tests verify command dispatch and acceptance
-receipt handling. Final index correctness and full-scale acceptance require the separate Pixels and
-index replay workflows.
+classification and source-event validation; Python tests verify preparation versus retained-input
+checks, strict operation budgets, source-event budget binding, command dispatch and rejection of
+replay checks for another Trace. Final index correctness and full-scale acceptance require the
+separate Pixels and index replay workflows.

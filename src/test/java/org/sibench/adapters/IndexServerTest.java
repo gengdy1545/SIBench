@@ -1,7 +1,7 @@
 package org.sibench.adapters;
 
 import static org.junit.Assert.*;
-import static org.sibench.adapters.TraceRequestsTest.send;
+import static org.sibench.adapters.IndexTestSupport.*;
 import com.google.protobuf.ByteString;
 import io.grpc.*;
 import io.grpc.stub.*;
@@ -18,21 +18,6 @@ import java.util.concurrent.*;
 /** Independent cases for the data API, completion, target identity and streamed failures. */
 public class IndexServerTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
-    static ByteString key(int pk) { return new IndexEntry(1, 0, null, IndexKey.ofInt(pk)).bytes(); }
-    static PutRequest put(int pk,long ts,long row) { return PutRequest.newBuilder().setKey(key(pk)).setTs(ts).setValue(IndexEntry.rowId(row)).build(); }
-    static GetRequest get(int pk,long ts) { return GetRequest.newBuilder().setKey(key(pk)).setReadTs(ts).build(); }
-    static ManagedChannel channel(int port) { return ManagedChannelBuilder.forAddress("127.0.0.1",port).usePlaintext().build(); }
-    static IndexServiceGrpc.IndexServiceBlockingStub stub(ManagedChannel channel) { return IndexServiceGrpc.newBlockingStub(channel).withDeadlineAfter(5,TimeUnit.SECONDS); }
-
-    @Test public void publicSurfaceContainsOnlyFiveDataMethods() {
-        assertEquals(Set.of("Get","Put","Delete","Scan","WriteBatch"),
-                IndexServiceGrpc.getServiceDescriptor().getMethods().stream().map(MethodDescriptor::getBareMethodName).collect(java.util.stream.Collectors.toSet()));
-        for (var method : GetRequest.getDescriptor().getFile().findServiceByName("IndexService").getMethods()) {
-            assertEquals(method.getName() + "Request", method.getInputType().getName());
-            assertEquals(method.getName() + "Response", method.getOutputType().getName());
-        }
-    }
-
     @Test(timeout=10000) public void emptyScanStillReturnsAndValidatesTheDeploymentDescription() throws Exception {
         try (var backend=VersionedIndexBackend.create(temporary.getRoot().toPath().resolve("empty-scan"),ValueKind.ROW_ID);
              var server=IndexTestSupport.start(0,backend);

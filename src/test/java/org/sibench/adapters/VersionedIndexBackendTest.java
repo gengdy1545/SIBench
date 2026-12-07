@@ -14,7 +14,7 @@ import org.sibench.capture.IndexOperationTrace.Operation;
 import org.sibench.capture.IndexOperationTrace.Range;
 import org.sibench.capture.IndexReferenceReplay;
 import org.sibench.capture.IndexReferenceReplay.LookupResult;
-import org.sibench.capture.IndexReferenceSpillTest;
+import org.sibench.capture.VersionedOperations;
 import org.sibench.trace.IndexKey;
 
 import java.util.ArrayList;
@@ -25,7 +25,7 @@ import java.util.Random;
 public class VersionedIndexBackendTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
-    private static final int TABLE = IndexReferenceSpillTest.TABLE, ROWS = IndexReferenceSpillTest.ROWS;
+    private static final int TABLE = VersionedOperations.TABLE, ROWS = VersionedOperations.ROWS;
 
     @Test public void initializationFailureClosesTheStoreAndPreservesTheFirstError()throws Exception {
         for(String action:List.of("created","reopened")) {
@@ -74,7 +74,7 @@ public class VersionedIndexBackendTest {
     public void answersLikeTheReferenceModel() throws Exception {
         for (boolean rowIds : new boolean[] {false, true}) {
             for (long seed : new long[] {1, 2, 3}) {
-                var operations = IndexReferenceSpillTest.stream(rowIds, seed);
+                var operations = VersionedOperations.stream(seed);
                 long last = operations.stream().mapToLong(Operation::version).max().orElse(0);
                 var kind = rowIds ? ValueKind.ROW_ID : ValueKind.LOCATOR;
                 try (var model = new IndexReferenceReplay(rowIds, true); var backend = load(operations, kind)) {
@@ -82,7 +82,7 @@ public class VersionedIndexBackendTest {
                     var random = new Random(seed);
                     for (long time = 0; time <= last; time += 1 + random.nextInt(7)) {
                         for (int index = 0; index <= 2; index++) {
-                            int top = index == 0 ? ROWS + 40 : index == 1 ? IndexReferenceSpillTest.VALUES : 5;
+                            int top = index == 0 ? ROWS + 40 : index == 1 ? VersionedOperations.VALUES : 5;
                             for (int trial = 0; trial < 12; trial++) {
                                 IndexKey lower = random.nextInt(4) == 0 ? null : IndexKey.ofInt(random.nextInt(top + 4) - 2);
                                 IndexKey upper = random.nextInt(4) == 0 ? null : IndexKey.ofInt(random.nextInt(top + 4) - 2);
@@ -96,7 +96,7 @@ public class VersionedIndexBackendTest {
                         }
                         // Pinned entries: one (value, PK) of a secondary index.
                         for (int id = 1; id <= ROWS + 40; id += 1 + random.nextInt(20)) {
-                            IndexKey value = IndexKey.ofInt(random.nextInt(IndexReferenceSpillTest.VALUES));
+                            IndexKey value = IndexKey.ofInt(random.nextInt(VersionedOperations.VALUES));
                             var pinned = GetRequest.newBuilder().setKey(new IndexEntry(TABLE,1,value,IndexKey.ofInt(id)).bytes()).setReadTs(time).build();
                             LookupResult entry = model.lookupEntry(TABLE, 1, IndexKey.ofInt(id), value, time);
                             var actual = backend.get(pinned);

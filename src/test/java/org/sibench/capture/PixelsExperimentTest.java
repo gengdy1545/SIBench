@@ -70,7 +70,7 @@ public class PixelsExperimentTest {
     @Test public void staticInputNeedsOnlyTheSealedBaselineAndStillRejectsTampering() throws Exception {
         Path root = temporary.getRoot().toPath();
         Path csv = Files.createDirectory(root.resolve("csv"));
-        Path baseline = PixelsBaselineTest.fixture(csv, Files.createDirectory(root.resolve("baseline")));
+        Path baseline = InputFixtures.pixelsBaseline(csv, Files.createDirectory(root.resolve("baseline")));
         Generation.deleteTree(csv);
         var inputs = PixelsExperiment.inputs(root, null, baseline, Map.of("updates", false));
         assertNull(inputs.cdc());
@@ -91,7 +91,7 @@ public class PixelsExperimentTest {
     @Test public void updatesStillRequireMatchingCompleteCdcAndAnAvailablePrefix() throws Exception {
         Path root = temporary.getRoot().toPath();
         Path csv = Files.createDirectory(root.resolve("csv"));
-        Path baseline = PixelsBaselineTest.fixture(csv, Files.createDirectory(root.resolve("baseline")));
+        Path baseline = InputFixtures.pixelsBaseline(csv, Files.createDirectory(root.resolve("baseline")));
         var bound = PixelsBaseline.open(baseline);
         var manifest = JsonParser.parseString(Files.readString(csv.resolve("manifest.json"))).getAsJsonObject();
         manifest.addProperty("kind", "pixels_cdc_input");
@@ -116,10 +116,10 @@ public class PixelsExperimentTest {
         }
         var files = new JsonArray(); var descriptor = InputFiles.file(csv, file);
         descriptor.addProperty("transactions", 1); files.add(descriptor); manifest.add("cdc_files", files);
-        manifest.add("counts", new Gson().toJsonTree(new CdcInput.Counts(1, 1, 0, 1, 0, 0)));
+        manifest.add("counts", new Gson().toJsonTree(new CdcInput.Counts(1, 1, 0, 1)));
         Files.writeString(csv.resolve("manifest.json"), manifest.toString());
         var settings = Map.<String, Object>of("updates", true, "max_transactions", 1);
-        assertEquals(new CdcInput.Counts(1, 1, 0, 1, 0, 0), PixelsExperiment.inputs(root, csv, baseline, settings).cdc().counts());
+        assertEquals(new CdcInput.Counts(1, 1, 0, 1), PixelsExperiment.inputs(root, csv, baseline, settings).cdc().counts());
         assertThrows(IllegalArgumentException.class, () -> PixelsExperiment.inputs(root, csv, baseline,
                 Map.of("updates", true, "max_transactions", 2)));
         manifest.getAsJsonObject("source_evidence").addProperty("csv_manifest_sha256", "f".repeat(64));

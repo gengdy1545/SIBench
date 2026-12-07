@@ -62,7 +62,7 @@ public class PixelsLoadLeaseCheck {
         Path output = Files.createTempDirectory(root.resolve("results/capture"), "pixels-load-rejection-");
         var source = org.sibench.schema.SourceSchema.hybench(root.resolve("benchmark/HyBench-2024"));
         Path data = Files.createDirectory(output.resolve("csv"));
-        HybenchTest.fixture(data);
+        InputFixtures.hybenchRows(data);
         var timeout = Duration.ofMinutes(3);
         // The public overrides bound Retina's per-table buffers (one virtual node) for all HyBench tables.
         var overlay = org.sibench.config.ConfigValues.object(org.sibench.config.SibenchConfig.engine(root,

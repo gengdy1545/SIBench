@@ -66,16 +66,10 @@ public class CloudEngineOptionsTest {
             assertThrows(IllegalArgumentException.class, () -> CloudEngineOptions.parse("slatedb", invalid));
         }
     }
-    @Test public void slateAllowsZeroOuterRetriesAndRejectsRemovedCompatibilityOptions() throws Exception {
+    @Test public void slateAllowsZeroOuterRetries() throws Exception {
         var values = new LinkedHashMap<>(options("slatedb"));
         values.put("object_store_max_retries", 0);
         var parsed = (CloudEngineOptions.SlateDb) CloudEngineOptions.parse("slatedb", values);
         assertEquals(0, parsed.objectStoreMaxRetries());
-        for (String removed : new String[] {"native", "process_guard"}) {
-            values.put("conditional_write_mode", removed);
-            var error = assertThrows(IllegalArgumentException.class,
-                    () -> CloudEngineOptions.parse("slatedb", values));
-            assertEquals("Unknown engine key: conditional_write_mode", error.getMessage());
-        }
     }
 }

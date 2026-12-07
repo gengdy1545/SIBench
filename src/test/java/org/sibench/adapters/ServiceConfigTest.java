@@ -97,13 +97,12 @@ public class ServiceConfigTest {
         var target = ServiceTarget.of(Map.of("target", Map.of("service", Map.of(
                 "endpoint", "127.0.0.1:50551", "value", "locator"))));
         assertEquals(new ServiceTarget("127.0.0.1:50551", ValueKind.LOCATOR), target);
-        // Backends, local paths and the removed adapter selector belong to the index server.
-        for (String key : new String[] {"adapter", "backend", "path", "unknown_option"}) {
-            var document = Map.<String, Object>of("target", Map.of("service", Map.of(
-                    "endpoint", "127.0.0.1:50551", "value", "row_id", key, "grpc")));
-            var error = assertThrows(IllegalArgumentException.class, () -> ServiceTarget.of(document));
-            assertTrue(error.getMessage().contains("Unknown key: " + key));
-        }
+        // Backend selection belongs to the index server.
+        var document = Map.<String, Object>of("target", Map.of("service", Map.of(
+                "endpoint", "127.0.0.1:50551", "value", "row_id", "backend", "rocksdb")));
+        var error = assertThrows(IllegalArgumentException.class, () -> ServiceTarget.of(document));
+        assertTrue(error.getMessage().contains("Unknown key: backend"));
+        assertThrows(IllegalArgumentException.class, () -> ServiceTarget.of(Map.of("target", Map.of())));
         assertThrows(IllegalArgumentException.class, () -> ServiceTarget.of(Map.of("target", Map.of("service",
                 Map.of("value", "row_id")))));
     }

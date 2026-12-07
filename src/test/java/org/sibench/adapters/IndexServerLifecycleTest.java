@@ -61,9 +61,9 @@ public class IndexServerLifecycleTest {
         var closes = new AtomicInteger();
         var server = IndexTestSupport.start(0, backend(closes, CompletableFuture.completedFuture(null),
                 new CountDownLatch(0), true, true, true));
-        var channel = IndexServerTest.channel(server.port());
+        var channel = IndexTestSupport.channel(server.port());
         try {
-            IndexServerTest.stub(channel).put(IndexServerTest.put(1, 1, 1));
+            IndexTestSupport.stub(channel).put(IndexTestSupport.put(1, 1, 1));
             var error = assertThrows(IOException.class, server::closeWithBackend);
             assertEquals("persistence failed", error.getCause().getMessage());
             assertTrue(java.util.Arrays.stream(error.getSuppressed()).anyMatch(e -> "backend close failed".equals(e.getMessage())));
@@ -76,7 +76,7 @@ public class IndexServerLifecycleTest {
         var write = new CompletableFuture<Void>();
         var entered = new CountDownLatch(1);
         var server = IndexTestSupport.start(0, backend(closes, write, entered, false, false, false));
-        var channel = IndexServerTest.channel(server.port());
+        var channel = IndexTestSupport.channel(server.port());
         var failure = new AtomicReference<Throwable>();
         var closing = new CountDownLatch(1);
         var closer = new Thread(() -> {
@@ -84,7 +84,7 @@ public class IndexServerLifecycleTest {
             try { server.closeWithBackend(); } catch (Throwable error) { failure.set(error); }
         });
         try {
-            org.sibench.adapters.proto.IndexServiceGrpc.newFutureStub(channel).put(IndexServerTest.put(1, 1, 1));
+            org.sibench.adapters.proto.IndexServiceGrpc.newFutureStub(channel).put(IndexTestSupport.put(1, 1, 1));
             assertTrue(entered.await(3, TimeUnit.SECONDS));
             closer.start();
             assertTrue(closing.await(2, TimeUnit.SECONDS));

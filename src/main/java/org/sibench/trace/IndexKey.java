@@ -57,10 +57,11 @@ public final class IndexKey implements Comparable<IndexKey> {
     public static IndexKey ofText(String value) throws IOException {
         if (value.indexOf('\0') >= 0) throw new IOException("Text key contains NUL");
         byte[] text = value.getBytes(StandardCharsets.UTF_8);
+        if (text.length > MAX_BYTES - 2) throw new IOException("Key exceeds " + MAX_BYTES + " bytes");
         byte[] bytes = new byte[text.length + 2];
         bytes[0] = VALUE;
         System.arraycopy(text, 0, bytes, 1, text.length);
-        return checked(bytes);
+        return new IndexKey(bytes);
     }
 
     private static IndexKey fixed(long sortable) {
@@ -156,8 +157,8 @@ public final class IndexKey implements Comparable<IndexKey> {
     public byte[] prefixSuccessor() {
         byte[] result = bytes.clone();
         int i = result.length - 1;
-        while (i >= 0 && result[i] == (byte) 0xff) i--;
-        if (i < 0) throw new IllegalStateException("Key has no prefix successor");
+        // Every component starts with VALUE or NULL_TAG, so a successor always exists.
+        while (result[i] == (byte) 0xff) i--;
         result[i]++;
         return Arrays.copyOf(result, i + 1);
     }

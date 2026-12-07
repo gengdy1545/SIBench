@@ -1,17 +1,14 @@
 package org.sibench.adapters;
 
 import static org.junit.Assert.*;
+import static org.sibench.adapters.IndexTestSupport.trace;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Map;
 import java.util.List;
 import com.google.protobuf.ByteString;
 import org.sibench.adapters.proto.*;
-import org.sibench.capture.IndexOperationTrace;
-import org.sibench.capture.ProtoTrace;
-import org.sibench.trace.IndexKey;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -51,56 +48,6 @@ public class ServiceReplayTest {
         assertTrue(error.getMessage().contains("Incomplete Trace"));
         assertFalse(Files.exists(report));
         assertEquals(0, temporary.getRoot().list().length);
-    }
-
-    static Path trace(Path directory) throws Exception {
-        return trace(directory, 2, 1);
-    }
-
-    static Path trace(Path directory, int baselineRows, int workUnits) throws Exception {
-        var operations = new java.util.ArrayList<IndexOperationTrace.Operation>();
-        for (int unit = 1; unit <= workUnits; unit++) operations.add(IndexOperationTrace.search(unit, 1, 0,
-                IndexOperationTrace.Range.equal(IndexKey.ofInt(1)), 0, 1,
-                IndexOperationTrace.SNAPSHOT_SEARCH).withWorkUnitId(unit));
-        return trace(directory, baselineRows, workUnits, operations);
-    }
-
-    static Path trace(Path directory, int baselineRows, int workUnits,
-                      List<IndexOperationTrace.Operation> operations) throws Exception {
-        var baseline = new ProtoTrace.Writer(directory.resolve("baseline.pb.zst"), false);
-        try (baseline) {
-            for (int key = 1; key <= baselineRows; key++) baseline.append(IndexOperationTrace.write(0,
-                    IndexOperationTrace.INSERT, 1, 0, IndexKey.ofInt(key), 0, 0, 0, key)
-                    .withWorkUnitId(1).withExpansion(0, 1));
-        }
-        var workload = new ProtoTrace.Writer(directory.resolve("workload.pb.zst"), false);
-        try (workload) {
-            for (var operation : operations) workload.append(operation);
-        }
-        var unitLines = new StringBuilder();
-        for (int unit = 1; unit <= workUnits; unit++) unitLines.append("{\"work_unit_id\":")
-                .append(unit).append(",\"source_event\":").append(unit).append("}\n");
-        byte[] units = unitLines.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        Files.write(directory.resolve("work-units.jsonl.zst"), com.github.luben.zstd.Zstd.compress(units));
-        var schema = org.sibench.schema.SourceSchema.of("sysbench", Path.of("benchmark/sysbench"), Map.of("tables", 1));
-        var manifest = org.sibench.capture.IndexCatalog.fromSchema(schema).provenance();
-        manifest.put("secondary_index_coverage", "primary_only");
-        manifest.put("output", "proto");
-        manifest.put("value_kinds", List.of("row_id", "locator"));
-        manifest.put("baseline_rows", baselineRows);
-        manifest.put("source_work_units", workUnits);
-        manifest.put("work_units_sha256", java.util.HexFormat.of().formatHex(
-                java.security.MessageDigest.getInstance("SHA-256").digest(units)));
-        manifest.put("baseline_operations", baseline.count());
-        manifest.put("workload_operations", workload.count());
-        manifest.put("last_resolved_version", operations.stream().filter(IndexOperationTrace::isControl)
-                .mapToLong(IndexOperationTrace.Operation::version).max().orElse(0));
-        var gson = new com.google.gson.Gson();
-        manifest.put("proto_files", Map.of("baseline", ProtoTrace.file(baseline), "workload", ProtoTrace.file(workload)));
-        manifest.put("baseline_trace_sha256", ProtoTrace.identity(baseline.logicalSha256(), baseline.count()));
-        manifest.put("workload_trace_sha256", ProtoTrace.identity(workload.logicalSha256(), workload.count()));
-        Files.writeString(directory.resolve("manifest.json"), gson.toJson(manifest));
-        return directory;
     }
 
     @Test public void completedBaselineSurvivesWorkloadFailureWithoutClaimingFullReplay() throws Exception {

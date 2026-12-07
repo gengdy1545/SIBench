@@ -2,19 +2,116 @@ package org.sibench.adapters;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Message;
+import io.grpc.ManagedChannel;
+import io.grpc.ManagedChannelBuilder;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
-import org.sibench.adapters.proto.Mutation;
-import org.sibench.adapters.proto.ScanRequest;
+import org.sibench.adapters.proto.*;
+import org.sibench.capture.IndexOperationTrace;
+import org.sibench.capture.IndexOperationTrace.Operation;
+import org.sibench.capture.ProtoTrace;
+import org.sibench.trace.IndexEntry;
+import org.sibench.trace.IndexKey;
 
 /** Collection and replay helpers for tests; production execution stays streaming. */
 public final class IndexTestSupport {
     private IndexTestSupport() {}
+
+    /** Supplies the current Trace payload to transport tests using hand-specified operations. */
+    static TraceOperation stored(Operation operation) throws IOException {
+        var request = new TraceRequests(ValueKind.ROW_ID).request(operation);
+        var stored = TraceOperation.newBuilder().addAllLocalLocators(TraceRequests.localLocators(operation));
+        if (request instanceof GetRequest get) stored.setGet(get);
+        else if (request instanceof ScanRequest scan) stored.setScan(scan);
+        else if (request instanceof PutRequest put) stored.setPut(put);
+        else if (request instanceof DeleteRequest delete) stored.setDelete(delete);
+        else throw new AssertionError("Unexpected data request");
+        return stored.build();
+    }
+
+    static org.sibench.replay.ReplayTarget.SendHandle send(
+            org.sibench.replay.ReplayTarget client, long sequence, Operation operation) throws IOException {
+        return client.send(sequence, operation, stored(operation));
+    }
+
+    static ByteString key(int pk) {
+        return new IndexEntry(1, 0, null, IndexKey.ofInt(pk)).bytes();
+    }
+
+    static PutRequest put(int pk, long ts, long row) {
+        return PutRequest.newBuilder().setKey(key(pk)).setTs(ts).setValue(IndexEntry.rowId(row)).build();
+    }
+
+    static GetRequest get(int pk, long ts) {
+        return GetRequest.newBuilder().setKey(key(pk)).setReadTs(ts).build();
+    }
+
+    static ManagedChannel channel(int port) {
+        return ManagedChannelBuilder.forAddress("127.0.0.1", port).usePlaintext().build();
+    }
+
+    static IndexServiceGrpc.IndexServiceBlockingStub stub(ManagedChannel channel) {
+        return IndexServiceGrpc.newBlockingStub(channel).withDeadlineAfter(5, TimeUnit.SECONDS);
+    }
+
+    public static Path trace(Path directory) throws Exception {
+        return trace(directory, 2, 1);
+    }
+
+    static Path trace(Path directory, int baselineRows, int workUnits) throws Exception {
+        var operations = new java.util.ArrayList<IndexOperationTrace.Operation>();
+        for (int unit = 1; unit <= workUnits; unit++) operations.add(IndexOperationTrace.search(unit, 1, 0,
+                IndexOperationTrace.Range.equal(IndexKey.ofInt(1)), 0, 1,
+                IndexOperationTrace.SNAPSHOT_SEARCH).withWorkUnitId(unit));
+        return trace(directory, baselineRows, workUnits, operations);
+    }
+
+    static Path trace(Path directory, int baselineRows, int workUnits,
+                      List<IndexOperationTrace.Operation> operations) throws Exception {
+        var baseline = new ProtoTrace.Writer(directory.resolve("baseline.pb.zst"), false);
+        try (baseline) {
+            for (int key = 1; key <= baselineRows; key++) baseline.accept(IndexOperationTrace.write(0,
+                    IndexOperationTrace.INSERT, 1, 0, IndexKey.ofInt(key), 0, 0, 0, key)
+                    .withWorkUnitId(1).withExpansion(0, 1));
+        }
+        var workload = new ProtoTrace.Writer(directory.resolve("workload.pb.zst"), false);
+        try (workload) {
+            for (var operation : operations) workload.accept(operation);
+        }
+        var unitLines = new StringBuilder();
+        for (int unit = 1; unit <= workUnits; unit++) unitLines.append("{\"work_unit_id\":")
+                .append(unit).append(",\"source_event\":").append(unit).append("}\n");
+        byte[] units = unitLines.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        Files.write(directory.resolve("work-units.jsonl.zst"), com.github.luben.zstd.Zstd.compress(units));
+        var schema = org.sibench.schema.SourceSchema.of("sysbench", Path.of("benchmark/sysbench"), Map.of("tables", 1));
+        var manifest = org.sibench.capture.IndexCatalog.fromSchema(schema).provenance();
+        manifest.put("secondary_index_coverage", "primary_only");
+        manifest.put("output", "proto");
+        manifest.put("value_kinds", List.of("row_id", "locator"));
+        manifest.put("baseline_rows", baselineRows);
+        manifest.put("source_work_units", workUnits);
+        manifest.put("work_units_sha256", java.util.HexFormat.of().formatHex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(units)));
+        manifest.put("baseline_operations", baseline.count());
+        manifest.put("workload_operations", workload.count());
+        manifest.put("last_resolved_version", operations.stream().filter(IndexOperationTrace::isControl)
+                .mapToLong(IndexOperationTrace.Operation::version).max().orElse(0));
+        var gson = new com.google.gson.Gson();
+        manifest.put("proto_files", Map.of("baseline", ProtoTrace.file(baseline), "workload", ProtoTrace.file(workload)));
+        manifest.put("baseline_trace_sha256", ProtoTrace.identity(baseline.logicalSha256(), baseline.count()));
+        manifest.put("workload_trace_sha256", ProtoTrace.identity(workload.logicalSha256(), workload.count()));
+        Files.writeString(directory.resolve("manifest.json"), gson.toJson(manifest));
+        return directory;
+    }
 
     public static ServiceConfig.Execution execution(int readThreads, int writeThreads) throws IOException {
         var directory = java.nio.file.Files.createTempDirectory("sibench-service-test-");

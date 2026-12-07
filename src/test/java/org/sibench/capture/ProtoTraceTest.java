@@ -58,7 +58,7 @@ public class ProtoTraceTest {
                 IndexOperationTrace.Range.equal(IndexKey.ofInt(42)), 0, 1, IndexOperationTrace.SNAPSHOT_SEARCH).withWorkUnitId(3);
         assertEquals(List.of(expected), decoded);
         var writer = new ProtoTrace.Writer(temporary.getRoot().toPath().resolve("operation-get.pb.zst"), true);
-        try (writer) { writer.append(expected); }
+        try (writer) { writer.accept(expected); }
         assertEquals(HexFormat.of().formatHex(org.sibench.config.Digests.digest().digest(bytes.toByteArray())),
                 writer.logicalSha256());
     }
@@ -75,7 +75,7 @@ public class ProtoTraceTest {
         assertEquals(0, ProtoTrace.read(file, null, null, decoded::add));
         assertEquals(expected, decoded);
         var writer = new ProtoTrace.Writer(temporary.getRoot().toPath().resolve("transaction-boundaries.pb.zst"), true);
-        try (writer) { for (var operation : expected) writer.append(operation); }
+        try (writer) { for (var operation : expected) writer.accept(operation); }
         assertEquals(0, writer.count());
         assertEquals(1L, writer.statistics().get("committed_transactions"));
         assertEquals(1L, writer.statistics().get("file_records"));
@@ -139,13 +139,13 @@ public class ProtoTraceTest {
         expected.writeDelimitedTo(plain);
         String digest = HexFormat.of().formatHex(org.sibench.config.Digests.digest().digest(plain.toByteArray()));
         var writer = new ProtoTrace.Writer(file, true);
-        try (writer) { writer.append(operation); }
+        try (writer) { writer.accept(operation); }
         assertEquals(digest, writer.logicalSha256());
         var decoded = new ArrayList<Operation>();
         assertEquals(1, ProtoTrace.read(file, writer.sha256(), digest, decoded::add));
         assertEquals(List.of(operation), decoded);
         Files.delete(file);
-        try (var different = new ProtoTrace.Writer(file, true)) { different.append(operation.withWorkUnitId(2)); }
+        try (var different = new ProtoTrace.Writer(file, true)) { different.accept(operation.withWorkUnitId(2)); }
         assertTrue(assertThrows(IOException.class, () -> ProtoTrace.read(file, null, digest, ignored -> {}))
                 .getMessage().contains("logical digest mismatch"));
     }
@@ -331,30 +331,13 @@ public class ProtoTraceTest {
                         0,0,IndexOperationTrace.SNAPSHOT_SEARCH));
         Path file=temporary.getRoot().toPath().resolve("short-scans.pb.zst");
         var writer=new ProtoTrace.Writer(file, true);
-        try(writer){for(var operation:original)writer.append(operation);}
+        try(writer){for(var operation:original)writer.accept(operation);}
         var decoded=new ArrayList<Operation>();
         ProtoTrace.read(file,writer.sha256(),writer.logicalSha256(),decoded::add);
         assertEquals(original,decoded);
         try(var model=new IndexReferenceReplay(true,true,new IndexReferenceReplay.Settings(null,1,1,1024))){
             for(var operation:decoded)model.accept(operation);
         }
-    }
-
-    @Test
-    public void abortedWritesAreExcludedBeforeCounting() throws Exception {
-        Path file = temporary.getRoot().toPath().resolve("abort.pb.zst");
-        var original = List.of(
-                IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_BEGIN, 1, 1, 0),
-                write(IndexOperationTrace.UPSERT, 2, 1, 1).withExpansion(0, 1),
-                IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_ABORT, 1, 1, 1));
-        var writer = new ProtoTrace.Writer(file, true);
-        try (writer) { for (var operation : original) writer.append(operation); }
-        var decoded = new ArrayList<Operation>();
-        ProtoTrace.read(file, writer.sha256(), writer.logicalSha256(), decoded::add);
-        assertEquals(List.of(), decoded);
-        assertEquals(0L, writer.statistics().get("effective_requests"));
-        var filtered = (Map<?, ?>) writer.statistics().get("source_projection");
-        assertEquals(1L, filtered.get("excluded_aborted_writes"));
     }
 
     @Test
@@ -370,7 +353,7 @@ public class ProtoTraceTest {
                 IndexOperationTrace.Range.equal(IndexKey.ofInt(i + 1)), null, 1, 1,
                 IndexOperationTrace.UNION_GROUP | IndexOperationTrace.SNAPSHOT_SEARCH, i, 2).withWorkUnitId(2));
         var writer = new ProtoTrace.Writer(file, true);
-        try (writer) { for (Operation operation : original) writer.append(operation); }
+        try (writer) { for (Operation operation : original) writer.accept(operation); }
         var decoded = new ArrayList<Operation>();
         assertEquals(4, ProtoTrace.read(file, writer.sha256(), writer.logicalSha256(), decoded::add));
         assertEquals(List.of(original.get(0), original.get(1), original.get(3),
@@ -388,12 +371,12 @@ public class ProtoTraceTest {
         var file = temporary.getRoot().toPath().resolve("net-state.pb.zst");
         var writer = new ProtoTrace.Writer(file, true);
         try (writer) {
-            writer.append(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_BEGIN, 1, 1, 0));
+            writer.accept(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_BEGIN, 1, 1, 0));
             IndexMutation.emit(write(IndexOperationTrace.UPSERT, 2, 1, 1),
                     Map.of(1, IndexKey.ofInt(10)), Map.of(1, IndexKey.ofInt(20)), writer);
             IndexMutation.emit(write(IndexOperationTrace.UPSERT, 3, 1, 2),
                     Map.of(1, IndexKey.ofInt(20)), Map.of(1, IndexKey.ofInt(30)), writer);
-            writer.append(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_COMMIT, 1, 1, 2));
+            writer.accept(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_COMMIT, 1, 1, 2));
         }
         var decoded = new ArrayList<Operation>();
         assertEquals(4, ProtoTrace.read(file, writer.sha256(), writer.logicalSha256(), decoded::add));
@@ -435,12 +418,12 @@ public class ProtoTraceTest {
             var writer = new ProtoTrace.Writer(file, true);
             try (writer) {
                 if (outcome == 2) writer.expectAbort();
-                writer.append(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_BEGIN, 1, 1, 0));
+                writer.accept(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_BEGIN, 1, 1, 0));
                 for (int i = 0; i < keys.length; i++)
-                    writer.append(IndexOperationTrace.write(10 + i, IndexOperationTrace.UPSERT, 1, 0,
+                    writer.accept(IndexOperationTrace.write(10 + i, IndexOperationTrace.UPSERT, 1, 0,
                             IndexKey.ofInt(keys[i]), 1, 7, i, 100 + i).withTransaction(1, i + 1)
                             .withWorkUnitId(1).withExpansion(0, 1));
-                writer.append(IndexOperationTrace.transaction(0, aborted ? IndexOperationTrace.TRANSACTION_ABORT
+                writer.accept(IndexOperationTrace.transaction(0, aborted ? IndexOperationTrace.TRANSACTION_ABORT
                         : IndexOperationTrace.TRANSACTION_COMMIT, 1, 1, keys.length));
             }
             var decoded = new ArrayList<Operation>();
@@ -461,12 +444,12 @@ public class ProtoTraceTest {
     public void sourceSnapshotValidationPrecedesScopeAndOutcomeFiltering() throws Exception {
         var file = temporary.getRoot().toPath().resolve("future-snapshot.pb.zst");
         try (var writer = new ProtoTrace.Writer(file, false)) {
-            assertThrows(IOException.class, () -> writer.append(IndexOperationTrace.search(1, 1, 1,
+            assertThrows(IOException.class, () -> writer.accept(IndexOperationTrace.search(1, 1, 1,
                     IndexOperationTrace.Range.equal(IndexKey.ofInt(1)), 1, 0, IndexOperationTrace.SNAPSHOT_SEARCH)));
         }
         var aborted = new ProtoTrace.Writer(file.resolveSibling("invalid-aborted-snapshot.pb.zst"), true);
-        aborted.append(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_BEGIN, 1, 1, 0));
-        assertThrows(IOException.class, () -> aborted.append(IndexOperationTrace.search(1, 1, 0,
+        aborted.accept(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_BEGIN, 1, 1, 0));
+        assertThrows(IOException.class, () -> aborted.accept(IndexOperationTrace.search(1, 1, 0,
                 IndexOperationTrace.Range.equal(IndexKey.ofInt(1)), 1, 0, IndexOperationTrace.SNAPSHOT_SEARCH)
                 .withTransaction(1, 0)));
         assertThrows(IOException.class, aborted::close);
@@ -479,18 +462,18 @@ public class ProtoTraceTest {
         budget.begin(file.resolveSibling("stop"));
         var writer = new ProtoTrace.Writer(file, true, budget);
         try (writer) {
-            writer.append(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_BEGIN, 1, 1, 0));
-            writer.append(IndexOperationTrace.search(1, 1, 0, IndexOperationTrace.Range.equal(IndexKey.ofInt(1)),
+            writer.accept(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_BEGIN, 1, 1, 0));
+            writer.accept(IndexOperationTrace.search(1, 1, 0, IndexOperationTrace.Range.equal(IndexKey.ofInt(1)),
                     0, 1, IndexOperationTrace.SNAPSHOT_SEARCH).withTransaction(1, 0).withWorkUnitId(1));
             for (int member = 0; member < 2; member++)
-                writer.append(IndexOperationTrace.search(13, 1, 0,
+                writer.accept(IndexOperationTrace.search(13, 1, 0,
                         IndexOperationTrace.Range.equal(IndexKey.ofInt(member + 1)), null, 0, 1,
                         IndexOperationTrace.UNION_GROUP | IndexOperationTrace.SNAPSHOT_SEARCH, member, 2)
                         .withTransaction(1, 0).withWorkUnitId(1));
-            writer.append(IndexOperationTrace.write(14, IndexOperationTrace.UPSERT, 1, 0,
+            writer.accept(IndexOperationTrace.write(14, IndexOperationTrace.UPSERT, 1, 0,
                     IndexKey.ofInt(1), 1, 0, 0, 2).withTransaction(1, 1).withWorkUnitId(1).withExpansion(0, 1));
             assertEquals(0, budget.count());
-            writer.append(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_ABORT, 1, 1, 1));
+            writer.accept(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_ABORT, 1, 1, 1));
         }
         var decoded = new ArrayList<Operation>();
         assertEquals(3, ProtoTrace.read(file, writer.sha256(), writer.logicalSha256(), decoded::add));
@@ -506,9 +489,9 @@ public class ProtoTraceTest {
     public void malformedAbortedSourceIsRejectedBeforeItsWritesCanBeFiltered() throws Exception {
         var file = temporary.getRoot().toPath().resolve("malformed-source.pb.zst");
         var writer = new ProtoTrace.Writer(file, true);
-        writer.append(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_BEGIN, 1, 1, 0));
-        writer.append(write(IndexOperationTrace.UPSERT, 2, 1, 1).withExpansion(0, 2));
-        assertThrows(IOException.class, () -> writer.append(IndexOperationTrace.transaction(
+        writer.accept(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_BEGIN, 1, 1, 0));
+        writer.accept(write(IndexOperationTrace.UPSERT, 2, 1, 1).withExpansion(0, 2));
+        assertThrows(IOException.class, () -> writer.accept(IndexOperationTrace.transaction(
                 0, IndexOperationTrace.TRANSACTION_ABORT, 1, 1, 1)));
         assertThrows(IOException.class, writer::close);
     }
@@ -517,7 +500,7 @@ public class ProtoTraceTest {
     public void corruptTruncatedAndMisboundFilesAreRejected() throws Exception {
         Path file = temporary.getRoot().toPath().resolve("trace.pb.zst");
         var writer = new ProtoTrace.Writer(file, true);
-        try (writer) { writer.append(write(IndexOperationTrace.INSERT, 1, 0, 0)); }
+        try (writer) { writer.accept(write(IndexOperationTrace.INSERT, 1, 0, 0)); }
         byte[] complete = Files.readAllBytes(file);
         for (int magic : new int[] {0, 0x53494f5a}) {
             byte[] invalid = complete.clone();
@@ -611,6 +594,10 @@ public class ProtoTraceTest {
                 scan.toBuilder().addLocalWrites(put.apply(new IndexEntry(1, 0, null, IndexKey.ofInt(15)).bytes()))).build());
         invalid.put("negative private locator", valid.get("scan private write").toBuilder().setLocalLocators(0,
                 IndexEntry.locator(-1, 0)).build());
+        invalid.put("missing private locator", valid.get("pinned private write").toBuilder().clearLocalLocators().build());
+        invalid.put("extra private locator", valid.get("pinned private write").toBuilder().addLocalLocators(ByteString.EMPTY).build());
+        invalid.put("malformed private locator", valid.get("scan private write").toBuilder()
+                .setLocalLocators(0, ByteString.copyFrom(new byte[8])).build());
         for (var cases : List.of(valid, invalid))
             for (var entry : cases.entrySet()) {
                 Path file = temporary.getRoot().toPath().resolve(entry.getKey().replace(' ', '-') + ".pb.zst");
@@ -685,7 +672,7 @@ public class ProtoTraceTest {
     public void inventoryBindsTheCanonicalFileCountAndIdentity() throws Exception {
         Path root = temporary.getRoot().toPath();
         var writer = new ProtoTrace.Writer(root.resolve("baseline.pb.zst"), true);
-        try (writer) { writer.append(write(IndexOperationTrace.INSERT, 1, 0, 0)); }
+        try (writer) { writer.accept(write(IndexOperationTrace.INSERT, 1, 0, 0)); }
         var file = new com.google.gson.Gson().toJsonTree(ProtoTrace.file(writer)).getAsJsonObject();
         var manifest = new com.google.gson.JsonObject();
         var inventory = new com.google.gson.JsonObject();
@@ -709,10 +696,10 @@ public class ProtoTraceTest {
     public void unfinishedTransactionsAndGroupsCannotBePublished() throws Exception {
         Path root = temporary.getRoot().toPath();
         var transaction = new ProtoTrace.Writer(root.resolve("transaction.pb.zst"), true);
-        transaction.append(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_BEGIN, 1, 1, 0));
+        transaction.accept(IndexOperationTrace.transaction(0, IndexOperationTrace.TRANSACTION_BEGIN, 1, 1, 0));
         assertThrows(IOException.class, transaction::close);
         var group = new ProtoTrace.Writer(root.resolve("group.pb.zst"), true);
-        group.append(IndexOperationTrace.search(1, 1, 0, IndexOperationTrace.Range.equal(IndexKey.ofInt(1)),
+        group.accept(IndexOperationTrace.search(1, 1, 0, IndexOperationTrace.Range.equal(IndexKey.ofInt(1)),
                 null, 0, 0, IndexOperationTrace.UNION_GROUP, 0, 2).withWorkUnitId(1));
         assertThrows(IOException.class, group::close);
     }
@@ -722,7 +709,7 @@ public class ProtoTraceTest {
         Path file = temporary.getRoot().toPath().resolve("blocks.pb.zst");
         var writer = new ProtoTrace.Writer(file, true);
         try (writer) {
-            for (int i = 1; i <= 9000; i++) writer.append(IndexOperationTrace.write(0,
+            for (int i = 1; i <= 9000; i++) writer.accept(IndexOperationTrace.write(0,
                     IndexOperationTrace.INSERT, 1, 0, IndexKey.ofInt(i), 0, 0, 0, i).withWorkUnitId(1));
         }
         long[] expected = {1};

@@ -30,7 +30,7 @@ public class CdcPreparationTest {
         for (boolean nested : new boolean[] {false, true}) for (boolean change : new boolean[] {false, true}) {
             Path output = temporary.newFolder().toPath();
             Path source = nested ? Files.createDirectory(output.resolve("baseline-input")) : temporary.newFolder().toPath();
-            CsvInputTest.fixture(source);
+            InputFixtures.csv(source);
             var csv = CsvInput.bind(source);
             if (nested) {
                 for (String field : List.of("schema", "source_ddl")) {
@@ -53,7 +53,7 @@ public class CdcPreparationTest {
             var entry = InputFiles.file(output, file);
             Files.writeString(output.resolve("cdc/files.json"), "[{\"name\":\"00000000.proto\",\"bytes\":" + entry.get("bytes")
                     + ",\"sha256\":\"" + entry.get("sha256").getAsString() + "\",\"transactions\":1}]");
-            var counts = new CdcInput.Counts(1, 1, 0, 1, 0, 0);
+            var counts = new CdcInput.Counts(1, 1, 0, 1);
             if (!change) {
                 var manifest = CdcInput.publish(output, csv, counts, Map.of());
                 assertEquals(csv.sha256(), ((Map<?, ?>) manifest.get("source_evidence")).get("csv_manifest_sha256"));

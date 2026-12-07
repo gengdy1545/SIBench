@@ -19,7 +19,7 @@ public final class ProtoTraceBenchmark {
             var files = new LinkedHashMap<String, Object>();
             var baseline = new ProtoTrace.Writer(directory.resolve("baseline.pb.zst"), true);
             try (baseline) {
-                for (int row = 1; row <= rows; row++) baseline.append(IndexOperationTrace.write(0,
+                for (int row = 1; row <= rows; row++) baseline.accept(IndexOperationTrace.write(0,
                         IndexOperationTrace.INSERT, 1, 0, IndexKey.ofInt(row), 0, 0, 0, row)
                         .withWorkUnitId(1 + (row - 1) / IndexOperationTrace.BLOCK_RECORDS).withExpansion(0, 1));
             }
@@ -28,16 +28,16 @@ public final class ProtoTraceBenchmark {
             try (workload) {
                 for (long version = 1; version <= transactions; version++) {
                     long event = version * 4, row = 1 + (version - 1) % rows;
-                    workload.append(IndexOperationTrace.transaction(event - 3,
+                    workload.accept(IndexOperationTrace.transaction(event - 3,
                             IndexOperationTrace.TRANSACTION_BEGIN, event, version, 0));
-                    workload.append(IndexOperationTrace.write(event - 2, IndexOperationTrace.UPSERT,
+                    workload.accept(IndexOperationTrace.write(event - 2, IndexOperationTrace.UPSERT,
                             1, 0, IndexKey.ofInt(row), version, 0, 0, row)
                             .withTransaction(event, 1).withWorkUnitId(version).withExpansion(0, 1));
-                    workload.append(IndexOperationTrace.search(event - 1, 1, 0,
+                    workload.accept(IndexOperationTrace.search(event - 1, 1, 0,
                             IndexOperationTrace.Range.equal(IndexKey.ofInt(row)), version - 1, 1,
                             IndexOperationTrace.TRANSACTION_LOCAL_SEARCH)
                             .withTransaction(event, 1).withWorkUnitId(version));
-                    workload.append(IndexOperationTrace.transaction(event,
+                    workload.accept(IndexOperationTrace.transaction(event,
                             IndexOperationTrace.TRANSACTION_COMMIT, event, version, 1));
                 }
             }

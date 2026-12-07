@@ -8,6 +8,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 
 /** Reviewed layouts for the three pinned benchmark sources, not arbitrary SQL. */
 public final class SourceSchema {
@@ -218,11 +220,28 @@ public final class SourceSchema {
             throws IOException, InterruptedException {
         var command = new ArrayList<>(List.of("git", "-C", source.toString()));
         command.addAll(List.of(args));
-        Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+        return stdout(command);
+    }
+
+    /** Warnings such as an unreadable global ignore file must not read as a dirty worktree. */
+    static String stdout(List<String> command) throws IOException, InterruptedException {
+        Process process = new ProcessBuilder(command).start();
+        // Drain stderr concurrently so a full pipe cannot block the command.
+        var stderr = new FutureTask<>(() -> process.getErrorStream().readAllBytes());
+        var drain = new Thread(stderr, "source-stderr");
+        drain.setDaemon(true);
+        drain.start();
         String value =
                 new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
-        if (process.waitFor() != 0) throw new IOException("Cannot verify source: " + value);
-        return value;
+        int status = process.waitFor();
+        if (status == 0) return value;
+        String diagnostic;
+        try {
+            diagnostic = new String(stderr.get(), StandardCharsets.UTF_8).trim();
+        } catch (ExecutionException unreadable) {
+            throw new IOException("Cannot verify source: exit " + status, unreadable.getCause());
+        }
+        throw new IOException("Cannot verify source: exit " + status + (diagnostic.isEmpty() ? "" : ": " + diagnostic));
     }
 
     private static Map<String, String> hashes(Path source, String... paths) throws IOException {

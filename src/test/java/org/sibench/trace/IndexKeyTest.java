@@ -79,6 +79,9 @@ public class IndexKeyTest {
             assertTrue(IndexKey.NULL.compareTo(IndexKey.parse(type, maximum(type))) > 0);
         assertTrue(IndexKey.parse("int", null).isNull());
         assertThrows(IOException.class, () -> IndexKey.parse("text", "a\0b"));
+        assertEquals(IndexKey.MAX_BYTES, IndexKey.ofText("a".repeat(IndexKey.MAX_BYTES - 2)).length());
+        assertThrows(IOException.class, () -> IndexKey.ofText("a".repeat(IndexKey.MAX_BYTES - 1)));
+        assertThrows(IOException.class, () -> IndexKey.ofText("中".repeat(IndexKey.MAX_BYTES / 3 + 1)));
         assertThrows(IOException.class, () -> IndexKey.parse("timestamp", "0044-03-15 00:00:00 BC"));
         assertThrows(IOException.class, () -> IndexKey.parse("timestamp", "2024-01-02T03:04:05.0000001"));
         assertThrows(IOException.class, () -> IndexKey.parse("numeric", "1"));
@@ -95,6 +98,7 @@ public class IndexKeyTest {
 
     @Test
     public void concatenatedComponentsCompareAsTuplesAndRangesMapToBytes() throws Exception {
+        assertArrayEquals(IndexKey.NULL.bytes(), IndexKey.ofInt(Long.MAX_VALUE).prefixSuccessor());
         var random = new Random(7);
         var tuples = new ArrayList<IndexKey[]>();
         for (int i = 0; i < 3000; i++) {

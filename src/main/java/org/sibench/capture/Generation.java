@@ -38,8 +38,6 @@ public final class Generation {
     static Plan plan(Path root,Path configuration)throws Exception {
         root=root.toRealPath();var runtime=SibenchConfig.read(root.resolve(configuration));
         var selections=BenchmarkSelection.read(root,runtime).stream().filter(BenchmarkSelection::generate).toList();
-        for(var selection:selections)require(selection.workloads().size()==1,
-                "Ordered HyBench stages require prepare-cdc and pixels-experiment; native generate selects one workload");
         var engines=new java.util.EnumMap<Engine,NativeBuild>(Engine.class);
         for(var selection:selections)if(!engines.containsKey(selection.engine())) {
             Engine engine=selection.engine();var settings=SibenchConfig.engine(root,runtime,engine);
@@ -75,7 +73,7 @@ public final class Generation {
         }
     }
 
-    /** Preparation has one source entry, which may select ordered HyBench stages. */
+    /** Preparation has one source entry and one native workload. */
     static BenchmarkSelection preparationSelection(Path root,Map<String,Object> runtime,String... benchmarks)throws IOException {
         var supported=Set.of(benchmarks);
         var selected=BenchmarkSelection.read(root,runtime).stream()
@@ -165,6 +163,12 @@ public final class Generation {
         return trace.containsKey("workload_requests") ? positive(trace,"workload_requests") : 0;
     }
 
+    /** The Pixels Trace target also bounds the captured changes of the CDC input feeding it. */
+    static long pixelsRequestTarget(Map<String,Object> runtime) {
+        if (!runtime.containsKey("pixels_experiment")) return 0;
+        return org.sibench.config.PixelsExperimentConfig.workloadRequests(object(runtime,"pixels_experiment"));
+    }
+
     static void validateNative(String benchmark,Map<String,Object> n) {
         var common=Set.of("build_directory","timeout_minutes");
         var allowed=new java.util.HashSet<>(common);
@@ -174,7 +178,7 @@ public final class Generation {
             case "sysbench"->Set.of("tables","table-size","auto-inc","skip-trx",
                     "rand-seed","rand-type","threads","prepare_threads","workloads");
             case "hybench"->Set.of("sf","clients","xp_transaction_clients","xp_query_clients",
-                    "phase_duration_minutes","parameters");
+                    "duration_minutes","source_budget","parameters");
             default->throw new IllegalArgumentException("Unknown benchmark");
         });keys(n,allowed);
         require(positive(n,"timeout_minutes")<=1440,"timeout_minutes exceeds 1440");string(n,"build_directory");
@@ -184,8 +188,8 @@ public final class Generation {
             for(String key:List.of("clients","xp_transaction_clients"))
                 require(positive(n,key)<=256,"Invalid HyBench client count");
             require(integer(n,"xp_query_clients")>=0&&integer(n,"xp_query_clients")<=256,"Invalid HyBench query client count");
-            var phases=object(n,"phase_duration_minutes");keys(phases,Set.of("tp","xp"));
-            for(String phase:List.of("tp","xp"))require(positive(phases,phase)<=1440,"Invalid phase duration");
+            require(positive(n,"duration_minutes")<=1440,"Invalid HyBench workload duration");
+            SourceChangeBudget.validate(n);
             return;
         }
         require(positive(n,"threads")<=256,"Client threads exceeds 256");
@@ -326,10 +330,9 @@ public final class Generation {
     static void deleteTree(Path root)throws IOException {
         try(var paths=Files.walk(root)){for(Path path:paths.sorted(java.util.Comparator.reverseOrder()).toList())Files.delete(path);}
     }
-    /** One upstream client process; the caller owns its execution limit. */
-    static void hybench(Input input,Path stage,boolean load,String phase,String url,
-            Path stop,Duration timeout,NativeProcess.Check check)throws Exception {
-        require(load == (phase == null),"HyBench data generation has no workload phase; execution requires one");
+    /** One upstream client process; the caller owns its execution limit and any external budget. */
+    static void hybench(Input input,Path stage,boolean load,String url,
+            Path stop,boolean bounded,Duration timeout,NativeProcess.Check check)throws Exception {
         Path nativeDirectory=input.output().resolve("native");Files.createDirectories(nativeDirectory);
         if(!load)HybenchInputs.requireRuntimeInputs(nativeDirectory.resolve("Data_"+string(input.nativeConfig(),"sf")),
                 input.output().resolve("load/inputs.json"));
@@ -342,27 +345,27 @@ public final class Generation {
             Files.createDirectory(parameters);Files.writeString(parameterFile,parameterText,StandardOpenOption.CREATE_NEW);
         }else require(Files.readString(parameterFile).equals(parameterText),"HyBench effective parameters changed after load");
         properties.setProperty("url",url);properties.setProperty("url_ap",url);
-        if(!load)properties.putAll(hybenchWorkload(input,phase));
+        if(!load)properties.putAll(hybenchWorkload(input,bounded));
         Path resolved=stage.resolve("resolved.props");try(var file=Files.newOutputStream(resolved,StandardOpenOption.CREATE_NEW)){properties.store(file,"Effective native HyBench configuration");}
         String cp=parameters+":"+input.build().resolve("target/classes")+":"+input.build().resolve("lib/*")+":"+NativeProcess.runtimeClasspath();
         var command=List.of(Path.of(System.getProperty("java.home"),"bin/java").toString(),"-Xmx512m","-cp",cp,Hybench.class.getName(),load?"generate":"run",resolved.toString(),input.build().resolve("conf/stmt_postgres.toml").toString(),stage.resolve("summary.json").toString());
-        var result=NativeProcess.run(load?"generate":"run",command,stop==null?Map.of():Map.of("SIBENCH_BUDGET_STOP",stop.toString()),
-                nativeDirectory,stage,timeout,check);
+        var result=NativeProcess.run(load?"generate":"run",command,
+                stop==null?Map.of():Map.of("SIBENCH_BUDGET_STOP",stop.toString()),nativeDirectory,stage,timeout,check);
         require(result.exit()==0,"HyBench process failed: "+stage);
     }
 
     /** Shared upstream workload mapping; capture paths never override the client mix. */
-    static java.util.Properties hybenchWorkload(Input input,String workload) {
-        require(List.of("tp","xp").contains(workload),"Select one HyBench workload: tp or xp");
-        require(input.selection().workloads().contains(workload),"HyBench stage is not selected: "+workload);
+    static java.util.Properties hybenchWorkload(Input input,boolean bounded) {
+        String workload=input.selection().singleWorkload();
         var n=input.nativeConfig();var properties=new java.util.Properties();
         properties.setProperty("sibench.phase",workload);
         properties.setProperty("tpclient",Long.toString(positive(n,"clients")));
         properties.setProperty("apclient","0");
         properties.setProperty("xtpclient",Long.toString(positive(n,"xp_transaction_clients")));
         properties.setProperty("xapclient",Long.toString(integer(n,"xp_query_clients")));
-        for(String phase:List.of("tp","xp"))properties.setProperty(phase+"RunMins",
-                Long.toString(positive(object(n,"phase_duration_minutes"),phase)));
+        // Zero disables the upstream run timer; the source change budget then owns completion.
+        properties.setProperty(workload+"RunMins",Long.toString(bounded
+                ?0:positive(n,"duration_minutes")));
         return properties;
     }
 

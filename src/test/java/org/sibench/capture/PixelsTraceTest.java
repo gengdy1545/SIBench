@@ -97,14 +97,14 @@ public class PixelsTraceTest {
                 trace.fact(fact(PixelsTrace.PUT, 10, 2, 200));
                 trace.fact(fact(PixelsTrace.UPDATE, 10, 2, 201)); // One exported Put after coalescing.
                 trace.commit(10); trace.covered(trace.committedSnapshot());
-                trace.begin(11);
-                trace.fact(fact(PixelsTrace.LOOKUP, 11, 1, 100));
-                trace.fact(fact(PixelsTrace.UPDATE, 11, 1, 101));
-                trace.commit(11); trace.covered(trace.committedSnapshot());
                 trace.begin(12);
-                trace.fact(new PixelsTrace.Fact(PixelsTrace.PUT, MARKER, 10, 12,
-                        ByteBuffer.allocate(8).putLong(1).array(), 1, 1, 0, 0));
+                trace.fact(fact(PixelsTrace.LOOKUP, 12, 1, 100));
+                trace.fact(fact(PixelsTrace.UPDATE, 12, 1, 101));
                 trace.commit(12); trace.covered(trace.committedSnapshot());
+                trace.begin(13);
+                trace.fact(new PixelsTrace.Fact(PixelsTrace.PUT, MARKER, 10, 13,
+                        ByteBuffer.allocate(8).putLong(1).array(), 1, 1, 0, 0));
+                trace.commit(13); trace.covered(trace.committedSnapshot());
                 trace.finish();
                 if (minimum > 3) {
                     assertEquals("Pixels workload request minimum not reached: 3 / 4",

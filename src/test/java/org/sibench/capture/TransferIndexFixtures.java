@@ -27,6 +27,6 @@ public final class TransferIndexFixtures {
 
     public static void appendRow(ProtoTrace.Writer writer, Operation row)
             throws IOException {
-        expandRow(row, writer::append);
+        expandRow(row, writer::accept);
     }
 }

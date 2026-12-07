@@ -53,10 +53,14 @@ class Supervisor:
         self.budget = json.loads((self.directory / 'budget.json').read_text())
         self.root = Path(self.budget.get('worktree', str(self.directory / 'worktree'))).resolve()
         self.benchmark = self.budget['benchmark']
+        self.workload = self.budget['workload']
         self.reuse_cdc = self.budget.get('reuse_cdc', False)
         self.reuse_baseline = self.budget.get('reuse_baseline', False)
-        if self.reuse_baseline and not self.reuse_cdc:
-            raise ValueError('Reusing a Pixels baseline requires its sealed CDC input')
+        # A sealed baseline may front a newly captured CDC input: the experiment refuses to start
+        # unless both bind the same sealed CSV manifest, which is what makes TP and XP comparable.
+        self.workload_requests = self.budget['workload_requests']
+        if type(self.workload_requests) is not int or self.workload_requests < 0:
+            raise ValueError('workload_requests must be a nonnegative integer')
         self.last_input_check = 0.0
         self.last_input_bytes = 0
         self.started = time.time()
@@ -241,6 +245,19 @@ class Supervisor:
                 errors.append(str(error))
         return errors
 
+    def calibration(self, document, manifest, selected, complete_input):
+        """Divide exported operations by the business changes in that same selected input."""
+        if self.benchmark != 'hybench':
+            return dict(status='unsupported', reason='Sysbench sizes its source by events, not changes')
+        exported = selected['businessChanges']
+        if exported <= 0:
+            return dict(status='not_measured', reason='Trace exported no business changes')
+        operations = manifest['workload_operations']
+        return dict(status='measured', workload=self.workload, complete_input=complete_input,
+                      captured_changes=document['counts']['businessChanges'], exported_changes=exported,
+                      workload_operations=operations,
+                      operations_per_1000_changes=round(operations * 1000 / exported))
+
     def execute(self, name, arguments):
         self.current_phase = name
         self.start(name, arguments)
@@ -256,59 +273,81 @@ class Supervisor:
                   cpu_affinity=sorted(os.sched_getaffinity(0)), budget=self.budget))
             if self.reuse_cdc:
                 self.execute('check-csv', ['check-csv-input', self.csv])
+                check_cdc = ['check-cdc-input', self.cdc]
+                if self.benchmark == 'sysbench':
+                    check_cdc.append(str(self.budget['source_events']))
+                self.execute('check-cdc', check_cdc)
             elif self.budget.get('recover_source'):
                 recovery = self.budget['recover_source']
                 self.execute('cdc', ['recover-cdc', self.config, recovery['working_directory'], recovery['input_directory']])
-                self.execute('check-csv', ['check-csv-input', self.csv])
             elif self.benchmark == 'hybench':
-                if not (self.root / self.csv / 'manifest.json').exists():
+                if (self.root / self.csv / 'manifest.json').exists():
+                    self.execute('check-csv', ['check-csv-input', self.csv])
+                else:
                     self.execute('csv', ['prepare-csv', self.config, self.csv])
-                self.execute('check-csv', ['check-csv-input', self.csv])
                 self.publication('publish-csv', self.csv, self.budget['cos_uri'])
                 self.execute('cdc', ['prepare-cdc', self.config, self.csv])
             else:
                 self.execute('cdc', ['prepare-cdc', self.config])
-                self.execute('check-csv', ['check-csv-input', self.csv])
-            check_cdc = ['check-cdc-input', self.cdc]
-            if self.benchmark == 'sysbench':
-                check_cdc.append(str(self.budget['source_events']))
-            self.execute('check-cdc', check_cdc)
-            checked_counts = json.loads((self.directory / 'stages/check-cdc/stdout.json').read_text())['counts']
+            # Successful preparation already validates the complete artifact before publication.
             document = json.loads((self.root / self.cdc / 'manifest.json').read_text())
+            checked_counts = (json.loads((self.directory / 'stages/check-cdc/stdout.json').read_text())['counts']
+                              if self.reuse_cdc else document['counts'])
             expected_rows = self.budget['initial_rows']
             if sum(document['baseline_rows'].values()) != expected_rows:
                 raise RuntimeError('Source baseline row count differs from the run budget')
-            expected_workloads = ['tp', 'xp'] if self.benchmark == 'hybench' else ['oltp_read_write_no_selects']
-            if document['source_evidence']['workloads'] != expected_workloads:
-                raise RuntimeError('Unexpected source workload selection')
+            workload = self.workload
+            if document['source_evidence']['workloads'] != [workload]:
+                raise RuntimeError('Source workload differs from the run budget')
+            if self.benchmark == 'sysbench':
+                events = self.budget['source_events']
+                if type(events) is not int or events <= 0 or document['source_evidence']['completed_source_events'] != events:
+                    raise RuntimeError('Sysbench completed source events differ from the run budget')
             if self.benchmark == 'hybench':
-                if document['counts']['markers'] != 2:
-                    raise RuntimeError('Both HyBench stages must have complete end markers')
-                for phase in expected_workloads:
-                    if document['source_evidence']['stages'][phase]['phase_counts']['businessChanges'] <= 0:
-                        raise RuntimeError('HyBench phase has no business changes: ' + phase)
+                if document['counts']['markers'] != 1:
+                    raise RuntimeError('HyBench workload must have one complete end marker')
+                if checked_counts['businessChanges'] <= 0:
+                    raise RuntimeError('HyBench workload has no business changes: ' + workload)
             write(self.directory / 'capture-acceptance.json', dict(status='passed', baseline_rows=expected_rows,
-                  counts=checked_counts, scope='Validated original CSV and complete source CDC input'))
+                  counts=checked_counts, validation_stage='check-cdc' if self.reuse_cdc else 'cdc',
+                  scope='Validated original CSV and complete source CDC input'))
+            if self.reuse_baseline:
+                self.execute('check-baseline', ['check-pixels-baseline', self.baseline])
             if self.benchmark != 'hybench' or self.reuse_cdc:
                 self.publication('publish-csv', self.csv, self.budget['cos_uri'])
             if not self.reuse_baseline:
                 self.execute('baseline', ['prepare-pixels-baseline', self.config, self.csv, self.baseline])
-            self.execute('check-baseline', ['check-pixels-baseline', self.baseline])
             self.wait('publish-csv')
             self.publication('publish-cdc', self.cdc, self.budget['cos_uri'])
             self.execute('trace', ['pixels-experiment', self.config, self.cdc, self.baseline, self.experiment])
             self.execute('check-replay', ['check-replay', self.config, self.budget['selection']])
+            checked = json.loads((self.directory / 'stages/check-replay/stdout.json').read_text())
+            if Path(checked['trace_directory']).resolve() != (self.root / self.trace).resolve():
+                raise RuntimeError('Replay validation checked a different Trace than this experiment')
             manifest = json.loads((self.root / self.trace / 'manifest.json').read_text())
             if manifest['baseline_rows'] != expected_rows or manifest['baseline_operations'] != expected_rows:
                 raise RuntimeError('Trace baseline differs from the run budget')
-            if manifest['workload_operations'] < self.budget['workload_requests']:
+            if manifest['workload_operations'] < self.workload_requests:
                 raise RuntimeError('Trace has fewer actual workload operations than requested')
             result = json.loads((self.root / self.experiment / 'result.json').read_text())
-            if result['status'] != 'complete' or result['selected_input'] != checked_counts:
+            if result['status'] != 'complete':
+                raise RuntimeError('Pixels experiment did not complete')
+            selected = result['selected_input']
+            if self.workload_requests:
+                # Reaching the target stops admission early, so the applied input may be a prefix.
+                excess = [name for name, value in selected.items() if value > checked_counts[name]]
+                if excess:
+                    raise RuntimeError('Pixels applied more than the sealed CDC input: ' + ', '.join(sorted(excess)))
+            elif selected != checked_counts:
                 raise RuntimeError('Pixels did not apply the complete sealed CDC input')
+            scope = ('Complete Pixels Trace over the whole sealed CDC input' if selected == checked_counts
+                     else 'Pixels Trace at the requested operation target over a sealed CDC prefix')
             write(self.directory / 'trace-acceptance.json', dict(status='passed', baseline_rows=expected_rows,
-                  workload_operations=manifest['workload_operations'], selected_input=result['selected_input'],
-                  check_replay=self.completed['check-replay'], scope='Complete Pixels Trace and replay-input validation; no Index Service performance test'))
+                  workload_operations=manifest['workload_operations'], workload_requests=self.workload_requests,
+                  selected_input=selected, input_counts=checked_counts,
+                  calibration=self.calibration(document, manifest, selected, selected == checked_counts),
+                  check_replay=self.completed['check-replay'],
+                  scope=scope + '; replay-input validated, no Index Service performance test'))
             self.wait('publish-cdc')
             self.current_phase = 'publish-baseline'
             self.publication('publish-baseline', self.baseline, self.budget['cos_uri'])

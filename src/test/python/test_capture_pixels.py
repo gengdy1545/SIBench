@@ -66,6 +66,7 @@ class CaptureSupervisorTest(unittest.TestCase):
             java.write_text('#!' + sys.executable + '\n' + FAKE_JAVA)
             java.chmod(0o755)
             budget = {'benchmark': 'sysbench', 'controller_heap': '1g', 'cpu_affinity_count': 1,
+                      'workload': 'oltp_read_write_no_selects', 'workload_requests': 0,
                       'working_directory': 'results/capture/source', 'poll_seconds': 0.02,
                       'minimum_free_disk_bytes': 0, 'maximum_process_rss_bytes': 1 << 40}
             budget.update(overrides)
@@ -80,6 +81,48 @@ class CaptureSupervisorTest(unittest.TestCase):
                         os.killpg(leader, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+
+    @contextmanager
+    def pipeline(self, *, existing_csv=False, failed=False, prefix=False, checked_trace=None, **options):
+        with self.fixture(initial_rows=1, source_events=1, workload_requests=2, selection='sysbench',
+                          cos_uri='s3://test/inputs', cos_trace='s3://test/trace', **options) as (directory, work, _):
+            supervisor = Supervisor(directory)
+            counts = dict(transactions=7, changes=3, businessChanges=2, markers=1)
+            selected = dict(transactions=5, changes=1, businessChanges=1, markers=0) if prefix else counts
+            evidence = dict(workloads=[supervisor.workload])
+            if supervisor.benchmark == 'sysbench':
+                evidence['completed_source_events'] = 1
+            artifacts = {
+                supervisor.cdc + '/manifest.json': dict(baseline_rows={'sbtest1': 1}, counts=counts,
+                    source_evidence=evidence),
+                supervisor.trace + '/manifest.json': dict(baseline_rows=1, baseline_operations=1, workload_operations=2),
+                supervisor.experiment + '/result.json': dict(status='complete', selected_input=selected)}
+            if existing_csv:
+                artifacts[supervisor.csv + '/manifest.json'] = {}
+            for name, document in artifacts.items():
+                path = work / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(document))
+
+            # Process-group behavior is exercised separately with real children. These sealed CLI
+            # outputs isolate routing and acceptance from subprocess execution and Java validation.
+            def stage(name, arguments):
+                if arguments[0] == 'check-cdc-input' and supervisor.benchmark == 'sysbench':
+                    self.assertEqual(['check-cdc-input', supervisor.cdc, '1'], arguments)
+                if arguments[0] == 'recover-cdc':
+                    self.assertEqual(['/old/work', '/old/input'], arguments[2:])
+                output = (dict(status='trace_integrity_and_supply_valid',
+                               trace_directory=str(work / (checked_trace or supervisor.trace)))
+                          if name == 'check-replay' else dict(status='passed', counts=counts))
+                path = directory / 'stages' / name
+                path.mkdir(parents=True)
+                (path / 'stdout.json').write_text(json.dumps(output))
+                supervisor.completed[name] = dict(returncode=7 if failed and name == 'publish-trace' else 0,
+                                                   stop_reason=None)
+            with patch('os.sched_setaffinity'), patch.object(supervisor, 'execute', side_effect=stage), \
+                    patch.object(supervisor, 'publication',
+                                 side_effect=lambda name, path, uri: stage(name, ['publish-input', supervisor.config, uri, path])):
+                yield supervisor, counts, selected
 
     @contextmanager
     def launch(self, directory, fake_bin, mode):
@@ -145,7 +188,8 @@ class CaptureSupervisorTest(unittest.TestCase):
                 self.assertIn('free disk', status['error'])
                 self.assertEqual('failed', status['status'])
                 self.assertEqual({}, status['active'])
-                self.assertFalse((directory / 'stages/check-csv').exists())
+                self.assertFalse((directory / 'capture-acceptance.json').exists())
+                self.assertFalse((directory / 'stages/baseline').exists())
 
     def test_publication_failure_cleans_only_its_group(self):
         with self.fixture() as (directory, work, fake_bin), patch.object(Supervisor, 'STOP_GRACE_SECONDS', 0.2):
@@ -245,46 +289,56 @@ class CaptureSupervisorTest(unittest.TestCase):
             self.assertIn('source failure', (directory / 'failure.txt').read_text())
 
     def test_pipeline_records_publication_outcome_and_preserves_existing_evidence(self):
-        stages = ['cdc', 'check-csv', 'check-cdc', 'baseline', 'check-baseline', 'trace', 'check-replay',
-                  'publish-csv', 'publish-cdc', 'publish-baseline', 'publish-trace']
-        for failed in (False, True):
-            with self.subTest(publication_failure=failed), self.fixture(
-                    initial_rows=1, source_events=1, workload_requests=2, selection='sysbench',
-                    cos_uri='s3://test/inputs', cos_trace='s3://test/trace') as (directory, work, fake_bin):
-                supervisor = Supervisor(directory)
-                counts = dict(transactions=7, changes=2, businessChanges=1, markers=1,
-                              emptyTransactions=5, businessTransactions=1)
-                artifacts = {
-                    supervisor.cdc + '/manifest.json': dict(baseline_rows={'sbtest1': 1}, counts=counts,
-                        source_evidence={'workloads': ['oltp_read_write_no_selects']}),
-                    supervisor.trace + '/manifest.json': dict(baseline_rows=1, baseline_operations=1, workload_operations=2),
-                    supervisor.experiment + '/result.json': dict(status='complete', selected_input=counts)}
-                for name, document in artifacts.items():
-                    path = work / name
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(json.dumps(document))
-                # Presealed CLI outputs isolate orchestration from Java's artifact validation.
-                cli = textwrap.dedent('''\
-                    import json, signal, sys, time
-                    if sys.argv[1] == 'check-cdc-input':
-                        assert len(sys.argv) == 4 and sys.argv[3] == '1', sys.argv
-                    if sys.argv[1] == 'publish-input' and sys.argv[-1].endswith('/trace') and ''' + repr(failed) + ''':
-                        sys.exit(7)
-                    print(json.dumps({'status': 'passed', 'counts': ''' + repr(counts) + '''}))
-                ''')
-                supervisor.java = [sys.executable, '-c', cli]
-                try:
-                    with patch('os.sched_setaffinity'):
-                        supervisor.run()
-                finally:
-                    self.assertEqual([], supervisor.halt())
+        cases = [
+            ('fresh sysbench', {}, False, False, False),
+            ('failed publication', {}, False, True, False),
+            ('recovered sysbench', {'recover_source': {'working_directory': '/old/work', 'input_directory': '/old/input'}}, False, False, False),
+            ('fresh hybench TP', {'benchmark': 'hybench', 'workload': 'tp', 'csv_directory': 'results/capture/hybench-csv'}, False, False, False),
+            ('retained hybench CSV for XP', {'benchmark': 'hybench', 'workload': 'xp', 'csv_directory': 'results/capture/hybench-csv'}, True, False, False),
+            ('reused CDC', {'reuse_cdc': True}, True, False, False),
+            ('reused baseline', {'reuse_cdc': True, 'reuse_baseline': True}, True, False, False),
+            # A sealed baseline fronts a newly captured CDC input, and the operation target stops
+            # admission early, so Pixels applies a prefix of that input rather than all of it.
+            ('reused baseline over a fresh CDC prefix', {'benchmark': 'hybench', 'workload': 'tp',
+             'csv_directory': 'results/capture/hybench-csv', 'reuse_baseline': True}, True, False, True),
+        ]
+        for name, options, existing_csv, failed, prefix in cases:
+            with self.subTest(case=name), self.pipeline(
+                    existing_csv=existing_csv, failed=failed, prefix=prefix, **options) as (supervisor, counts, selected):
+                directory = supervisor.directory
+                hybench = supervisor.benchmark == 'hybench'
+                supervisor.run()
                 status_file = directory / 'status.json'
                 previous = status_file.read_bytes()
                 status = json.loads(previous)
                 self.assertEqual('trace_complete_backup_failed' if failed else 'complete', status['status'])
                 self.assertEqual({}, status['active'])
+                stages = {'trace', 'check-replay', 'publish-csv', 'publish-cdc', 'publish-baseline', 'publish-trace'}
+                stages.add('check-baseline' if supervisor.reuse_baseline else 'baseline')
+                if supervisor.reuse_cdc:
+                    stages.update(('check-csv', 'check-cdc'))
+                else:
+                    stages.add('cdc')
+                    if hybench:
+                        stages.add('check-csv' if existing_csv else 'csv')
                 self.assertEqual(set(stages), set(status['completed']))
-                self.assertEqual('passed', json.loads((directory / 'trace-acceptance.json').read_text())['status'])
+                capture = json.loads((directory / 'capture-acceptance.json').read_text())
+                self.assertEqual('check-cdc' if supervisor.reuse_cdc else 'cdc', capture['validation_stage'])
+                self.assertEqual(counts, capture['counts'])
+                acceptance = json.loads((directory / 'trace-acceptance.json').read_text())
+                self.assertEqual('passed', acceptance['status'])
+                self.assertEqual(selected, acceptance['selected_input'])
+                self.assertEqual('prefix' in acceptance['scope'], prefix)
+                calibration = acceptance['calibration']
+                if not hybench:
+                    self.assertEqual('unsupported', calibration['status'])
+                else:
+                    # workload_operations=2 over the exported business changes selected_input reports.
+                    self.assertEqual('measured', calibration['status'])
+                    self.assertEqual(2000 if prefix else 1000, calibration['operations_per_1000_changes'])
+                    self.assertEqual(2, calibration['captured_changes'])
+                    self.assertEqual(1 if prefix else 2, calibration['exported_changes'])
+                    self.assertEqual(not prefix, calibration['complete_input'])
                 publication = json.loads((directory / 'publication.json').read_text())
                 self.assertEqual(['publish-trace'] if failed else [], publication['failures'])
                 self.assertEqual(3 if failed else 4, len(publication['receipts']))
@@ -293,35 +347,65 @@ class CaptureSupervisorTest(unittest.TestCase):
                 self.assertEqual(previous, status_file.read_bytes())
 
     def test_reuse_keeps_validation_and_never_prepares_source_or_baseline(self):
-        with self.fixture(reuse_cdc=True, reuse_baseline=True, source_events=1) as (directory, work, fake_bin):
-            supervisor = Supervisor(directory)
-            calls = []
-            def execute(name, arguments):
-                calls.append((name, arguments))
-                if name == 'check-cdc':
-                    raise RuntimeError('invalid retained CDC')
-            with patch('os.sched_setaffinity'), patch.object(supervisor, 'execute', side_effect=execute):
-                with self.assertRaisesRegex(RuntimeError, 'invalid retained CDC'):
-                    supervisor.run()
-            self.assertEqual(['check-csv', 'check-cdc'], [name for name, _ in calls])
-            self.assertEqual('check-cdc-input', calls[-1][1][0])
-            self.assertEqual('1', calls[-1][1][-1])
-            self.assertFalse(supervisor.source_started)
-        with self.fixture(reuse_baseline=True) as (directory, work, fake_bin):
-            with self.assertRaisesRegex(ValueError, 'sealed CDC'):
+        for options, rejected, expected in [
+                ({'reuse_cdc': True, 'reuse_baseline': True}, 'check-cdc', ['check-csv', 'check-cdc']),
+                ({'benchmark': 'hybench'}, 'check-csv', ['check-csv'])]:
+            with self.subTest(rejected=rejected), self.fixture(source_events=1, **options) as (directory, work, fake_bin):
+                supervisor = Supervisor(directory)
+                csv = work / supervisor.csv / 'manifest.json'
+                csv.parent.mkdir(parents=True)
+                csv.write_text('{}')
+                calls = []
+                def execute(name, arguments):
+                    calls.append((name, arguments))
+                    if name == rejected:
+                        raise RuntimeError('invalid retained input')
+                with patch('os.sched_setaffinity'), patch.object(supervisor, 'execute', side_effect=execute):
+                    with self.assertRaisesRegex(RuntimeError, 'invalid retained input'):
+                        supervisor.run()
+                self.assertEqual(expected, [name for name, _ in calls])
+                if rejected == 'check-cdc':
+                    self.assertEqual('1', calls[-1][1][-1])
+                self.assertFalse(supervisor.source_started)
+
+    def test_operation_budget_requires_a_nonnegative_integer(self):
+        for target in (-1, 1.5, True, '2'):
+            with self.subTest(target=target), self.fixture(workload_requests=target) as (directory, _, _):
+                with self.assertRaisesRegex(ValueError, 'workload_requests'):
+                    Supervisor(directory)
+        with self.fixture() as (directory, _, _):
+            path = directory / 'budget.json'
+            budget = json.loads(path.read_text())
+            del budget['workload_requests']
+            path.write_text(json.dumps(budget))
+            with self.assertRaisesRegex(KeyError, 'workload_requests'):
                 Supervisor(directory)
 
-    def test_source_recovery_is_an_explicit_owned_stage(self):
-        with self.fixture(recover_source={'working_directory': '/old/work', 'input_directory': '/old/input'}) as (directory, work, fake_bin):
-            supervisor = Supervisor(directory)
-            calls = []
-            def execute(name, arguments):
-                calls.append((name, arguments))
-                raise RuntimeError('invalid recovery source')
-            with patch('os.sched_setaffinity'), patch.object(supervisor, 'execute', side_effect=execute):
-                with self.assertRaisesRegex(RuntimeError, 'invalid recovery source'):
-                    supervisor.run()
-            self.assertEqual([('cdc', ['recover-cdc', supervisor.config, '/old/work', '/old/input'])], calls)
+    def test_newly_prepared_source_must_match_the_independent_run_budget(self):
+        cases = [(events, ['oltp_read_write_no_selects'], 'source events differ') for events in (2, 1.0, True)]
+        cases += [(1, workloads, 'Source workload differs') for workloads in
+                  (['oltp_read_write'], ['oltp_read_write_no_selects', 'oltp_read_write'])]
+        for events, workloads, error in cases:
+            with self.subTest(events=events, workloads=workloads), self.fixture(initial_rows=1, source_events=events) as (directory, work, fake_bin):
+                supervisor = Supervisor(directory)
+                manifest = work / supervisor.cdc / 'manifest.json'
+                manifest.parent.mkdir(parents=True)
+                manifest.write_text(json.dumps(dict(baseline_rows={'sbtest1': 1},
+                    counts=dict(transactions=2, changes=2, businessChanges=1, markers=1),
+                    source_evidence=dict(workloads=workloads, completed_source_events=1))))
+                calls = []
+                with patch('os.sched_setaffinity'), patch.object(supervisor, 'execute', side_effect=lambda name, args: calls.append(name)):
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        supervisor.run()
+                self.assertEqual(['cdc'], calls)
+                self.assertFalse((directory / 'capture-acceptance.json').exists())
+
+    def test_replay_acceptance_rejects_a_check_of_another_trace(self):
+        with self.pipeline(checked_trace='old-trace') as (supervisor, _, _):
+            with self.assertRaisesRegex(RuntimeError, 'checked a different Trace'):
+                supervisor.run()
+            self.assertFalse((supervisor.directory / 'trace-acceptance.json').exists())
+            self.assertNotIn('publish-trace', supervisor.completed)
 
 
 if __name__ == '__main__':

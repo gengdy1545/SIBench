@@ -16,7 +16,7 @@ public class InputStoreCheck {
         assertNotNull("Set sibench.storage.config", configuration);
         assertNotNull("Set a fresh sibench.storage.uri", prefix);
         Path work = Files.createTempDirectory(Path.of("results/capture"), "input-store-check-");
-        var input = CsvInputTest.fixture(Files.createDirectory(work.resolve("source")));
+        var input = InputFixtures.csv(Files.createDirectory(work.resolve("source")));
         var original = CsvInput.open(input.output());
         var settings = ObjectStore.of(Path.of(configuration), prefix);
         long started = System.nanoTime();

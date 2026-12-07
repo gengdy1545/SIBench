@@ -2,6 +2,7 @@ package org.sibench.capture;
 
 import static org.junit.Assert.*;
 import static org.sibench.config.ConfigValues.*;
+import static org.sibench.config.BenchmarkFixtures.profile;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
@@ -26,23 +27,15 @@ public class GenerationConfigTest {
 
     @Test public void exportDefaultsToPrimaryWithoutChangingSourceIndexes() throws Exception {
         assertFalse(Generation.secondaryIndexes(Map.of()));
-        for (String benchmark : new String[]{"ycsb", "sysbench", "hybench"}) {
-            var document = profile(benchmark);
-            assertFalse(Generation.secondaryIndexes(document));
-            document.put("trace", Map.of("secondary_indexes", true));
-            assertTrue(Generation.secondaryIndexes(document));
-        }
+        assertFalse(Generation.secondaryIndexes(Map.of("trace", Map.of("secondary_indexes", false))));
+        assertTrue(Generation.secondaryIndexes(Map.of("trace", Map.of("secondary_indexes", true))));
         for (var trace : java.util.List.of(Map.of("secondary_indexes","false"),
                 Map.of("secondary_indexes",false,"export_queries",true), Map.of()))
             assertThrows(IllegalArgumentException.class, () -> Generation.secondaryIndexes(Map.of("trace",trace)));
     }
-    @Test public void requestTargetsAreExplicitPositiveAndSharedAcrossProfiles() throws Exception {
+    @Test public void requestTargetsAreExplicitPositiveIntegers() throws Exception {
         assertEquals(0,Generation.requestTarget(Map.of()));
-        for(String benchmark:java.util.List.of("ycsb","sysbench","hybench")) {
-            var document=profile(benchmark);
-            document.put("trace",Map.of("workload_requests",17));
-            assertEquals(17,Generation.requestTarget(document));
-        }
+        assertEquals(17,Generation.requestTarget(Map.of("trace",Map.of("workload_requests",17))));
         for(Object invalid:java.util.List.of(0,-1,"60000000",1.5,true))
             assertThrows(IllegalArgumentException.class,()->Generation.requestTarget(Map.of("trace",Map.of("workload_requests",invalid))));
     }
@@ -57,33 +50,23 @@ public class GenerationConfigTest {
         }
     }
 
-    @Test public void hybenchRequiresBothPhaseDurationsWithoutAGlobalFallback() throws Exception {
+    @Test public void hybenchRequiresOnePositiveWorkloadDuration() throws Exception {
         var settings = object(profile("hybench"), "native");
-        settings.put("phase_duration_minutes", Map.of("tp", 2, "xp", 4));
+        settings.put("duration_minutes", 2);
         Generation.validateNative("hybench", settings);
-        settings.put("duration_minutes", 1);
-        assertThrows(IllegalArgumentException.class, () -> Generation.validateNative("hybench", settings));
-        settings.remove("duration_minutes");
-        for (var phases : java.util.List.of(Map.of(), Map.of("tp", 1), Map.of("xp", 1),
-                Map.of("tp", 0, "xp", 1), Map.of("tp", 1, "xp", 1441), Map.of("tp", 1, "xp", 1, "ap", 1))) {
-            settings.put("phase_duration_minutes", phases);
+        for (Object duration : java.util.List.of(0, -1, 1441, 1.5, "2", true)) {
+            settings.put("duration_minutes", duration);
             assertThrows(IllegalArgumentException.class, () -> Generation.validateNative("hybench", settings));
         }
-        settings.remove("phase_duration_minutes");
+        settings.remove("duration_minutes");
         assertThrows(IllegalArgumentException.class, () -> Generation.validateNative("hybench", settings));
     }
-    static Map<String,Object> profile(String benchmark)throws Exception {
-        var document=parse(Files.readString(Path.of("config/benchmark/"+benchmark+".yaml")));
-        if (document.containsKey("trace")) { var trace=object(document,"trace"); trace.remove("workload_requests"); document.put("trace",trace); }
-        var nativeConfig=object(document,"native");
-        nativeConfig.put("timeout_minutes",1);document.put("native",nativeConfig);return document;
-    }
-    @Test public void nativeOptionsAreExplicitAndDoNotSilentlyIgnoreReplacedSettings()throws Exception {
+    @Test public void nativeProfilesParseAndRejectUnknownOptionsAndInvalidTimeouts()throws Exception {
         for(String benchmark:new String[]{"ycsb","sysbench","hybench"}) {
             var n=object(profile(benchmark),"native");Generation.validateNative(benchmark,n);
-            var bad=new LinkedHashMap<>(n);bad.put("jdbc_table_creator","JdbcDBCreateTable");
+            var bad=new LinkedHashMap<>(n);bad.put("unknown",true);
             assertThrows(IllegalArgumentException.class,()->Generation.validateNative(benchmark,bad));
-            bad.remove("jdbc_table_creator");bad.put("timeout_minutes",0);
+            bad.remove("unknown");bad.put("timeout_minutes",0);
             assertThrows(IllegalArgumentException.class,()->Generation.validateNative(benchmark,bad));
         }
     }
@@ -121,15 +104,16 @@ public class GenerationConfigTest {
             var sysbench=object(profile("sysbench"),"native");sysbench.put(option.getKey(),option.getValue());
             assertThrows(option.getKey(),IllegalArgumentException.class,()->Generation.validateNative("sysbench",sysbench));
         }
-        // A workload is a named run of one script; both runs share the skew and differ only in SELECT options.
+        // Workload-specific skew must reach the selected script without leaking into preparation.
         var base=object(profile("sysbench"),"native");
-        var workloads=object(base,"workloads");
-        assertEquals(java.util.Set.of("oltp_read_write","oltp_read_write_no_selects"),workloads.keySet());
+        base.put("rand-type", "zipfian");
+        live(base,"oltp_read_write").put("rand-zipfian-exp",0.8);
+        live(base,"oltp_read_write_no_selects").put("rand-zipfian-exp",0.9);
         assertEquals(java.util.List.of("--secondary=off","--create-secondary=on"),Generation.sysbenchOptions(base,"oltp_read_write",true).subList(0,2));
         var low=Generation.sysbenchOptions(base,"oltp_read_write",false);
         var high=Generation.sysbenchOptions(base,"oltp_read_write_no_selects",false);
-        assertTrue(low.containsAll(java.util.List.of("--rand-type=zipfian","--rand-zipfian-exp=0.99")));
-        assertTrue(high.contains("--rand-zipfian-exp=0.99")&&!high.contains("--rand-zipfian-exp=0.8"));
+        assertTrue(low.containsAll(java.util.List.of("--rand-type=zipfian","--rand-zipfian-exp=0.8")));
+        assertTrue(high.contains("--rand-zipfian-exp=0.9")&&!high.contains("--rand-zipfian-exp=0.8"));
         assertFalse("Loading draws no skewed values",Generation.sysbenchOptions(base,"oltp_read_write",true).stream().anyMatch(o->o.startsWith("--rand-zipfian-exp")));
         assertEquals("oltp_read_write",Generation.sysbenchScript(base,"oltp_read_write_no_selects",false));
         assertEquals("oltp_read_write",Generation.sysbenchScript(base,"anything",true));

@@ -115,10 +115,6 @@ public final class ProtoTrace {
 
         @Override
         public void accept(Operation operation) throws IOException {
-            append(operation);
-        }
-
-        public void append(Operation operation) throws IOException {
             if (closed) throw new IOException("Proto Trace writer is closed");
             projection.accept(operation);
         }
