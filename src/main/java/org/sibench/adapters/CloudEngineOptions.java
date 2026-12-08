@@ -29,7 +29,7 @@ public sealed interface CloudEngineOptions {
 
     record SlateDb(long blockCacheBytes, long metadataCacheBytes, int blockSizeBytes,
             long flushIntervalMillis, long l0SstSizeBytes, long maxUnflushedBytes,
-            int maxConcurrentCompactions, int objectStoreMaxRetries, String compression, boolean cacheScanBlocks) implements CloudEngineOptions {
+            int maxConcurrentCompactions, int runtimeWorkerThreads, int objectStoreMaxRetries, String compression, boolean cacheScanBlocks) implements CloudEngineOptions {
         public SlateDb {
             require(Set.of("none", "lz4").contains(compression), "compression must be none or lz4");
             require(blockCacheBytes > 0 && metadataCacheBytes > 0, "SlateDB cache sizes must be positive");
@@ -39,6 +39,8 @@ public sealed interface CloudEngineOptions {
             require(l0SstSizeBytes > 0 && maxUnflushedBytes > l0SstSizeBytes,
                     "SlateDB max_unflushed_bytes must exceed l0_sst_size_bytes");
             require(maxConcurrentCompactions > 0, "SlateDB compaction concurrency must be positive");
+            require(runtimeWorkerThreads == -1 || runtimeWorkerThreads > 0,
+                    "SlateDB runtime_worker_threads must be positive, or -1 for all available cores");
             require(objectStoreMaxRetries >= 0, "SlateDB object_store_max_retries must be nonnegative");
         }
     }
@@ -50,7 +52,7 @@ public sealed interface CloudEngineOptions {
                     "max_background_flushes", "max_background_compactions", "pipelined_write", "bottommost_compression", "compression", "keep_local_sst_files");
             case "slatedb" -> Set.of("block_cache_bytes", "metadata_cache_bytes", "block_size_bytes",
                     "flush_interval_millis", "l0_sst_size_bytes", "max_unflushed_bytes", "max_concurrent_compactions",
-                    "object_store_max_retries", "compression", "cache_scan_blocks");
+                    "runtime_worker_threads", "object_store_max_retries", "compression", "cache_scan_blocks");
             default -> throw new IllegalArgumentException("Engine options are only supported by cloud backends");
         };
         for (String key : values.keySet()) require(expected.contains(key), "Unknown engine key: " + key);
@@ -64,7 +66,8 @@ public sealed interface CloudEngineOptions {
                 : new SlateDb(positive(values, "block_cache_bytes"), positive(values, "metadata_cache_bytes"),
                         number(values, "block_size_bytes"), positive(values, "flush_interval_millis"),
                         positive(values, "l0_sst_size_bytes"), positive(values, "max_unflushed_bytes"),
-                        number(values, "max_concurrent_compactions"), number(values, "object_store_max_retries"), string(values, "compression"), bool(values, "cache_scan_blocks"));
+                        number(values, "max_concurrent_compactions"), number(values, "runtime_worker_threads"),
+                        number(values, "object_store_max_retries"), string(values, "compression"), bool(values, "cache_scan_blocks"));
     }
 
     private static int number(Map<String, Object> values, String key) {

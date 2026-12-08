@@ -220,17 +220,8 @@ The lease check holds a four-row FIFO input open for 340 seconds, beyond the coo
 publication. Neither requires COS or Trino. Delete/reinsert RowID and Locator results of applied CDC
 are checked by `PixelsExperimentCheck`, using local files or COS.
 
-For a service-free check of renewal completion and rejection, compile and run the test probe against
-the built Pixels CLI:
-
-```bash
-mkdir -p build/sibench/pixels-probes
-javac --release 17 -cp build/services/pixels/jars/pixels-cli.jar \
-  -d build/sibench/pixels-probes src/test/native/pixels/LoadLeaseProbe.java
-PIXELS_HOME="$PWD/build/services/pixels/home" \
-  java -cp build/sibench/pixels-probes:build/services/pixels/jars/pixels-cli.jar \
-  org.sibench.pixels.LoadLeaseProbe
-```
+LOAD lease renewal comes from the pinned Pixels implementation. The bounded LOAD check exercises
+its public behavior without depending on private renewal methods.
 
 File replay checks additionally require a unique `sibench.storage.uri` (`file:///absolute/path` or
 `cos://BUCKET/PREFIX`). For COS, provide credentials and native connection properties via

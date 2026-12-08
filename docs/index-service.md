@@ -254,7 +254,8 @@ fencing or remote durability.
 Cache settings are not total RSS limits. Memtables, runtimes, metadata and clients also consume
 memory. RocksDB background flush/compaction `-1` means automatic; explicit limits override
 `max_background_jobs`. SlateDB's compaction setting controls both coordinator and worker limits; its
-async runtime uses available cores. Its `object_store_max_retries` is an outer operation retry
+async runtime has no threads of its own, so `runtime_worker_threads` sets the Tokio workers that run its WAL,
+flush, compaction and scan reads (`-1` = all cores visible to the process). Its `object_store_max_retries` is an outer operation retry
 count, separate from native HTTP retries and unrelated to unknown-outcome business RPC retries.
 Version lookups use bounded cursors; point-lookup Bloom benefits cannot be assumed.
 

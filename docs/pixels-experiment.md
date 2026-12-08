@@ -7,10 +7,13 @@ PostgreSQL, Debezium or benchmark client.
 Build both [Pixels phases](build.md) first. Set `data_storage` in
 [pixels.yaml](../config/engine/pixels/pixels.yaml) to a dedicated `cos://BUCKET/PREFIX` or
 `file:///absolute/directory` on the Pixels host. Each run creates a unique child under that root.
-COS endpoint, region, enabled storage schemes and credential environment names belong to
+COS endpoint, region, enabled storage schemes and credentials belong to
 [pixels.properties](../config/engine/pixels/pixels.properties). Pixels does not inherit the runtime's
 `object_storage` profiles; those configure SIBench artifact publication. Credentials must be available
-on the Pixels host and any external Trino workers; literal secrets are rejected from run snapshots.
+on the Pixels host and any external Trino workers. Set `cos.access.key` and `cos.secret.key` directly;
+these are plain-text values and are copied into every run's property snapshot, so restrict access to
+`pixels.properties` and to the snapshot/results directories accordingly. Temporary (session) credentials
+are not supported; only access-key/secret-key credentials.
 
 For local storage, CSV and CDC may stay on a separate mounted filesystem. Baseline preparation still
 materializes converted LOAD input on the Pixels host. The sealed columnar baseline stays under

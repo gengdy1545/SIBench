@@ -433,6 +433,7 @@ struct EngineOptions {
     l0_sst_size_bytes: usize,
     max_unflushed_bytes: usize,
     max_concurrent_compactions: usize,
+    runtime_worker_threads: usize,
     object_store_max_retries: u32,
     compression: Option<CompressionCodec>,
     cache_scan_blocks: bool,
@@ -441,10 +442,11 @@ struct EngineOptions {
 impl EngineOptions {
     fn from_java(block_cache_bytes: jlong, metadata_cache_bytes: jlong, block_size_bytes: jint,
         flush_interval_millis: jlong, l0_sst_size_bytes: jlong, max_unflushed_bytes: jlong,
-        max_concurrent_compactions: jint, object_store_max_retries: jint, compression: &str, cache_scan_blocks: bool) -> Result<Self> {
+        max_concurrent_compactions: jint, runtime_worker_threads: jint, object_store_max_retries: jint, compression: &str, cache_scan_blocks: bool) -> Result<Self> {
         if block_cache_bytes <= 0 || metadata_cache_bytes <= 0 || flush_interval_millis <= 0
             || l0_sst_size_bytes <= 0 || max_unflushed_bytes <= l0_sst_size_bytes
-            || max_concurrent_compactions <= 0 || object_store_max_retries < 0 {
+            || max_concurrent_compactions <= 0 || runtime_worker_threads == 0 || runtime_worker_threads < -1
+            || object_store_max_retries < 0 {
             return Err("Invalid SlateDB engine budgets".into());
         }
         let block_size = match block_size_bytes {
@@ -465,6 +467,12 @@ impl EngineOptions {
             l0_sst_size_bytes: usize::try_from(l0_sst_size_bytes).map_err(error)?,
             max_unflushed_bytes: usize::try_from(max_unflushed_bytes).map_err(error)?,
             max_concurrent_compactions: max_concurrent_compactions as usize,
+            // -1 selects every core visible to the process (cgroup-aware), as tokio's own default does.
+            runtime_worker_threads: if runtime_worker_threads == -1 {
+                std::thread::available_parallelism().map_or(4, |n| n.get())
+            } else {
+                runtime_worker_threads as usize
+            },
             object_store_max_retries: object_store_max_retries as u32,
             compression: match compression {
                 "none" => None,
@@ -510,10 +518,10 @@ impl Store {
         let requests = Arc::new(Requests::default());
         let metrics = Arc::new(DefaultMetricsRecorder::new());
         let objects: Arc<dyn ObjectStore> = Arc::new(Counted::new(objects, requests.clone()));
-        // Scan block fetches run on these workers; a fixed small pool capped the service below the host's cores.
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // SlateDB is an async library with no threads of its own: WAL, flush, compaction and scan block
+        // fetches all run on these workers, so the count is an explicit budget (`runtime_worker_threads`).
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(workers)
+            .worker_threads(options.runtime_worker_threads)
             .enable_all()
             .build()
             .map_err(error)?;
@@ -798,6 +806,7 @@ pub extern "system" fn Java_org_sibench_adapters_SlateDbStore_nativeOpenS3Config
     l0_sst_size_bytes: jlong,
     max_unflushed_bytes: jlong,
     max_concurrent_compactions: jint,
+    runtime_worker_threads: jint,
     object_store_max_retries: jint,
     compression: JString,
     cache_scan_blocks: jboolean,
@@ -805,7 +814,7 @@ pub extern "system" fn Java_org_sibench_adapters_SlateDbStore_nativeOpenS3Config
     call(env, |env| {
         let options = EngineOptions::from_java(block_cache_bytes, metadata_cache_bytes, block_size_bytes,
             flush_interval_millis, l0_sst_size_bytes, max_unflushed_bytes, max_concurrent_compactions,
-            object_store_max_retries, &string(env, &compression)?, cache_scan_blocks != 0)?;
+            runtime_worker_threads, object_store_max_retries, &string(env, &compression)?, cache_scan_blocks != 0)?;
         let bucket = string(env, &bucket)?;
         let endpoint = s3_endpoint(&string(env, &endpoint)?, &bucket, virtual_hosted != 0);
         let mut builder = AmazonS3Builder::new()
@@ -1019,7 +1028,7 @@ pub extern "system" fn Java_org_sibench_adapters_SlateDbStore_nativeCloseCursor(
 mod tests {
     fn options() -> super::EngineOptions {
         super::EngineOptions::from_java(1 << 30, 128 << 20, 4096, 100,
-            64 << 20, 1 << 30, 4, 3, "lz4", true).unwrap()
+            64 << 20, 1 << 30, 4, 8, 3, "lz4", true).unwrap()
     }
 
     use super::*;
@@ -1029,20 +1038,30 @@ mod tests {
     #[test]
     fn native_compression_and_scan_cache_are_explicit() {
         let configured = EngineOptions::from_java(1 << 20, 1 << 20, 4096, 20,
-            16 << 10, 1 << 20, 1, 0, "none", false).unwrap();
+            16 << 10, 1 << 20, 1, 2, 0, "none", false).unwrap();
         assert!(configured.settings(true).compression_codec.is_none());
         let store = Store::open(Arc::new(InMemory::new()), "cache-policy", true, true, configured).unwrap();
         assert!(!store.cache_scan_blocks);
         store.runtime.block_on(store.db.close()).unwrap();
         assert!(EngineOptions::from_java(1 << 20, 1 << 20, 4096, 20,
-            16 << 10, 1 << 20, 1, 0, "unknown", false).is_err());
+            16 << 10, 1 << 20, 1, 2, 0, "unknown", false).is_err());
+    }
+
+    #[test]
+    fn runtime_worker_threads_are_explicit_or_all_cores() {
+        let build = |threads| EngineOptions::from_java(1 << 20, 1 << 20, 4096, 20, 16 << 10, 1 << 20, 1,
+            threads, 0, "none", false);
+        assert_eq!(build(3).unwrap().runtime_worker_threads, 3);
+        assert_eq!(build(-1).unwrap().runtime_worker_threads,
+            std::thread::available_parallelism().map_or(4, |n| n.get()));
+        assert!(build(0).is_err() && build(-2).is_err());
     }
 
     #[test]
     fn configured_l0_budget_flushes_before_the_default_threshold() {
         let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let small = EngineOptions::from_java(1 << 20, 1 << 20, 1024, 20,
-            16 << 10, 1 << 20, 1, 0, "none", false).unwrap();
+            16 << 10, 1 << 20, 1, 2, 0, "none", false).unwrap();
         let store = Store::open(objects.clone(), "configured-budget", true, true, small).unwrap();
         store.put_all((0u32..128).map(|n| (n.to_be_bytes().to_vec(), vec![7; 1024])).collect()).unwrap();
         // No explicit flush: 128 KiB must cross the configured 16 KiB threshold,

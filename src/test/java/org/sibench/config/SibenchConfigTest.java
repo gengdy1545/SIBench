@@ -59,7 +59,6 @@ public class SibenchConfigTest {
         assertThrows(IllegalArgumentException.class, () -> PixelsConfig.read(root.resolve("config/engine/pixels"), settings));
         settings.put("data_storage", "s3://bucket/sibench/pixels");
         assertTrue(assertThrows(IllegalArgumentException.class, () -> PixelsConfig.read(root.resolve("config/engine/pixels"), settings)).getMessage().contains("supports file:// and cos://"));
-        assertThrows(IllegalArgumentException.class, () -> PixelsConfig.pixelsProperties(Map.of("cos.secret.key", "not-allowed")));
     }
 
     @Test public void pixelsServicePortsCanBeFixedWithoutExposingOtherOwnedProperties() {

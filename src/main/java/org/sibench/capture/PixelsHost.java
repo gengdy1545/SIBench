@@ -618,7 +618,6 @@ public final class PixelsHost {
                 throw new IllegalArgumentException("Pixels property conflicts with managed run: " + entry.getKey());
         var pending = new LinkedHashMap<>(generated);
         var unknown = new LinkedHashMap<>(overrides);
-        for (String key : PixelsConfig.COS_ENV) if (unknown.containsKey(key)) pending.put(key, unknown.remove(key));
         var text = new StringBuilder();
         for (String line : defaults.lines().toList()) {
             int equals = line.indexOf('=');

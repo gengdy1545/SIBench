@@ -157,7 +157,7 @@ fn abandoned_streams_are_not_successes_and_unpolled_lazy_operations_are_not_coun
 fn compaction_limit_reaches_coordinator_and_embedded_worker() {
     for limit in [1, 8] {
         let settings = EngineOptions::from_java(1 << 20, 1 << 20, 4096, 100,
-            64 << 20, 1 << 30, limit, 3, "lz4", false).unwrap().settings(true);
+            64 << 20, 1 << 30, limit, 8, 3, "lz4", false).unwrap().settings(true);
         let coordinator = settings.compactor_options.unwrap();
         assert_eq!(coordinator.max_concurrent_compactions, limit as usize);
         assert_eq!(coordinator.worker.unwrap().max_concurrent_compactions, limit as usize);

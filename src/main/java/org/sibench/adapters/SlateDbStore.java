@@ -56,7 +56,7 @@ final class SlateDbStore implements OrderedStore {
                 store.sessionToken(), create, wal, options.blockCacheBytes(),
                 options.metadataCacheBytes(), options.blockSizeBytes(), options.flushIntervalMillis(),
                 options.l0SstSizeBytes(), options.maxUnflushedBytes(), options.maxConcurrentCompactions(),
-                options.objectStoreMaxRetries(), options.compression(), options.cacheScanBlocks()), store, wal);
+                options.runtimeWorkerThreads(), options.objectStoreMaxRetries(), options.compression(), options.cacheScanBlocks()), store, wal);
     }
 
     @Override public String name() { return nativeVersion(); }
@@ -126,7 +126,7 @@ final class SlateDbStore implements OrderedStore {
             boolean virtualHosted, String access, String secret, String token, boolean create,
             boolean wal, long blockCacheBytes, long metadataCacheBytes, int blockSizeBytes,
             long flushIntervalMillis, long l0SstSizeBytes, long maxUnflushedBytes, int maxConcurrentCompactions,
-            int objectStoreMaxRetries, String compression, boolean cacheScanBlocks) throws IOException;
+            int runtimeWorkerThreads, int objectStoreMaxRetries, String compression, boolean cacheScanBlocks) throws IOException;
     private static native String nativeRequests(long handle) throws IOException;
     private static native String nativeMetrics(long handle) throws IOException;
     private static native void nativePut(long handle, byte[] key, byte[] value) throws IOException;

@@ -60,12 +60,25 @@ public class CloudEngineOptionsTest {
         var slate = options("slatedb");
         for (var entry : Map.<String, Object>of("block_size_bytes", 3072, "flush_interval_millis", -1,
                 "max_unflushed_bytes", slate.get("l0_sst_size_bytes"), "max_concurrent_compactions", 0,
+                "runtime_worker_threads", 0,
                 "object_store_max_retries", -1).entrySet()) {
             var invalid = new LinkedHashMap<>(slate);
             invalid.put(entry.getKey(), entry.getValue());
             assertThrows(IllegalArgumentException.class, () -> CloudEngineOptions.parse("slatedb", invalid));
         }
     }
+    @Test public void slateRuntimeThreadsAreExplicitOrAllCores() throws Exception {
+        var values = new LinkedHashMap<>(options("slatedb"));
+        for (int threads : new int[] {-1, 1, 16}) {
+            values.put("runtime_worker_threads", threads);
+            assertEquals(threads, ((CloudEngineOptions.SlateDb) CloudEngineOptions.parse("slatedb", values)).runtimeWorkerThreads());
+        }
+        for (int invalid : new int[] {0, -2}) {
+            values.put("runtime_worker_threads", invalid);
+            assertThrows(IllegalArgumentException.class, () -> CloudEngineOptions.parse("slatedb", values));
+        }
+    }
+
     @Test public void slateAllowsZeroOuterRetries() throws Exception {
         var values = new LinkedHashMap<>(options("slatedb"));
         values.put("object_store_max_retries", 0);

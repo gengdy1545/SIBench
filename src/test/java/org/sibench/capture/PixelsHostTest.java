@@ -84,15 +84,18 @@ public class PixelsHostTest {
 
     @Test public void nativePropertiesSurviveAndConflictsNeverSilentlyWin() throws Exception {
         var overrides = Map.of("cos.endpoint", "https://cos.example.com", "retina.enable", "true",
-                "sibench.cos.secret.key.env", "PIXELS_SECRET", "executor.exchange.folder", "/custom/exchange");
+                "cos.secret.key", "configured-secret",
+                "executor.exchange.folder", "/custom/exchange");
         PixelsConfig.pixelsProperties(overrides);
-        String configured = PixelsHost.properties("cos.endpoint=https://old\nretina.enable=false\nexecutor.exchange.folder=/tmp\n",
+        String configured = PixelsHost.properties("cos.endpoint=https://old\ncos.secret.key=\nretina.enable=false\nexecutor.exchange.folder=/tmp\n",
                 overrides, Map.of("retina.enable", "true"));
         var properties = new java.util.Properties(); properties.load(new java.io.StringReader(configured));
         overrides.forEach((key, value) -> assertEquals(value, properties.getProperty(key)));
         assertThrows(IllegalArgumentException.class, () -> PixelsHost.properties("retina.enable=false\n",
                 Map.of("retina.enable", "false"), Map.of("retina.enable", "true")));
         assertThrows(IllegalArgumentException.class, () -> PixelsHost.properties("node.port=1\n", Map.of("unknown.server.port", "2"), Map.of()));
+        assertThrows(IllegalArgumentException.class, () -> PixelsHost.properties("cos.access.key=\n",
+                Map.of("sibench.cos.access.key.env", "PIXELS_CREDENTIAL"), Map.of()));
         String sink = PixelsSink.properties(Map.of("debezium.offset.flush.interval.ms", "1234"), java.nio.file.Path.of("/run/sink"), 5432);
         assertTrue(sink.contains("debezium.offset.flush.interval.ms=1234\n"));
         assertFalse(sink.contains("debezium.offset.flush.interval.ms=60000"));

@@ -30,8 +30,6 @@ public final class PixelsConfig {
     private static final Set<String> OPTIONS = Set.of("build_directory", "pixels_host", "jvm", "load", "source",
             "properties", "sink_properties", "data_storage");
     public static final Set<String> JVM_ROLES = Set.of("coordinator", "retina", "sink", "load", "setup");
-    public static final Set<String> COS_ENV = Set.of("sibench.cos.access.key.env", "sibench.cos.secret.key.env",
-            "sibench.cos.session.token.env");
     /** These values are required by the supported index/visibility contract, not tuning defaults. */
     public static final Map<String, String> REQUIRED = Map.of("retina.enable", "true", "index.server.enabled", "true",
             "enabled.single.point.index.schemes", "rocksdb", "enabled.main.index.scheme", "sqlite",
@@ -181,9 +179,6 @@ public final class PixelsConfig {
         for (String key : overrides.keySet()) {
             if (REQUIRED.containsKey(key)) require(REQUIRED.get(key).equals(overrides.get(key)),
                     "Unsupported Pixels capture semantics: " + key + " must be " + REQUIRED.get(key));
-            if (COS_ENV.contains(key)) require(overrides.get(key).matches("[A-Za-z_][A-Za-z0-9_]*"), "Invalid credential environment name: " + key);
-            if (Set.of("cos.access.key", "cos.secret.key").contains(key)) require(overrides.get(key).isEmpty(),
-                    "Use sibench.cos.*.env; credential values cannot enter run snapshots: " + key);
             if (SERVICE_PORTS.containsKey(key)) {
                 String value = overrides.get(key);
                 require(value.matches("[1-9][0-9]{0,4}") && Integer.parseInt(value) <= 65535, "Invalid Pixels service port: " + key);

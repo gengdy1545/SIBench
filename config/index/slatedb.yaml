@@ -28,5 +28,8 @@ engine:
   max_unflushed_bytes: 1073741824
   # Limits both coordinator jobs and claims by the embedded compaction worker.
   max_concurrent_compactions: 4
+  # Tokio worker threads running WAL, flush, compaction and scan block reads; SlateDB has no threads of its own.
+  # -1 uses every core visible to the process (cgroup-aware), tokio's default.
+  runtime_worker_threads: -1
   # SlateDB operation retries after object_store HTTP retries; 0 disables this outer retry layer.
   object_store_max_retries: 3
