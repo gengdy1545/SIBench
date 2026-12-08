@@ -23,8 +23,6 @@ message GetRequest {
   uint64 read_ts = 2;
   // Ordered, unique private writes at timestamp zero; never published to the store.
   repeated Mutation local_writes = 3;
-  reserved 4;
-  reserved "after";
 }
 
 message GetResponse {
@@ -38,20 +36,14 @@ message PutRequest {
   bytes value = 3;
 }
 
-message PutResponse {
-  reserved 1;
-  reserved "dependency";
-}
+message PutResponse {}
 
 message DeleteRequest {
   bytes key = 1;
   uint64 ts = 2;
 }
 
-message DeleteResponse {
-  reserved 1;
-  reserved "dependency";
-}
+message DeleteResponse {}
 
 // Unsigned byte range [start_key, end_key). Absent bounds are unbounded.
 message ScanRequest {
@@ -62,8 +54,6 @@ message ScanRequest {
   uint64 limit = 4;
   bool reverse = 5;
   repeated Mutation local_writes = 6;
-  reserved 7;
-  reserved "after";
 }
 
 message ScanResponse {
@@ -84,7 +74,4 @@ message WriteBatchRequest {
   repeated Mutation mutations = 1;
 }
 
-message WriteBatchResponse {
-  reserved 1;
-  reserved "dependency";
-}
+message WriteBatchResponse {}

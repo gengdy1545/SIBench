@@ -39,7 +39,7 @@ public class ServiceConfigTest {
     }
 
     @Test
-    public void serverRejectsUnknownServiceFieldsAndRetiredLocalBackend() throws Exception {
+    public void serverRejectsUnknownFieldsAndUnsupportedBackendOrStorage() throws Exception {
         Path config = temporary.getRoot().toPath().resolve("index.yaml");
         var template = org.sibench.config.ConfigValues.parse(Files.readString(Path.of("config/index/slatedb.yaml")));
         String current = "engine: " + new com.google.gson.Gson().toJson(template.get("engine")) + "\n" + """
@@ -72,7 +72,7 @@ public class ServiceConfigTest {
                 () -> ServiceConfig.ofServer(temporary.getRoot().toPath(), config, runtime()));
         assertTrue(error.getMessage().contains("Unknown key: unknown_option"));
 
-        // The former fixture service is rejected before resolving any object-store settings.
+        // Local RocksDB is not a service backend; reject it before resolving storage settings.
         Files.writeString(config, current.replace("backend: slatedb", "backend: rocksdb"));
         error = assertThrows(IllegalArgumentException.class,
                 () -> ServiceConfig.ofServer(temporary.getRoot().toPath(), config, Map.of()));
@@ -80,7 +80,7 @@ public class ServiceConfigTest {
         assertThrows(IllegalArgumentException.class, () -> new ServiceConfig("rocksdb", null, 0,
                 temporary.getRoot().toPath(), 0, ValueKind.ROW_ID, null, false, true, null, parsed.execution()));
 
-        // COS cannot silently select the S3 client after compatibility support is removed.
+        // SlateDB requires S3 at both configuration and store-construction boundaries.
         Files.writeString(config, current.replace("s3://test/test/run", "cos://test/test/run"));
         error = assertThrows(IllegalArgumentException.class,
                 () -> ServiceConfig.ofServer(temporary.getRoot().toPath(), config, Map.of()));
@@ -149,7 +149,7 @@ public class ServiceConfigTest {
                 assertEquals(backend.equals("slatedb") ? null : root.resolve("index"), selected.path());
             }
             String invalidPath = storage + "  wal: true\n";
-            invalidPath = backend.equals("slatedb") ? invalidPath + "  path: /mnt/cfs/obsolete-mirror\n"
+            invalidPath = backend.equals("slatedb") ? invalidPath + "  path: /mnt/cfs/local-mirror\n"
                     : invalidPath.replace("  path: index\n", "");
             Files.writeString(config, invalidPath);
             assertTrue(assertThrows(IllegalArgumentException.class,

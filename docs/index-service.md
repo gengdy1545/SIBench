@@ -38,6 +38,9 @@ Scan is server-streaming; other RPCs are unary. Timestamps and limits must fit a
 Timestamp zero uses the ordinary ACK policy. The service allocates no revisions and exposes no
 transaction, Describe or Flush RPC.
 
+Put, Delete and WriteBatch return empty response messages. Successful gRPC completion is the write
+ACK; failures use gRPC status and description. Get returns an optional value; Scan streams values.
+
 ### Read visibility
 
 Reads select the newest version at or below `read_ts`. They see all writes acknowledged by that
