@@ -2,8 +2,6 @@ package org.sibench.capture;
 
 import static org.sibench.capture.InputFiles.MAX_MANIFEST_BYTES;
 
-import com.google.gson.GsonBuilder;
-import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.io.IOException;
@@ -28,7 +26,7 @@ import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.s3.model.*;
 
-/** Immutable input publication. Shared content objects avoid duplicating CSVs in CDC artifacts. */
+/** Publishes original file names and seals each input prefix with its own manifest last. */
 public final class InputStore implements AutoCloseable {
     private final S3Client client;
     private final String bucket, prefix;
@@ -57,108 +55,79 @@ public final class InputStore implements AutoCloseable {
         var manifestFile = InputFiles.file(input, input.resolve("manifest.json"));
         require(JsonParser.parseString(Files.readString(input.resolve("manifest.json"))).equals(manifest),
                 "Input manifest changed during validation");
-        add(payloads, manifestFile);
-        var entries = new JsonArray();
-        for (var entry : payloads.values()) {
-            Path path = InputFiles.resolve(input, name(entry.get("path").getAsString()));
-            String key = prefix + "objects/" + digest(entry.get("sha256").getAsString());
-            long size = InputFiles.number(entry, "bytes");
-            try {
-                var existing = client.headObject(HeadObjectRequest.builder().bucket(bucket).key(key).build());
-                require(existing.contentLength() == size, "Existing content object has a different size");
-            } catch (S3Exception absent) {
-                if (absent.statusCode() != 404) throw absent;
-                upload(path, key, size, entry.get("sha256").getAsString());
-            }
-            if (manifest.has("output")) verifyRemote(key, size, entry.get("sha256").getAsString());
-            entries.add(entry);
-        }
-        var inventory = new JsonObject();
-        inventory.addProperty("kind", "sibench_input_files");
-        inventory.addProperty("status", "complete");
-        inventory.add("files", entries);
-        byte[] bytes = new GsonBuilder().setPrettyPrinting().create().toJson(inventory).getBytes(StandardCharsets.UTF_8);
-        require(bytes.length <= MAX_MANIFEST_BYTES, "Input inventory exceeds 16 MiB");
-        String identity = hash(bytes);
-        // Identical keys always carry identical bytes; no conditional PUT or directory rename is assumed.
-        client.putObject(PutObjectRequest.builder().bucket(bucket).key(prefix + "manifests/" + identity + ".json").build(),
-                RequestBody.fromBytes(bytes));
-        if (manifest.has("output")) verifyRemote(prefix + "manifests/" + identity + ".json", bytes.length, identity);
+        // A published prefix belongs to exactly one artifact. Reject another manifest before writes.
+        existing("manifest.json", manifestFile);
+        for (var entry : payloads.values()) publishFile(input, entry);
+        publishFile(input, manifestFile);
         return Map.of("status", "published", "bucket", bucket, "object_path", prefix,
-                "manifest_sha256", identity, "files", entries.size());
+                "manifest_sha256", manifestFile.get("sha256").getAsString(), "files", payloads.size() + 1);
     }
 
-    public Map<String, Object> fetch(String identity, Path output) throws Exception {
-        digest(identity);
+    private boolean existing(String path, JsonObject entry) throws IOException {
+        String key = prefix + path;
+        try {
+            var head = client.headObject(HeadObjectRequest.builder().bucket(bucket).key(key).build());
+            require(head.contentLength() == InputFiles.number(entry, "bytes"), "Existing input file has a different size: " + path);
+        } catch (S3Exception absent) {
+            if (absent.statusCode() == 404) return false;
+            throw absent;
+        }
+        verifyRemote(key, InputFiles.number(entry, "bytes"), entry.get("sha256").getAsString());
+        return true;
+    }
+
+    private void publishFile(Path input, JsonObject entry) throws IOException {
+        String path = name(entry.get("path").getAsString());
+        if (existing(path, entry)) return;
+        long size = InputFiles.number(entry, "bytes");
+        String sha256 = digest(entry.get("sha256").getAsString());
+        upload(InputFiles.resolve(input, path), prefix + path, size, sha256);
+        verifyRemote(prefix + path, size, sha256);
+    }
+
+    public Map<String, Object> fetch(Path output) throws Exception {
         byte[] bytes;
-        try (var stream = client.getObject(GetObjectRequest.builder().bucket(bucket).key(prefix + "manifests/" + identity + ".json").build())) {
+        try (var stream = client.getObject(GetObjectRequest.builder().bucket(bucket).key(prefix + "manifest.json").build())) {
             bytes = stream.readNBytes(MAX_MANIFEST_BYTES + 1);
         }
-        require(bytes.length <= MAX_MANIFEST_BYTES && hash(bytes).equals(identity), "Remote input inventory digest differs");
-        JsonObject inventory;
-        try { inventory = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject(); }
-        catch (RuntimeException malformed) { throw new IOException("Invalid remote input inventory", malformed); }
-        require(inventory.has("kind") && inventory.get("kind").getAsString().equals("sibench_input_files")
-                && inventory.has("status") && inventory.get("status").getAsString().equals("complete"), "Unpublished remote input");
-        var files = inventory.getAsJsonArray("files");
-        require(files != null && !files.isEmpty(), "Missing remote input files");
-        var paths = new java.util.HashSet<String>();
-        var entries = new ArrayList<JsonObject>();
+        require(bytes.length <= MAX_MANIFEST_BYTES, "Remote input manifest exceeds 16 MiB");
+        JsonObject manifest;
+        java.util.TreeMap<String, JsonObject> entries;
         try {
-            for (var item : files) {
-                var entry = item.getAsJsonObject();
-                String path = name(entry.get("path").getAsString());
-                require(paths.add(path), "Duplicate remote input path");
-                digest(entry.get("sha256").getAsString());
-                InputFiles.number(entry, "bytes");
-                entries.add(entry);
-            }
-        } catch (RuntimeException malformed) { throw new IOException("Invalid remote input file", malformed); }
-        require(paths.contains("manifest.json"), "Missing input manifest");
-        for (String path : paths) {
-            Path parent = Path.of(path).getParent();
-            while (parent != null) {
-                require(!paths.contains(parent.toString()), "Overlapping remote input paths");
-                parent = parent.getParent();
-            }
-        }
+            manifest = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject();
+            entries = descriptors(manifest);
+        } catch (RuntimeException malformed) { throw new IOException("Invalid remote input manifest", malformed); }
         output = output.toAbsolutePath().normalize();
         Files.createDirectories(output.getParent());
         Files.createDirectory(output);
         Path staging = Files.createTempDirectory(output, ".fetch-");
-        // Keep the canonical manifest hidden until its payload bindings have also been checked.
-        entries.sort(java.util.Comparator.comparing(e -> e.get("path").getAsString().equals("manifest.json")));
         try {
-            for (var entry : entries) {
-                Path target = staging.resolve(entry.get("path").getAsString());
+            // The downloaded manifest stays private until every bound file passes validation.
+            Files.write(staging.resolve("manifest.json"), bytes, StandardOpenOption.CREATE_NEW);
+            for (var entry : entries.values()) {
+                String path = entry.get("path").getAsString();
+                Path target = staging.resolve(path);
                 Files.createDirectories(target.getParent());
                 var digest = Digests.digest();
-                try (var source = new DigestInputStream(client.getObject(GetObjectRequest.builder().bucket(bucket)
-                        .key(prefix + "objects/" + entry.get("sha256").getAsString()).build()), digest);
+                var response = client.getObject(GetObjectRequest.builder().bucket(bucket).key(prefix + path).build());
+                try (var source = new DigestInputStream(response, digest);
                      var destination = Files.newOutputStream(target, StandardOpenOption.CREATE_NEW)) {
-                    long remaining = entry.get("bytes").getAsLong();
+                    long remaining = entry.has("bytes") ? InputFiles.number(entry, "bytes") : response.response().contentLength();
+                    require(remaining >= 0, "Missing remote input size: " + path);
                     byte[] buffer = new byte[1 << 16];
                     while (remaining > 0) {
                         int count = source.read(buffer, 0, (int) Math.min(buffer.length, remaining));
-                        require(count > 0, "Truncated remote input");
+                        require(count > 0, "Truncated remote input: " + path);
                         destination.write(buffer, 0, count);
                         remaining -= count;
                     }
-                    require(source.read() == -1
-                            && HexFormat.of().formatHex(digest.digest()).equals(entry.get("sha256").getAsString()),
-                            "Remote input content differs: " + entry.get("path").getAsString());
+                    require(source.read() == -1, "Remote input size differs: " + path);
+                    if (entry.has("sha256")) require(HexFormat.of().formatHex(digest.digest()).equals(entry.get("sha256").getAsString()),
+                            "Remote input content differs: " + path);
                 }
             }
-            var bound = payloads(staging, check(staging));
-            var expected = new java.util.HashSet<>(bound.keySet());
-            expected.add("manifest.json");
-            require(expected.equals(paths), "Remote inventory differs from the files its input manifest binds");
-            for (var entry : entries) {
-                var file = bound.get(entry.get("path").getAsString());
-                if (file != null) require(file.get("sha256").equals(entry.get("sha256"))
-                        && InputFiles.number(file, "bytes") == InputFiles.number(entry, "bytes"),
-                        "Remote inventory differs from the content its input manifest binds");
-            }
+            // Trace work units carry a logical digest; other files have physical hashes in the manifest.
+            payloads(staging, check(staging));
             try (var filesToPublish = Files.list(staging)) {
                 for (Path file : filesToPublish.sorted(java.util.Comparator.comparing(
                         path -> path.getFileName().toString().equals("manifest.json"))).toList())
@@ -170,7 +139,7 @@ public final class InputStore implements AutoCloseable {
             catch (IOException cleanup) { failure.addSuppressed(cleanup); }
             throw failure;
         }
-        return Map.of("status", "passed", "manifest_sha256", identity, "directory", output.toString());
+        return Map.of("status", "passed", "manifest_sha256", hash(bytes), "directory", output.toString());
     }
 
     private void verifyRemote(String key, long size, String expected) throws IOException {
@@ -181,13 +150,13 @@ public final class InputStore implements AutoCloseable {
         }
     }
 
-    /** Uploads exactly the hashed bytes, so a content key never holds bytes other than its digest. */
+    /** Uploads the validated bytes; conditional creation also fences concurrent publishers. */
     void upload(Path file, String key, long size, String sha256) throws IOException {
         var digest = Digests.digest();
         try (var input = Files.newInputStream(file)) {
             if (size <= 64L << 20) {
                 byte[] bytes = read(input, digest, size, file, sha256);
-                client.putObject(PutObjectRequest.builder().bucket(bucket).key(key).build(), RequestBody.fromBytes(bytes));
+                client.putObject(PutObjectRequest.builder().bucket(bucket).key(key).ifNoneMatch("*").build(), RequestBody.fromBytes(bytes));
                 return;
             }
             long partBytes = Math.max(64L << 20, (size + 9_999) / 10_000);
@@ -203,7 +172,7 @@ public final class InputStore implements AutoCloseable {
                             .partNumber(number).contentLength((long) part.length).build(), RequestBody.fromBytes(part));
                     completed.add(CompletedPart.builder().partNumber(number).eTag(response.eTag()).build());
                 }
-                client.completeMultipartUpload(CompleteMultipartUploadRequest.builder().bucket(bucket).key(key).uploadId(upload)
+                client.completeMultipartUpload(CompleteMultipartUploadRequest.builder().bucket(bucket).key(key).uploadId(upload).ifNoneMatch("*")
                         .multipartUpload(CompletedMultipartUpload.builder().parts(completed).build()).build());
             } catch (IOException | RuntimeException | Error failure) {
                 try { client.abortMultipartUpload(AbortMultipartUploadRequest.builder().bucket(bucket).key(key).uploadId(upload).build()); }
@@ -236,20 +205,43 @@ public final class InputStore implements AutoCloseable {
         } catch (RuntimeException malformed) { throw new IOException("Invalid input manifest", malformed); }
     }
 
-    /** The local payload files an input manifest binds, excluding the manifest itself. */
-    private static java.util.TreeMap<String, JsonObject> payloads(Path input, JsonObject manifest) throws IOException {
-        var payloads = new java.util.TreeMap<String, JsonObject>();
+    /** File names and bindings come from the artifact manifest, with no transfer inventory. */
+    private static java.util.TreeMap<String, JsonObject> descriptors(JsonObject manifest) throws IOException {
+        var files = new java.util.TreeMap<String, JsonObject>();
         if (manifest.has("output")) {
+            require(manifest.get("output").getAsString().equals("proto"), "Unsupported Trace format");
             for (String stream : java.util.List.of("baseline", "workload")) {
-                ProtoTrace.source(input, manifest, stream);
-                var stored = manifest.getAsJsonObject("proto_files").getAsJsonObject(stream);
-                var descriptor = new JsonObject();
+                var descriptor = manifest.getAsJsonObject("proto_files").getAsJsonObject(stream).deepCopy();
                 descriptor.addProperty("path", stream + ".pb.zst");
-                descriptor.add("bytes", stored.get("bytes"));
-                descriptor.add("sha256", stored.get("sha256"));
-                InputFiles.resolve(input, stream + ".pb.zst");
-                add(payloads, descriptor);
+                add(files, descriptor);
             }
+            digest(manifest.get("work_units_sha256").getAsString());
+            var units = new JsonObject(); units.addProperty("path", WorkUnits.FILE);
+            add(files, units);
+        } else {
+            require(java.util.Set.of("hybench_csv_input", "sysbench_csv_input", "pixels_cdc_input", "pixels_baseline_input")
+                    .contains(manifest.get("kind").getAsString()), "Unsupported input artifact kind");
+            for (var file : CsvInput.files(manifest)) add(files, file);
+            if (manifest.has("cdc_files")) manifest.getAsJsonArray("cdc_files").forEach(e -> add(files, e.getAsJsonObject()));
+        }
+        for (var entry : files.entrySet()) {
+            String path = name(entry.getKey());
+            require(!path.equals("manifest.json"), "Payload cannot replace the input manifest");
+            if (!manifest.has("output") || !path.equals(WorkUnits.FILE)) {
+                InputFiles.number(entry.getValue(), "bytes");
+                digest(entry.getValue().get("sha256").getAsString());
+            }
+            for (Path parent = Path.of(path).getParent(); parent != null; parent = parent.getParent())
+                require(!parent.toString().equals("manifest.json") && !files.containsKey(parent.toString()), "Overlapping input paths");
+        }
+        return files;
+    }
+
+    /** Verify local Trace bindings and resolve the compressed work-unit file's physical identity. */
+    private static java.util.TreeMap<String, JsonObject> payloads(Path input, JsonObject manifest) throws IOException {
+        var files = descriptors(manifest);
+        if (manifest.has("output")) {
+            for (String stream : java.util.List.of("baseline", "workload")) ProtoTrace.source(input, manifest, stream);
             Path units = InputFiles.resolve(input, WorkUnits.FILE);
             var physical = Digests.digest(); var logical = Digests.digest();
             try (var raw = new DigestInputStream(Files.newInputStream(units), physical);
@@ -258,14 +250,11 @@ public final class InputStore implements AutoCloseable {
             }
             require(HexFormat.of().formatHex(logical.digest()).equals(manifest.get("work_units_sha256").getAsString()),
                     "Trace work-unit digest differs");
-            var file = new JsonObject();file.addProperty("path", WorkUnits.FILE);
-            file.addProperty("bytes", Files.size(units));file.addProperty("sha256", HexFormat.of().formatHex(physical.digest()));
-            add(payloads, file);
-            return payloads;
+            var file = files.get(WorkUnits.FILE);
+            file.addProperty("bytes", Files.size(units));
+            file.addProperty("sha256", HexFormat.of().formatHex(physical.digest()));
         }
-        for (var file : CsvInput.files(manifest)) add(payloads, file);
-        if (manifest.has("cdc_files")) manifest.getAsJsonArray("cdc_files").forEach(e -> add(payloads, e.getAsJsonObject()));
-        return payloads;
+        return files;
     }
 
     private static void add(Map<String, JsonObject> files, JsonObject entry) {

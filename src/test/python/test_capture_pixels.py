@@ -107,6 +107,10 @@ class CaptureSupervisorTest(unittest.TestCase):
             # Process-group behavior is exercised separately with real children. These sealed CLI
             # outputs isolate routing and acceptance from subprocess execution and Java validation.
             def stage(name, arguments):
+                if arguments[0] == 'publish-input':
+                    destinations = {'publish-csv': 's3://test/inputs/csv', 'publish-cdc': 's3://test/inputs/cdc',
+                                    'publish-baseline': 's3://test/inputs/baseline', 'publish-trace': 's3://test/trace'}
+                    self.assertEqual(destinations[name], arguments[2])
                 if arguments[0] == 'check-cdc-input' and supervisor.benchmark == 'sysbench':
                     self.assertEqual(['check-cdc-input', supervisor.cdc, '1'], arguments)
                 if arguments[0] == 'recover-cdc':

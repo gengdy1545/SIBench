@@ -22,13 +22,20 @@ public class InputStoreTest {
     private java.util.function.Consumer<String> beforeHead = key -> {};
     private java.util.function.Consumer<String> afterGet = key -> {};
     private int uploads;
+    private final java.util.List<String> uploadedKeys = new java.util.ArrayList<>();
+    private java.util.function.Consumer<String> beforePut = key -> {};
+    private java.util.function.Consumer<String> afterPut = key -> {};
 
-    @Test public void traceRoundTripPreservesEveryByteAndRejectsIncompleteSources() throws Exception {
+    @Test public void traceRoundTripUsesOriginalNamesAndPublishesManifestLast() throws Exception {
         Path trace = InputFixtures.emptyTrace(temporary.getRoot().toPath().resolve("trace"));
         try (var store = store()) {
             var receipt = store.publish(trace);
+            assertEquals(org.sibench.config.Digests.sha256(trace.resolve("manifest.json")), receipt.get("manifest_sha256"));
+            assertEquals(java.util.Set.of("inputs/baseline.pb.zst", "inputs/workload.pb.zst",
+                    "inputs/work-units.jsonl.zst", "inputs/manifest.json"), objects.keySet());
+            assertEquals("inputs/manifest.json", uploadedKeys.get(uploadedKeys.size() - 1));
             Path restored = temporary.getRoot().toPath().resolve("restored-trace");
-            store.fetch(receipt.get("manifest_sha256").toString(), restored);
+            store.fetch(restored);
             try (var files = Files.list(trace)) {
                 for (Path file : files.toList()) assertArrayEquals(Files.readAllBytes(file), Files.readAllBytes(restored.resolve(file.getFileName())));
             }
@@ -37,17 +44,12 @@ public class InputStoreTest {
         }
     }
 
-    @Test public void tracePublicationDetectsSameSizeRemoteCorruptionBeforePublishingInventory() throws Exception {
+    @Test public void remoteCorruptionPreventsManifestPublication() throws Exception {
         Path trace = InputFixtures.emptyTrace(temporary.getRoot().toPath().resolve("trace"));
-        beforeHead = key -> {
-            if (objects.containsKey(key)) {
-                byte[] corrupted = objects.get(key).clone(); corrupted[0] ^= 1; objects.put(key, corrupted);
-            }
-        };
+        afterPut = key -> { if (key.endsWith("workload.pb.zst")) objects.get(key)[0] ^= 1; };
         try (var store = store()) {
-            // Empty baseline/workload payloads share a digest; the second reference sees corrupt bytes.
             assertTrue(assertThrows(java.io.IOException.class, () -> store.publish(trace)).getMessage().contains("Remote readback"));
-            assertTrue(objects.keySet().stream().noneMatch(key -> key.startsWith("inputs/manifests/")));
+            assertFalse(objects.containsKey("inputs/manifest.json"));
         }
     }
 
@@ -62,33 +64,33 @@ public class InputStoreTest {
         }
     }
 
-    @Test public void traceInventoryCannotSubstitutePayloadBytesOrSizes() throws Exception {
+    @Test public void traceManifestCannotSubstitutePayloadHashesOrSizes() throws Exception {
         Path trace = InputFixtures.emptyTrace(temporary.getRoot().toPath().resolve("trace"));
         try (var store = store()) {
-            var receipt = store.publish(trace);
+            store.publish(trace);
             for (boolean resize : new boolean[] {false, true}) {
-                var inventory = com.google.gson.JsonParser.parseString(new String(objects.get("inputs/manifests/"
-                        + receipt.get("manifest_sha256") + ".json"), java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject();
                 var manifest = com.google.gson.JsonParser.parseString(Files.readString(trace.resolve("manifest.json"))).getAsJsonObject();
                 var payload = manifest.getAsJsonObject("proto_files").getAsJsonObject("workload");
                 if (resize) payload.addProperty("bytes", payload.get("bytes").getAsLong() + 1);
                 else payload.addProperty("sha256", "0".repeat(64));
-                byte[] changed = manifest.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                String sha = java.util.HexFormat.of().formatHex(org.sibench.config.Digests.digest().digest(changed));
-                objects.put("inputs/objects/" + sha, changed);
-                for (var item : inventory.getAsJsonArray("files")) {
-                    var entry = item.getAsJsonObject();
-                    if (!entry.get("path").getAsString().equals("manifest.json")) continue;
-                    entry.addProperty("sha256", sha); entry.addProperty("bytes", changed.length);
-                }
-                byte[] bytes = inventory.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                String identity = java.util.HexFormat.of().formatHex(org.sibench.config.Digests.digest().digest(bytes));
-                objects.put("inputs/manifests/" + identity + ".json", bytes);
+                remoteManifest(manifest);
                 Path output = temporary.getRoot().toPath().resolve("substituted-" + resize);
-                assertTrue(assertThrows(java.io.IOException.class, () -> store.fetch(identity, output))
-                        .getMessage().contains("binds"));
+                assertThrows(java.io.IOException.class, () -> store.fetch(output));
                 assertFalse(Files.exists(output.resolve("manifest.json")));
             }
+        }
+    }
+
+    @Test public void fetchRejectsChangedLogicalWorkUnits() throws Exception {
+        Path trace = InputFixtures.emptyTrace(temporary.getRoot().toPath().resolve("trace"));
+        try (var store = store()) {
+            store.publish(trace);
+            var bytes = new java.io.ByteArrayOutputStream();
+            try (var compressed = new com.github.luben.zstd.ZstdOutputStream(bytes)) { compressed.write(1); }
+            objects.put("inputs/" + WorkUnits.FILE, bytes.toByteArray());
+            Path output = temporary.getRoot().toPath().resolve("bad-units");
+            assertTrue(assertThrows(java.io.IOException.class, () -> store.fetch(output)).getMessage().contains("work-unit digest"));
+            assertFalse(Files.exists(output.resolve("manifest.json")));
         }
     }
 
@@ -96,15 +98,15 @@ public class InputStoreTest {
         Path trace = InputFixtures.emptyTrace(temporary.getRoot().toPath().resolve("trace"));
         Path output = temporary.getRoot().toPath().resolve("download");
         try (var store = store()) {
-            var receipt = store.publish(trace);
+            store.publish(trace);
             afterGet = key -> assertFalse("Download exposed its manifest during validation", Files.exists(output.resolve("manifest.json")));
-            store.fetch(receipt.get("manifest_sha256").toString(), output);
+            store.fetch(output);
             assertTrue(Files.isRegularFile(output.resolve("manifest.json")));
             try (var files = Files.list(output)) { assertEquals(4, files.count()); }
         }
     }
 
-    @Test public void publishesContentOnceAndRestoresAVerifiedIndependentInput() throws Exception {
+    @Test public void identicalPublicationIsIdempotentAndRestoresOnlyBoundFiles() throws Exception {
         var input = InputFixtures.csv(temporary.newFolder("source").toPath());
         Files.writeString(input.output().resolve("private-settings.properties"), "secret=local-only");
         String original = CsvInput.open(input.output()).sha256();
@@ -112,13 +114,14 @@ public class InputStoreTest {
             var receipt = store.publish(input.output());
             int firstUploads = uploads;
             assertEquals(receipt, store.publish(input.output()));
-            assertEquals(firstUploads + 1, uploads);
+            assertEquals(firstUploads, uploads);
+            objects.put("inputs/unbound.txt", new byte[] {1});
             Path destination = temporary.getRoot().toPath().resolve("download");
-            String identity = receipt.get("manifest_sha256").toString();
-            store.fetch(identity, destination);
+            store.fetch(destination);
             assertFalse(Files.exists(destination.resolve("private-settings.properties")));
+            assertFalse(Files.exists(destination.resolve("unbound.txt")));
             assertEquals(original, CsvInput.open(destination).sha256());
-            assertThrows(java.nio.file.FileAlreadyExistsException.class, () -> store.fetch(identity, destination));
+            assertThrows(java.nio.file.FileAlreadyExistsException.class, () -> store.fetch(destination));
             assertEquals(original, CsvInput.open(destination).sha256());
         }
     }
@@ -127,10 +130,9 @@ public class InputStoreTest {
         Path input = InputFixtures.pixelsBaseline(temporary.newFolder("csv").toPath(), temporary.newFolder("baseline").toPath());
         var original = PixelsBaseline.open(input);
         try (var store = store()) {
-            var receipt = store.publish(input);
-            assertEquals(3, receipt.get("files"));
+            assertEquals(3, store.publish(input).get("files"));
             Path output = temporary.getRoot().toPath().resolve("cache");
-            store.fetch(receipt.get("manifest_sha256").toString(), output);
+            store.fetch(output);
             assertEquals(original.sha256(), PixelsBaseline.open(output).sha256());
             assertEquals(original.manifest().get("inventory"), PixelsBaseline.open(output).manifest().get("inventory"));
         }
@@ -139,65 +141,69 @@ public class InputStoreTest {
     @Test public void corruptRemoteObjectsCannotPublishALocalManifest() throws Exception {
         var input = InputFixtures.csv(temporary.newFolder("source").toPath());
         try (var store = store()) {
-            var receipt = store.publish(input.output());
+            store.publish(input.output());
             var manifest = CsvInput.open(input.output()).manifest();
-            String sha = manifest.getAsJsonObject("baseline_files").getAsJsonObject("customer.csv").get("sha256").getAsString();
-            objects.put("inputs/objects/" + sha, "bad".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            String path = manifest.getAsJsonObject("baseline_files").getAsJsonObject("customer.csv").get("path").getAsString();
+            objects.put("inputs/" + path, "bad".getBytes(java.nio.charset.StandardCharsets.UTF_8));
             Path destination = temporary.getRoot().toPath().resolve("failed");
-            assertThrows(java.io.IOException.class, () -> store.fetch(receipt.get("manifest_sha256").toString(), destination));
+            assertThrows(java.io.IOException.class, () -> store.fetch(destination));
             assertFalse(Files.exists(destination.resolve("manifest.json")));
         }
     }
 
-    @Test public void inventoryFilesOutsideTheInputManifestAreRejected() throws Exception {
-        var input = InputFixtures.csv(temporary.newFolder("source").toPath());
-        try (var store = store()) {
-            var receipt = store.publish(input.output());
-            var inventory = com.google.gson.JsonParser.parseString(new String(objects.get("inputs/manifests/"
-                    + receipt.get("manifest_sha256") + ".json"), java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject();
-            var extra = inventory.getAsJsonArray("files").get(0).getAsJsonObject().deepCopy();
-            extra.addProperty("path", "unbound/extra.bin");
-            inventory.getAsJsonArray("files").add(extra);
-            byte[] bytes = inventory.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            String identity = java.util.HexFormat.of().formatHex(org.sibench.config.Digests.digest().digest(bytes));
-            objects.put("inputs/manifests/" + identity + ".json", bytes);
-            Path destination = temporary.getRoot().toPath().resolve("unbound");
-            assertTrue(assertThrows(java.io.IOException.class, () -> store.fetch(identity, destination))
-                    .getMessage().contains("binds"));
-            assertFalse(Files.exists(destination.resolve("manifest.json")));
-        }
+    @Test public void conflictingPublishedManifestIsNeverOverwritten() throws Exception {
+        Path trace = InputFixtures.emptyTrace(temporary.getRoot().toPath().resolve("trace"));
+        byte[] old = "previous evidence".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        objects.put("inputs/manifest.json", old);
+        try (var store = store()) { assertThrows(java.io.IOException.class, () -> store.publish(trace)); }
+        assertEquals(0, uploads);
+        assertArrayEquals(old, objects.get("inputs/manifest.json"));
     }
 
-    @Test public void traversalIsRejectedBeforeCreatingAnyOutput() throws Exception {
-        var entry = new com.google.gson.JsonObject();
-        entry.addProperty("path", "../outside");entry.addProperty("bytes", 0);entry.addProperty("sha256", "0".repeat(64));
-        var files = new com.google.gson.JsonArray();files.add(entry);
-        var document = new com.google.gson.JsonObject();
-        document.addProperty("kind", "sibench_input_files");document.addProperty("status", "complete");document.add("files", files);
-        byte[] bytes = document.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        String identity = java.util.HexFormat.of().formatHex(org.sibench.config.Digests.digest().digest(bytes));
-        objects.put("inputs/manifests/" + identity + ".json", bytes);
-        Path output = temporary.getRoot().toPath().resolve("output");
-        try (var store = store()) { assertThrows(java.io.IOException.class, () -> store.fetch(identity, output)); }
-        assertFalse(Files.exists(output));
+    @Test public void conflictingPartialPayloadIsNeverOverwritten() throws Exception {
+        Path trace = InputFixtures.emptyTrace(temporary.getRoot().toPath().resolve("trace"));
+        byte[] old = Files.readAllBytes(trace.resolve("baseline.pb.zst")); old[0] ^= 1;
+        objects.put("inputs/baseline.pb.zst", old);
+        try (var store = store()) { assertThrows(java.io.IOException.class, () -> store.publish(trace)); }
+        assertArrayEquals(old, objects.get("inputs/baseline.pb.zst"));
+        assertFalse(objects.containsKey("inputs/manifest.json"));
+    }
+
+    @Test public void concurrentCreationCannotOverwriteAnotherPublisher() throws Exception {
+        Path trace = InputFixtures.emptyTrace(temporary.getRoot().toPath().resolve("trace"));
+        byte[] competing = {4, 2};
+        beforePut = key -> { if (key.endsWith("baseline.pb.zst")) objects.put(key, competing); };
+        try (var store = store()) { assertEquals(412, assertThrows(S3Exception.class, () -> store.publish(trace)).statusCode()); }
+        assertArrayEquals(competing, objects.get("inputs/baseline.pb.zst"));
+        assertFalse(objects.containsKey("inputs/manifest.json"));
+    }
+
+    @Test public void malformedPathsAndSizesFailBeforeCreatingAnyOutput() throws Exception {
+        for (String mode : new String[] {"traversal", "reserved", "overlap", "size", "duplicate"}) {
+            var document = new com.google.gson.JsonObject(); document.addProperty("kind", "pixels_cdc_input");
+            var file = new com.google.gson.JsonObject(); file.addProperty("path", "data");
+            file.addProperty("bytes", 0); file.addProperty("sha256", "0".repeat(64));
+            switch (mode) {
+                case "traversal" -> file.addProperty("path", "../outside");
+                case "reserved" -> file.addProperty("path", "manifest.json");
+                case "size" -> file.addProperty("bytes", "0");
+                default -> { }
+            }
+            document.add("schema", file);
+            if (mode.equals("overlap") || mode.equals("duplicate")) {
+                var second = file.deepCopy(); second.addProperty("path", mode.equals("overlap") ? "data/child" : "data");
+                second.addProperty("sha256", "1".repeat(64)); document.add("source_ddl", second);
+            }
+            remoteManifest(document);
+            Path output = temporary.getRoot().toPath().resolve("output-" + mode);
+            try (var store = store()) { assertThrows(java.io.IOException.class, () -> store.fetch(output)); }
+            assertFalse(Files.exists(output));
+        }
         assertFalse(Files.exists(temporary.getRoot().toPath().resolve("outside")));
     }
 
-    @Test public void nonnumericSizesAreRejectedBeforeCreatingOutput() throws Exception {
-        var entry = new com.google.gson.JsonObject();
-        entry.addProperty("path", "manifest.json");
-        entry.addProperty("bytes", "0");
-        entry.addProperty("sha256", "0".repeat(64));
-        var files = new com.google.gson.JsonArray(); files.add(entry);
-        var document = new com.google.gson.JsonObject();
-        document.addProperty("kind", "sibench_input_files"); document.addProperty("status", "complete");
-        document.add("files", files);
-        byte[] bytes = document.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        String identity = java.util.HexFormat.of().formatHex(org.sibench.config.Digests.digest().digest(bytes));
-        objects.put("inputs/manifests/" + identity + ".json", bytes);
-        Path output = temporary.getRoot().toPath().resolve("output");
-        try (var store = store()) { assertThrows(java.io.IOException.class, () -> store.fetch(identity, output)); }
-        assertFalse(Files.exists(output));
+    private void remoteManifest(com.google.gson.JsonObject document) {
+        objects.put("inputs/manifest.json", document.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
     @Test public void multipartStreamsExactRangesAndAbortsOnFailure() throws Exception {
@@ -225,6 +231,7 @@ public class InputStoreTest {
                             yield UploadPartResponse.builder().eTag("part-" + request.partNumber()).build();
                         }
                         case "completeMultipartUpload" -> {
+                            assertEquals("*", ((CompleteMultipartUploadRequest) args[0]).ifNoneMatch());
                             var parts = ((CompleteMultipartUploadRequest) args[0]).multipartUpload().parts();
                             assertEquals(java.util.List.of(1, 2), parts.stream().map(CompletedPart::partNumber).toList());
                             events.add("complete");yield CompleteMultipartUploadResponse.builder().build();
@@ -235,7 +242,7 @@ public class InputStoreTest {
             try (var store = new InputStore(client, "test", "inputs/")) {
                 switch (mode) {
                     case "fail" -> assertThrows(S3Exception.class, () -> store.upload(file, "inputs/object", size, sha256));
-                    // Bytes differing from the content key never complete an object under that key.
+                    // Bytes differing from the validated digest never complete an object.
                     case "changed" -> assertThrows(java.io.IOException.class, () -> store.upload(file, "inputs/object", size, "0".repeat(64)));
                     default -> store.upload(file, "inputs/object", size, sha256);
                 }
@@ -252,7 +259,7 @@ public class InputStoreTest {
         var input = InputFixtures.csv(temporary.newFolder("source").toPath());
         var file = CsvInput.open(input.output()).manifest().getAsJsonObject("baseline_files").getAsJsonObject("customer.csv");
         Path csv = input.output().resolve(file.get("path").getAsString());
-        String key = "inputs/objects/" + file.get("sha256").getAsString();
+        String key = "inputs/" + file.get("path").getAsString();
         // The payload changes, keeping its size, between validation and its upload.
         beforeHead = head -> {
             if (!head.equals(key)) return;
@@ -263,7 +270,7 @@ public class InputStoreTest {
             } catch (java.io.IOException error) { throw new java.io.UncheckedIOException(error); }
         };
         try (var store = store()) { assertThrows(java.io.IOException.class, () -> store.publish(input.output())); }
-        assertFalse("A content key must never hold other bytes", objects.containsKey(key));
+        assertFalse("Changed source bytes must never be uploaded", objects.containsKey(key));
     }
 
     private InputStore store() throws Exception {
@@ -277,10 +284,16 @@ public class InputStoreTest {
                         yield HeadObjectResponse.builder().contentLength((long) data.length).build();
                     }
                     case "putObject" -> {
+                        var request = (PutObjectRequest) args[0];
+                        assertEquals("*", request.ifNoneMatch());
+                        beforePut.accept(request.key());
+                        if (objects.containsKey(request.key())) throw S3Exception.builder().statusCode(412).message("already exists").build();
                         try (var stream = ((RequestBody) args[1]).contentStreamProvider().newStream()) {
                             objects.put(((PutObjectRequest) args[0]).key(), stream.readAllBytes());
                         }
                         uploads++;
+                        uploadedKeys.add(request.key());
+                        afterPut.accept(request.key());
                         yield PutObjectResponse.builder().eTag("test").build();
                     }
                     case "getObject" -> {

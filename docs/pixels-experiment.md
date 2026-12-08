@@ -161,7 +161,7 @@ This pipeline does not run an Index Service benchmark.
 | `controller_heap`, `cpu_affinity_count` | Controller JVM heap, such as `1g`, and number of CPUs selected from the supervisor's allowed affinity. |
 | `minimum_free_disk_bytes`, `maximum_process_rss_bytes` | Required local disk reserve and total owned-process RSS limit. |
 | `space_guards`, `maximum_input_bytes`, `poll_seconds` | Optional per-filesystem reserves (`absolute_path: bytes`), CDC directory byte limit, and polling interval (default 10 seconds). Input size is sampled at most once per minute. |
-| `cos_uri`, `cos_trace` | Object-store destinations for the CSV/CDC/baseline artifacts and Trace. Credentials come from the runtime's named environment variables. |
+| `cos_uri`, `cos_trace` | `cos_uri` is the parent of separate `csv/`, `cdc/` and `baseline/` artifact directories, each with its own `manifest.json`. `cos_trace` holds the four Trace files directly. Credentials come from the runtime's named environment variables. |
 
 The supervisor has no overall or per-stage wall-clock deadline, including CSV export, validation
 and publication. Disk reserve, input size, process RSS, source failures and

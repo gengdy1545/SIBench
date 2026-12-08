@@ -285,7 +285,7 @@ class Supervisor:
                     self.execute('check-csv', ['check-csv-input', self.csv])
                 else:
                     self.execute('csv', ['prepare-csv', self.config, self.csv])
-                self.publication('publish-csv', self.csv, self.budget['cos_uri'])
+                self.publication('publish-csv', self.csv, self.budget['cos_uri'].rstrip('/') + '/csv')
                 self.execute('cdc', ['prepare-cdc', self.config, self.csv])
             else:
                 self.execute('cdc', ['prepare-cdc', self.config])
@@ -314,11 +314,11 @@ class Supervisor:
             if self.reuse_baseline:
                 self.execute('check-baseline', ['check-pixels-baseline', self.baseline])
             if self.benchmark != 'hybench' or self.reuse_cdc:
-                self.publication('publish-csv', self.csv, self.budget['cos_uri'])
+                self.publication('publish-csv', self.csv, self.budget['cos_uri'].rstrip('/') + '/csv')
             if not self.reuse_baseline:
                 self.execute('baseline', ['prepare-pixels-baseline', self.config, self.csv, self.baseline])
             self.wait('publish-csv')
-            self.publication('publish-cdc', self.cdc, self.budget['cos_uri'])
+            self.publication('publish-cdc', self.cdc, self.budget['cos_uri'].rstrip('/') + '/cdc')
             self.execute('trace', ['pixels-experiment', self.config, self.cdc, self.baseline, self.experiment])
             self.execute('check-replay', ['check-replay', self.config, self.budget['selection']])
             checked = json.loads((self.directory / 'stages/check-replay/stdout.json').read_text())
@@ -350,7 +350,7 @@ class Supervisor:
                   scope=scope + '; replay-input validated, no Index Service performance test'))
             self.wait('publish-cdc')
             self.current_phase = 'publish-baseline'
-            self.publication('publish-baseline', self.baseline, self.budget['cos_uri'])
+            self.publication('publish-baseline', self.baseline, self.budget['cos_uri'].rstrip('/') + '/baseline')
             self.wait('publish-baseline')
             self.current_phase = 'publish-trace'
             self.publication('publish-trace', self.trace, self.budget['cos_trace'])

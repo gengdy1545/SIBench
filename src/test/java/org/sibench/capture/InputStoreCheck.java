@@ -23,7 +23,7 @@ public class InputStoreCheck {
         try (var store = new InputStore(settings)) {
             var receipt = store.publish(input.output());
             Path restored = work.resolve("restored");
-            store.fetch(receipt.get("manifest_sha256").toString(), restored);
+            store.fetch(restored);
             assertEquals(original.sha256(), CsvInput.open(restored).sha256());
             assertEquals(original.sha256(), CsvInput.open(input.output()).sha256());
             Files.writeString(work.resolve("acceptance.json"), new com.google.gson.GsonBuilder().setPrettyPrinting().create().toJson(

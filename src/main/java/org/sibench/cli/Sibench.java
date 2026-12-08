@@ -33,7 +33,7 @@ public final class Sibench {
         out.println("       java -jar build/sibench/sibench.jar prepare-csv [--root PATH] CONFIG OUTPUT_DIRECTORY");
         out.println("       java -jar build/sibench/sibench.jar check-csv-input INPUT_DIRECTORY");
         out.println("       java -jar build/sibench/sibench.jar publish-input CONFIG OBJECT_URI INPUT_DIRECTORY");
-        out.println("       java -jar build/sibench/sibench.jar fetch-input CONFIG OBJECT_URI MANIFEST_SHA256 OUTPUT_DIRECTORY");
+        out.println("       java -jar build/sibench/sibench.jar fetch-input CONFIG OBJECT_URI OUTPUT_DIRECTORY");
         out.println("       java -jar build/sibench/sibench.jar prepare-cdc [--root PATH] CONFIG [CSV_INPUT_DIRECTORY]");
         out.println("       java -jar build/sibench/sibench.jar recover-cdc CONFIG PREVIOUS_WORKING_DIRECTORY PREVIOUS_INPUT_DIRECTORY");
         out.println("       java -jar build/sibench/sibench.jar check-cdc-input INPUT_DIRECTORY [SYSBENCH_SOURCE_EVENTS]");
@@ -137,13 +137,13 @@ public final class Sibench {
             }
             if (args[0].equals("publish-input") || args[0].equals("fetch-input")) {
                 boolean publish = args[0].equals("publish-input");
-                if (profiles.size() != (publish ? 3 : 4)) throw new IllegalArgumentException(
+                if (profiles.size() != 3) throw new IllegalArgumentException(
                         publish ? "publish-input requires CONFIG OBJECT_URI INPUT_DIRECTORY"
-                                : "fetch-input requires CONFIG OBJECT_URI MANIFEST_SHA256 OUTPUT_DIRECTORY");
+                                : "fetch-input requires CONFIG OBJECT_URI OUTPUT_DIRECTORY");
                 var settings = org.sibench.config.ObjectStore.of(root.resolve(profiles.get(0)), profiles.get(1));
                 try (var store = new org.sibench.capture.InputStore(settings)) {
                     var result = publish ? store.publish(root.resolve(profiles.get(2)))
-                            : store.fetch(profiles.get(2), root.resolve(profiles.get(3)));
+                            : store.fetch(root.resolve(profiles.get(2)));
                     out.println(new GsonBuilder().setPrettyPrinting().create().toJson(result));
                 }
                 return 0;

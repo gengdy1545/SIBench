@@ -91,7 +91,7 @@ public class CdcPreparationCheck {
             var storeConfig = root.resolve(System.getProperty("sibench.storage.config"));
             try (var store = new InputStore(org.sibench.config.ObjectStore.of(storeConfig, System.getProperty("sibench.storage.uri")))) {
                 var published = store.publish(work.resolve("baseline"));
-                store.fetch(published.get("manifest_sha256").toString(), work.resolve("baseline-cache"));
+                store.fetch(work.resolve("baseline-cache"));
                 assertEquals(baseline.sha256(), PixelsBaseline.open(work.resolve("baseline-cache")).sha256());
                 Files.writeString(work.resolve("baseline-publication.json"), new com.google.gson.GsonBuilder().setPrettyPrinting().create().toJson(published));
             }

@@ -122,20 +122,26 @@ Trace, CSV, CDC and Pixels baseline artifacts share these commands:
 java -jar build/sibench/sibench.jar publish-input config/sibench.yaml \
   s3://YOUR-BUCKET/sibench/inputs/sysbench-no-selects results/traces/sysbench-no-selects
 java -jar build/sibench/sibench.jar fetch-input config/sibench.yaml \
-  s3://YOUR-BUCKET/sibench/inputs/sysbench-no-selects INVENTORY_SHA256 results/traces/sysbench-no-selects
+  s3://YOUR-BUCKET/sibench/inputs/sysbench-no-selects results/traces/sysbench-no-selects
 java -jar build/sibench/sibench.jar check-replay config/sibench.yaml sysbench-no-selects
 ```
 
-Use a fresh destination on the receiving host. `INVENTORY_SHA256` is the returned `manifest_sha256`,
-not the inner artifact manifest's digest. Content objects live under `PREFIX/objects/<sha256>`; the
-inventory is published last at `PREFIX/manifests/<sha256>.json`. Fetch verifies inventories, hashes
-and semantic checks before writing the local manifest. Failures retain partial files without it.
+Files retain their original relative paths under the destination prefix. A Trace contains
+`baseline.pb.zst`, `workload.pb.zst`, `work-units.jsonl.zst` and `manifest.json` directly in that prefix.
+The artifact's own `manifest.json` is published last; the returned `manifest_sha256` identifies
+that file. Each prefix holds one artifact. Identical files can be reused after verification;
+different existing content is rejected, and conditional writes prevent concurrent replacement.
+The storage service must support `If-None-Match` on PUT and multipart completion.
+
+Use a fresh local destination for fetch. It reads `PREFIX/manifest.json` and downloads only the
+files that manifest binds, preserving their relative paths. Hashes and artifact semantics are
+checked before exposing the local manifest. Failures retain partial files without it.
 Pixels columnar objects remain at the COS paths bound by their baseline manifest; keep that prefix
 with the manifest.
 
-Automatic Trace upload also verifies payload and inventory readbacks and records
+Publication verifies file and manifest readbacks. Automatic Trace upload records
 `trace-publication.json`. Upload failure fails the command but keeps the local Trace usable.
-Publication needs immutable keys under trusted producers, not a shared current pointer. A PUT ACK
+Use a new prefix for each new artifact and retain published files under trusted producers. A PUT ACK
 does not establish remote durability or visibility. Transfers never delete remote content. Files
 over 64 MiB use multipart upload, aborted on failure; API calls allow ten minutes total and three
 minutes per attempt. Whole-input duration depends on size and count.
