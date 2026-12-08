@@ -17,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.sibench.config.PixelsConfig;
 
 /** One patched pixels-sink JVM for CDC file capture or file application, with its authenticated report connection. */
 final class PixelsSink {
@@ -39,10 +40,18 @@ final class PixelsSink {
         Process process = null;
         try (var listener = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             listener.setSoTimeout(30_000);
-            var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin/java").toString(),
-                    "-Xmx" + string(object(settings, "memory"), "sink_heap"), "-Dlog4j2.configurationFile=" + logging,
-                    "-Dsibench.report.endpoint=127.0.0.1:" + listener.getLocalPort(), "-Dsibench.report.token=" + token));
-            command.addAll(options);
+            var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin/java").toString()));
+            var nativeOptions = PixelsConfig.jvmOptions(object(settings, "jvm").get("sink"));
+            command.addAll(nativeOptions);
+            if (nativeOptions.stream().noneMatch(option -> option.startsWith("-Dlog4j2.configurationFile=")))
+                command.add("-Dlog4j2.configurationFile=" + logging);
+            for (String option : options) {
+                String key = option.split("=", 2)[0];
+                for (String supplied : nativeOptions) if (supplied.split("=", 2)[0].equals(key) && !supplied.equals(option))
+                    throw new IllegalArgumentException("JVM option conflicts with experiment: " + key);
+                if (!nativeOptions.contains(option)) command.add(option);
+            }
+            command.addAll(List.of("-Dsibench.report.endpoint=127.0.0.1:" + listener.getLocalPort(), "-Dsibench.report.token=" + token));
             command.addAll(List.of("-cp", build.resolve("jars/sibench-pixels.jar") + ":" + build.resolve("jars/pixels-sink.jar"),
                     main, config.toString()));
             command.addAll(List.of(arguments));
@@ -70,7 +79,12 @@ final class PixelsSink {
 
     /** Sink writer settings; only file capture, given its source port, also gets the Debezium PostgreSQL source. */
     static String properties(Map<String, Object> overrides, Path root, Integer sourcePort) {
-        var generated = new LinkedHashMap<String, String>();
+        return properties(overrides, root, sourcePort, Map.of());
+    }
+
+    static String properties(Map<String, Object> overrides, Path root, Integer sourcePort, Map<String, String> experiment) {
+        var generated = new LinkedHashMap<String, String>(experiment);
+        generated.putIfAbsent("sink.monitor.freshness.level", "none");
         generated.put("sink.mode", sourcePort == null ? "retina" : "proto");
         generated.put("sink.retina.mode", "stream");
         generated.put("sink.trans.mode", "batch");
@@ -87,7 +101,7 @@ final class PixelsSink {
             generated.put("debezium.provide.transaction.metadata", "true");
             generated.put("debezium.offset.storage", "org.apache.kafka.connect.storage.FileOffsetBackingStore");
             generated.put("debezium.offset.storage.file.filename", root.resolve("offsets.dat").toString());
-            generated.put("debezium.offset.flush.interval.ms", "60000");
+            if (!overrides.containsKey("debezium.offset.flush.interval.ms")) generated.put("debezium.offset.flush.interval.ms", "60000");
             generated.put("debezium.schema.history.internal", "io.debezium.storage.file.history.FileSchemaHistory");
             generated.put("debezium.schema.history.internal.file.filename", root.resolve("schema-history.dat").toString());
             generated.put("debezium.database.hostname", "127.0.0.1");
@@ -107,9 +121,18 @@ final class PixelsSink {
             generated.put("debezium.key.converter", "org.apache.kafka.connect.json.JsonConverter");
             generated.put("debezium.value.converter", "org.apache.kafka.connect.json.JsonConverter");
         }
-        var text = new StringBuilder("# Generated for one SIBench run; overrides come from the engine configuration.\n");
-        overrides.forEach((key, value) -> text.append(key).append('=').append(value).append('\n'));
-        generated.forEach((key, value) -> text.append(key).append('=').append(value).append('\n'));
+        var effective = new LinkedHashMap<String, String>();
+        overrides.forEach((key, value) -> effective.put(key, value.toString()));
+        for (var entry : generated.entrySet()) {
+            String previous = effective.putIfAbsent(entry.getKey(), entry.getValue());
+            require(previous == null || previous.equals(entry.getValue()), "Sink property conflicts with capture: " + entry.getKey());
+        }
+        return render(effective);
+    }
+
+    static String render(Map<String, String> properties) {
+        var text = new StringBuilder("# Effective pixels-sink configuration for one run.\n");
+        properties.forEach((key, value) -> text.append(key).append('=').append(PixelsConfig.propertyValue(value)).append('\n'));
         return text.toString();
     }
 }

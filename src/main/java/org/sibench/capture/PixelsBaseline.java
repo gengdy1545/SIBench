@@ -10,7 +10,7 @@ import java.util.*;
 import org.sibench.config.*;
 import org.sibench.schema.SourceSchema;
 
-/** A sealed COS columnar baseline, independent of PostgreSQL capture and mutable service state. */
+/** A sealed columnar baseline, independent of PostgreSQL capture and mutable service state. */
 public final class PixelsBaseline {
     private PixelsBaseline() {}
     record Verified(Path directory, JsonObject manifest, String sha256) {}
@@ -73,6 +73,7 @@ public final class PixelsBaseline {
         var source = CsvInput.source(csv.directory(), document);
         Files.createDirectories(output.getParent()); Files.createDirectory(output);
         json(output.resolve("effective-config.json"), runtime);
+        json(output.resolve("pixels-engine.json"), settings);
         json(output.resolve("engine-build.json"), identity);
         long started = System.nanoTime();
         var timings = new LinkedHashMap<String, Double>();
@@ -80,14 +81,14 @@ public final class PixelsBaseline {
             var expected = rows(document);
             Path prepared = output.resolve("load");
             var paths = tablePaths(csv);
-            String spec = convert(csv, source, prepared, positive(object(settings, "load"), "rows_per_file"));
+            String spec = convert(csv, source, prepared, positive(object(settings, "load"), "row_num"));
             timings.put("conversion_seconds", (System.nanoTime() - started) / 1e9);
             String deployment = string(settings, "pixels_host");
             try (var host = deployment.equals("local") ? PixelsHost.local(build, output.resolve("pixels"), new Gson().toJsonTree(identity).getAsJsonObject())
                     : PixelsHost.Client.connect(deployment, PixelsExperiment.hostToken(), new Gson().toJsonTree(identity).getAsJsonObject())) {
                 var pixels = host.call(Map.of("op", "start", "run", deployment.equals("local") ? "pixels" : "baseline-" + UUID.randomUUID(),
-                        "overlay", object(settings, "properties"), "memory", object(settings, "memory"), "trace", false,
-                        "data_storage", object(settings, "data_storage"), "retain_data", true), timeout);
+                        "overlay", object(settings, "properties"), "jvm", object(settings, "jvm"), "trace", false,
+                        "data_storage", string(settings, "data_storage"), "retain_data", true), timeout);
                 json(output.resolve("pixels-host.json"), Map.of("deployment", deployment, "directory", pixels.get("directory"),
                         "data_uri", pixels.get("data_uri"), "build", host.identity()));
                 host.call(Map.of("op", "create", "schema", "postgres", "table", "baseline", "spec", targetSchema(spec)), timeout);
@@ -102,7 +103,7 @@ public final class PixelsBaseline {
                 timings.put("upload_seconds", (System.nanoTime() - uploadStarted) / 1e9);
                 long loadStarted = System.nanoTime();
                 var loaded = host.call(Map.of("op", "load", "schema", "postgres", "tables", List.copyOf(expected.keySet()),
-                        "rows_per_file", positive(object(settings, "load"), "rows_per_file"), "threads", positive(object(settings, "load"), "threads")), timeout);
+                        "options", object(settings, "load")), timeout);
                 timings.put("load_seconds", (System.nanoTime() - loadStarted) / 1e9);
                 var actual = new LinkedHashMap<String, Long>();
                 loaded.getAsJsonObject("rows").entrySet().forEach(e -> actual.put(e.getKey(), e.getValue().getAsLong()));
@@ -122,9 +123,7 @@ public final class PixelsBaseline {
                 manifest.add("baseline_rows", document.get("baseline_rows")); manifest.add("inventory", inventory);
                 manifest.addProperty("data_uri", pixels.get("data_uri").getAsString());
                 manifest.add("engine", new Gson().toJsonTree(identity));
-                var profile = object(object(settings, "data_storage"), "profile");
-                manifest.add("storage", new Gson().toJsonTree(Map.of("endpoint", string(profile, "endpoint"),
-                        "region", string(profile, "region"), "bucket", string(profile, "bucket"))));
+                manifest.add("storage", new Gson().toJsonTree(PixelsConfig.storageIdentity(effectiveStorage(settings, pixels))));
                 manifest.add("source_evidence", document.get("source_evidence"));
                 validate(output, manifest);
                 json(output.resolve("manifest.json"), manifest);
@@ -192,11 +191,22 @@ public final class PixelsBaseline {
             require(document.get(field).equals(cdc.get(field)), "CDC and Pixels baseline differ: " + field);
     }
 
+    static Map<String, Object> effectiveStorage(Map<String, Object> settings, JsonObject host) throws IOException {
+        var properties = new Properties();
+        properties.load(new java.io.StringReader(host.get("properties").getAsString()));
+        var result = new LinkedHashMap<>(settings);
+        var values = new LinkedHashMap<String, Object>();
+        properties.forEach((key, value) -> values.put(key.toString(), value.toString()));
+        result.put("properties", values);
+        return result;
+    }
+
     static void deployment(Verified baseline, Map<String, Object> settings, Map<String, Object> identity) throws IOException {
-        var profile = object(object(settings, "data_storage"), "profile");
+        var currentStorage = PixelsConfig.storageIdentity(settings);
         var storage = baseline.manifest().getAsJsonObject("storage");
-        for (String field : List.of("endpoint", "region", "bucket"))
-            require(storage.get(field).getAsString().equals(string(profile, field)), "Baseline COS deployment differs: " + field);
+        for (var entry : currentStorage.entrySet())
+            require(storage.has(entry.getKey()) && storage.get(entry.getKey()).getAsString().equals(entry.getValue()),
+                    "Baseline storage deployment differs: " + entry.getKey());
         var current = new Gson().toJsonTree(identity).getAsJsonObject().getAsJsonObject("java");
         var original = baseline.manifest().getAsJsonObject("engine").getAsJsonObject("java");
         for (String field : List.of("pixels_commit", "pixels_patch_sha256"))
@@ -216,11 +226,14 @@ public final class PixelsBaseline {
                 && engine.get("pixels_patch_sha256").getAsString().matches("[a-f0-9]{64}"), "Invalid baseline implementation identity");
         var storage = document.getAsJsonObject("storage");
         String base = document.get("data_uri").getAsString();
-        require(base.matches("cos://[a-z0-9.-]+/[A-Za-z0-9_/-]+/data"), "Invalid baseline COS path");
-        require(base.startsWith("cos://" + storage.get("bucket").getAsString() + "/"), "Baseline storage bucket differs");
-        var endpoint = java.net.URI.create(storage.get("endpoint").getAsString());
-        require(Set.of("http", "https").contains(endpoint.getScheme()) && endpoint.getHost() != null
-                && endpoint.getUserInfo() == null && !storage.get("region").getAsString().isBlank(), "Invalid baseline storage endpoint");
+        var baseUri = PixelsConfig.storageUri(base);
+        require(base.endsWith("/data"), "Invalid baseline data path");
+        if (baseUri.getScheme().equals("cos")) {
+            require(baseUri.getHost().equals(storage.get("bucket").getAsString()), "Baseline storage bucket differs");
+            var endpoint = java.net.URI.create(storage.get("endpoint").getAsString());
+            require(Set.of("http", "https").contains(endpoint.getScheme()) && endpoint.getHost() != null
+                    && endpoint.getUserInfo() == null && !storage.get("region").getAsString().isBlank(), "Invalid baseline storage endpoint");
+        } else require(storage.has("scheme") && storage.get("scheme").getAsString().equals("file"), "Invalid local baseline storage");
         var inventory = document.getAsJsonObject("inventory");
         long maximum = number(inventory, "max_timestamp");
         require(maximum < Long.MAX_VALUE / 2 && number(inventory, "index_buckets") > 0, "Invalid baseline timestamp/buckets");
@@ -230,7 +243,7 @@ public final class PixelsBaseline {
         for (var item : inventory.getAsJsonArray("files")) {
             var file = item.getAsJsonObject(); String table = file.get("table").getAsString(), uri = file.get("uri").getAsString();
             require(actual.containsKey(table) && table.matches("[a-z][a-z0-9_]*") && uri.startsWith(base + "/postgres/" + table + "/v-0-ordered/")
-                    && uri.matches("cos://[a-z0-9.-]+/[A-Za-z0-9_./-]+") && !uri.contains("..") && uris.add(uri), "Invalid or duplicate baseline file path");
+                    && PixelsConfig.storageUri(uri).getScheme().equals(baseUri.getScheme()) && uris.add(uri), "Invalid or duplicate baseline file path");
             require(file.get("sha256").getAsString().matches("[a-f0-9]{64}") && number(file, "bytes") > 0
                     && number(file, "row_groups") > 0 && number(file, "rows") > 0, "Invalid baseline file");
             actual.merge(table, number(file, "rows"), Math::addExact);
@@ -261,7 +274,7 @@ public final class PixelsBaseline {
                 .collect(java.util.stream.Collectors.joining("\n", "", "\n"));
     }
     static void requireStorage(Map<String, Object> settings) throws IOException {
-        require(settings.containsKey("data_storage"), "Configure Pixels data_storage for COS baseline preparation/import");
+        require(settings.containsKey("data_storage"), "Configure Pixels data_storage (file:// or cos://) for baseline preparation/import");
     }
     private static void require(boolean value, String message) throws IOException { if (!value) throw new IOException(message); }
     private static void json(Path path, Object value) throws IOException {

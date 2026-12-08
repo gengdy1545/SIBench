@@ -218,7 +218,7 @@ mvn -Dsibench.pixels.build=build/services/pixels -Dtest=PixelsLoadLeaseCheck tes
 The lease check holds a four-row FIFO input open for 340 seconds, beyond the coordinator's
 300-second lease, and requires a successful commit; a second case rejects failed visibility
 publication. Neither requires COS or Trino. Delete/reinsert RowID and Locator results of applied CDC
-are checked by `PixelsExperimentCheck`, which needs COS.
+are checked by `PixelsExperimentCheck`, using local files or COS.
 
 For a service-free check of renewal completion and rejection, compile and run the test probe against
 the built Pixels CLI:
@@ -232,8 +232,9 @@ PIXELS_HOME="$PWD/build/services/pixels/home" \
   org.sibench.pixels.LoadLeaseProbe
 ```
 
-File replay checks additionally require COS credentials and a unique `sibench.storage.uri`, with
-connections selected by `sibench.storage.config`. Run
+File replay checks additionally require a unique `sibench.storage.uri` (`file:///absolute/path` or
+`cos://BUCKET/PREFIX`). For COS, provide credentials and native connection properties via
+`-Dsibench.pixels.properties=/absolute/pixels.properties`; artifact publication profiles are not inherited. Run
 `PixelsExperimentCheck#finiteFilesApplyWithoutTraceAndExportOptionalTrace+completePrefixAndStaticModesDoNotConsumeExtraTransactions`
 with the same Pixels build. They prepare eight-row CSV/CDC and columnar inputs, then check full,
 prefix, static and Trace-export modes. They do not establish full-scale performance or SQL

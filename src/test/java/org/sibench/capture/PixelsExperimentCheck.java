@@ -119,11 +119,10 @@ public class PixelsExperimentCheck {
         var engine = parse(Files.readString(root.resolve("config/engine/pixels/pixels.yaml")));
         engine.put("build_directory", System.getProperty("sibench.pixels.build"));
         engine.put("pixels_host", System.getProperty("sibench.pixels.host", "local"));
-        engine.put("memory", Map.of("coordinator_heap", "1g", "retina_heap", "4g", "sink_heap", "1g"));
-        engine.put("properties", root.resolve("config/engine/pixels/pixels.properties").toString());
+        engine.put("jvm", PixelsTestConfig.jvmFiles(directory));
+        engine.put("load", PixelsTestConfig.load(16));
+        engine.put("properties", System.getProperty("sibench.pixels.properties", root.resolve("config/engine/pixels/pixels.properties").toString()));
         engine.put("sink_properties", root.resolve("config/engine/pixels/pixels-sink.properties").toString());
-        String storage = System.getProperty("sibench.storage.config");
-        assertNotNull("Set sibench.storage.config for COS baselines", storage);
         assertNotNull("Set sibench.storage.uri", System.getProperty("sibench.storage.uri"));
         engine.put("data_storage", System.getProperty("sibench.storage.uri") + "/check-" + UUID.randomUUID());
         var gson = new GsonBuilder().setPrettyPrinting().create();
@@ -157,7 +156,7 @@ public class PixelsExperimentCheck {
         }
         // Baseline preparation takes its bound from the selected HyBench profile, as CDC preparation does.
         var runtime = Map.of("schema_version", 1, "purpose", "sibench",
-                "object_storage", object(org.sibench.config.SibenchConfig.read(root.resolve(storage)), "object_storage"), "engines", Map.of("pixels", engineConfig.toString()), "pixels_experiment", experiment,
+                "engines", Map.of("pixels", engineConfig.toString()), "pixels_experiment", experiment,
                 "benchmarks", Map.of("hybench",org.sibench.config.BenchmarkFixtures.entry(Path.of("config/benchmark/hybench.yaml"),"postgres",directory.resolve("trace"),"xp")));
         Path config = Files.writeString(directory.resolve("runtime.json"), gson.toJson(runtime));
         Path output = directory.resolve("run");

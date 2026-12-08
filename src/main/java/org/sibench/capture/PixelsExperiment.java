@@ -36,7 +36,6 @@ public final class PixelsExperiment {
         Path build = root.resolve(string(settings, "build_directory")).toRealPath();
         var identity = PixelsBuild.verify(root, build);
         PixelsBaseline.requireStorage(settings);
-        PixelsBaseline.deployment(columnar, settings, identity);
         var freshness = object(experiment, "freshness");
         if (bool(freshness, "enabled") && source.tables().stream().noneMatch(t -> t.name().equals(string(freshness, "table"))
                 && t.columns().stream().anyMatch(c -> c.name().equals(string(freshness, "column")) && c.type().matches("timestamp(\\(6\\))? without time zone"))))
@@ -59,6 +58,7 @@ public final class PixelsExperiment {
         Files.createDirectories(output.getParent());
         Files.createDirectory(output);
         json(output.resolve("effective-config.json"), runtime);
+        json(output.resolve("pixels-engine.json"), settings);
         if (verified != null) json(output.resolve("input.json"), checked);
         json(output.resolve("baseline-input.json"), Map.of("manifest_sha256", columnar.sha256(), "manifest", columnar.manifest()));
         json(output.resolve("engine-build.json"), identity);
@@ -78,13 +78,14 @@ public final class PixelsExperiment {
              var trace = tracing ? new PixelsTrace(output.resolve("trace"), source, budget) : null;
              var capture = tracing ? new PixelsCapture(trace, listener, token) : null) {
             var request = new LinkedHashMap<String, Object>(Map.of("op", "start", "run", deployment.equals("local") ? "pixels" : "pixels-" + UUID.randomUUID(),
-                    "overlay", object(settings, "properties"), "memory", object(settings, "memory"), "trace", tracing));
-            request.put("data_storage", object(settings, "data_storage"));
+                    "overlay", object(settings, "properties"), "jvm", object(settings, "jvm"), "trace", tracing));
+            request.put("data_storage", string(settings, "data_storage"));
             request.put("baseline_max_timestamp", columnar.manifest().getAsJsonObject("inventory").get("max_timestamp").getAsLong());
             if (tracing) request.putAll(Map.of("trace_endpoint", host.localAddress() + ":" + listener.getLocalPort(), "trace_token", token));
             var pixels = host.call(request, timeout);
             json(output.resolve("pixels-host.json"), Map.of("deployment", deployment, "address", pixels.get("address").getAsString(),
                     "directory", pixels.get("directory").getAsString(), "data_uri", pixels.get("data_uri").getAsString(), "build", host.identity()));
+            PixelsBaseline.deployment(columnar, PixelsBaseline.effectiveStorage(settings, pixels), identity);
             Path pixelsConfig = Files.writeString(output.resolve("pixels.properties"), pixels.get("properties").getAsString());
             if (capture != null) capture.acceptTracer(timeout);
             long loadStarted = System.nanoTime();

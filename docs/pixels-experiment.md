@@ -4,10 +4,59 @@ Pixels experiments restore a sealed columnar baseline into fresh state, optional
 CDC and export primary-index Traces, run SQL or sample freshness. File replay starts no source
 PostgreSQL, Debezium or benchmark client.
 
-Build both [Pixels phases](build.md) first. Data paths require COS (`cos://`), with connections and
-credential environment names in the runtime's `object_storage.cos`. Set `data_storage` in
-[pixels.yaml](../config/engine/pixels/pixels.yaml) to a dedicated baseline prefix. Use
-virtual-hosted addressing and expose credentials to the Pixels host and any external Trino workers.
+Build both [Pixels phases](build.md) first. Set `data_storage` in
+[pixels.yaml](../config/engine/pixels/pixels.yaml) to a dedicated `cos://BUCKET/PREFIX` or
+`file:///absolute/directory` on the Pixels host. Each run creates a unique child under that root.
+COS endpoint, region, enabled storage schemes and credential environment names belong to
+[pixels.properties](../config/engine/pixels/pixels.properties). Pixels does not inherit the runtime's
+`object_storage` profiles; those configure SIBench artifact publication. Credentials must be available
+on the Pixels host and any external Trino workers; literal secrets are rejected from run snapshots.
+
+For local storage, CSV and CDC may stay on a separate mounted filesystem. Baseline preparation still
+materializes converted LOAD input on the Pixels host. The sealed columnar baseline stays under
+`data_storage` after service cleanup; each experiment copies it into a separate run and verifies the
+copied bytes before rebuilding indexes. Budget for both baseline copies plus LOAD scratch, indexes,
+Retina state and Trace output. This is the same prepare/restore lifecycle as COS, not a single-instance
+LOAD-to-Trace workflow. Local baselines must be accessible at their recorded paths on the execution
+host; a manifest alone does not transfer them to another machine. External query workers also need
+access to those paths.
+
+## Configuration ownership
+
+| Setting | Authoritative input |
+| --- | --- |
+| Pixels engine and storage tuning, optional fixed service ports | Native `pixels.properties`; unspecified keys keep the pinned build's defaults. |
+| Coordinator, Retina, sink, LOAD and setup JVM options | Files referenced by `jvm` in the engine profile, using the native `*-jvm.config` format. |
+| LOAD row count, consumers, encoding and padding | `load.row_num`, `consumer_thread_num`, `encoding_level`, `nulls_padding`, using the native CLI names. |
+| Sink throughput, batching, retries and capture polling | Native `pixels-sink.properties`; unsupported source filters and transformations are rejected. |
+| Build, host agent, destination root, source PostgreSQL and experiment selection | SIBench orchestration configuration. |
+
+JVM files contain whitespace-separated options and optional whole-line `#` comments. SIBench passes
+these options unchanged; it does not remove `-Xmx`, append a replacement collector or overwrite custom
+sink logging. It owns the process entry point, classpath and reporting/tracing arguments. Duplicate
+options and conflicting experiment system properties fail explicitly. Relative config file references
+resolve against the engine profile directory; resolved options are captured in the effective settings.
+
+Managed service hosts, metadata/index/cache directories, Retina checkpoint paths and the compiled
+visibility capacity remain owned by the isolated run. The supported capture contract requires Retina
+and the index server, RocksDB/SQLite indexes, disabled storage GC and disabled upsert mode. Matching
+explicit values are accepted; conflicting values are rejected. Other known native properties are
+passed through, including location-like names unrelated to owned state. Unknown Pixels keys fail
+against the pinned build's property catalog. Fixed service ports retain their supplied values; omitted
+ports are allocated for the run.
+
+Sink source wiring, schema selection, transaction metadata, converters and snapshot mode preserve the
+CSV/CDC binding. Filters, transformations and alternate source modes remain unsupported. Freshness
+experiments supply their required monitoring/query settings; contradictory explicit properties fail
+instead of being silently replaced. Native monitoring intervals remain configurable. The generated
+`pixels.properties` and `sink.properties` record the effective settings.
+
+Existing engine profiles must replace `memory.*_heap` and `load.heap` with JVM config files, rename
+`load.rows_per_file` to `load.row_num` and `load.threads` to `load.consumer_thread_num`, and specify
+`encoding_level` and `nulls_padding`. Move Pixels COS connection settings from the runtime profile to
+Pixels properties. Update controller and Pixels host together; the request now transports native
+options. Rebuild the Pixels Java binding for LOAD option transport and local baseline copying.
+Existing COS baseline manifests remain readable with a matching storage deployment and reader.
 
 ## Prepare once, restore for each run
 
@@ -128,9 +177,18 @@ files are relocated with provenance receipts; matching truncated files are prese
 again. Mismatched bytes fail recovery. Normal full CSV/CDC validation still gates publication.
 This is not recovery of a partially applied workload or Index Trace.
 
-For wide Sysbench rows, start baseline LOAD with `load.threads: 2`. `load.rows_per_file` bounds
-shards. The LOAD helper has a separate 4 GiB heap; increasing daemon heaps does not enlarge it or
-change workload/replay concurrency.
+The public template uses `-Xmx8g` in `load-jvm.config` for the separate LOAD JVM and
+`load.consumer_thread_num: 8` concurrent consumers per table. Tables load sequentially; each consumer
+reads one input shard at a time, so shard count limits useful concurrency. `load.row_num` bounds input
+shards and output file rows. For wide Sysbench rows, measure peak memory when choosing concurrency.
+Budget LOAD together with the controller, coordinator, Retina, concurrent publication and native
+allocations; `-Xmx` is not a total process memory limit. Daemon heaps do not enlarge the LOAD heap.
+Other setup helpers, including baseline import/export, use the separate `setup-jvm.config`.
+
+The public Pixels properties enable Retina Memory GC at the upstream default interval of 300
+seconds (`retina.gc.interval`). This folds obsolete visibility versions and also publishes recovery
+checkpoints. It is separate from JVM GC and MemTable reference release. Storage GC remains disabled
+by SIBench because physical rewrites are outside the current [Trace contract](trace.md).
 
 ### Capture supervision
 
@@ -210,20 +268,20 @@ for a committed end marker at the file writer and 60 seconds for normal shutdown
 diagnostics/database; success publishes and deletes the database. A marker proves capture progress
 only.
 
-Baseline manifests also bind COS objects, row groups, hidden timestamps and index bucket count.
+Baseline manifests also bind columnar files, row groups, hidden timestamps and index bucket count.
 Empty tables have schema and zero counts without files. `check-pixels-baseline` validates local
-descriptors; import verifies remote contents. LOAD renews its transaction lease while encoding and
+descriptors; import verifies file contents on the Pixels host. LOAD renews its transaction lease while encoding and
 publishing visibility; renewal or visibility failure prevents publication.
 
-Each experiment copies bound objects into a fresh COS prefix, validates contents and rebuilds
-indexes/visibility with fresh physical identities. COS endpoint/region/bucket and Pixels
-source/patch identities must match. Restore cost is reported separately. Success requires normal
-shutdown before result/Trace publication, then deletes owned working state and the run's COS prefix.
+Each experiment copies bound files into a fresh storage prefix, validates contents and rebuilds
+indexes/visibility with fresh physical identities. Storage schemes, COS endpoint/region/bucket when
+applicable, and Pixels source/patch identities must match. Restore cost is reported separately. Success requires normal
+shutdown before result/Trace publication, then deletes owned working state and the run's storage prefix.
 Failure retains diagnostics and owned objects; cleanup failure leaves a published Trace valid. This
 restores a baseline, not crash state.
 
 Use the shared [input transfer workflow](generate.md#transfer-inputs) for CSV, CDC and baseline
-manifests. Columnar data stays at its bound COS prefix. File replay reads source identity/schema
+manifests. Columnar data stays at its bound storage path. File replay reads source identity/schema
 from sealed inputs, not benchmark profiles.
 
 ## Modes and configuration
@@ -415,7 +473,7 @@ External clusters need fixed, distinct, available ports in Pixels properties: `e
 `worker.coordinate.server.port`. Serialize runs sharing ports. Managed/query-disabled runs can
 allocate unspecified ports; the etcd peer port is always automatic.
 
-Every Trino node needs the matching connector, Pixels hosts/ports and COS credentials. Remote
+Every Trino node needs the matching connector, Pixels hosts/ports and access to the configured storage. Remote
 workers need reachable `pixels_host`; `local` binds loopback. Record external build/resources
 separately from SIBench's effective settings. Restarts clear process caches, not OS/storage caches.
 

@@ -85,7 +85,9 @@ final class PixelsBaseline {
             var storage = StorageFactory.Instance().getStorage(destination);
             require(storage.getScheme() == StorageFactory.Instance().getStorage(source).getScheme(), "Baseline storage scheme differs");
             long started = System.nanoTime();
-            require(!storage.exists(destination) && storage.directCopy(source, destination), "Cannot copy baseline object");
+            if (storage.getScheme() == io.pixelsdb.pixels.common.physical.Storage.Scheme.file)
+                LocalBaselineFiles.copy(Path.of(java.net.URI.create(source)), Path.of(java.net.URI.create(destination)));
+            else require(!storage.exists(destination) && storage.directCopy(source, destination), "Cannot copy baseline object");
             var actual = describe(destination);
             for (String field : List.of("sha256", "bytes", "rows", "row_groups", "max_timestamp"))
                 require(entry.get(field).equals(actual.get(field)), "Copied baseline differs: " + field);

@@ -23,7 +23,7 @@ import net.sourceforge.argparse4j.inf.Namespace;
  * <pre>
  * init-meta
  * create SCHEMA BASE_DIRECTORY SPEC OUTPUT   SPEC lines: table TAB primary-key TAB name:type;...
- * load SCHEMA TABLES DIRECTORY ROWS_PER_FILE THREADS COUNTS
+ * load SCHEMA TABLES DIRECTORY OPTIONS_JSON COUNTS
  * </pre>
  */
 public final class PixelsSetup {
@@ -43,11 +43,15 @@ public final class PixelsSetup {
             case "init-storage" -> {
                 if (args.length != 2) usage();
                 if (!io.pixelsdb.pixels.common.physical.StorageFactory.Instance().getStorage(args[1]).listPaths(args[1]).isEmpty())
-                    throw new IllegalStateException("COS run prefix already exists");
+                    throw new IllegalStateException("Pixels run prefix already exists");
             }
             case "delete-storage" -> {
                 if (args.length != 2) usage();
                 var storage = io.pixelsdb.pixels.common.physical.StorageFactory.Instance().getStorage(args[1]);
+                if (storage.getScheme() == Storage.Scheme.file) {
+                    LocalBaselineFiles.delete(Path.of(java.net.URI.create(args[1])));
+                    break;
+                }
                 // COS requires Content-MD5 for multi-delete; single-object deletion also removes directory markers.
                 var client = ((io.pixelsdb.pixels.storage.s3.AbstractS3) storage).getS3Client();
                 for (String object : storage.listPaths(args[1])) {
@@ -61,20 +65,18 @@ public final class PixelsSetup {
             case "export-baseline" -> { if (args.length != 4) usage(); PixelsBaseline.export(args[1], args[2], Path.of(args[3])); }
             case "import-baseline" -> { if (args.length != 5) usage(); PixelsBaseline.restore(args[1], Path.of(args[2]), Path.of(args[3]), Path.of(args[4])); }
             case "load" -> {
-                if (args.length != 7) usage();
+                if (args.length != 6) usage();
                 var counts = new StringBuilder();
                 for (String table : args[2].split(",")) {
                     long started = System.nanoTime();
                     System.out.println("SIBench LOAD begin " + table + " " + java.time.Instant.now());
                     Map<String, Object> options = new HashMap<>();
+                    var configured = com.google.gson.JsonParser.parseString(Files.readString(Path.of(args[4]))).getAsJsonObject();
+                    configured.entrySet().forEach(entry -> options.put(entry.getKey(), entry.getValue().getAsString()));
                     options.put("schema", args[1]);
                     options.put("table", table);
                     options.put("origin", "file://" + Path.of(args[3]).resolve(table) + "/");
-                    options.put("row_num", args[4]);
                     options.put("row_regex", "|");
-                    options.put("consumer_thread_num", args[5]);
-                    options.put("encoding_level", "2");
-                    options.put("nulls_padding", "false");
                     // An empty sealed table has no LOAD shards and needs no write transaction.
                     try (var files = Files.list(Path.of(args[3]).resolve(table))) {
                         if (files.findAny().isPresent()) new LoadExecutor().execute(new Namespace(options), "LOAD");
@@ -96,7 +98,7 @@ public final class PixelsSetup {
                     counts.append(table).append('\t').append(rows).append('\n');
                     System.out.println("SIBench LOAD complete " + table + " seconds=" + (System.nanoTime() - started) / 1e9);
                 }
-                Files.writeString(Path.of(args[6]), counts, java.nio.file.StandardOpenOption.CREATE_NEW);
+                Files.writeString(Path.of(args[5]), counts, java.nio.file.StandardOpenOption.CREATE_NEW);
             }
             default -> usage();
         }
@@ -148,6 +150,6 @@ public final class PixelsSetup {
     }
 
     private static void usage() {
-        throw new IllegalArgumentException("PixelsSetup init-meta | create SCHEMA BASE SPEC OUTPUT | load SCHEMA TABLE DIR ROWS THREADS COUNTS");
+        throw new IllegalArgumentException("PixelsSetup init-meta | create SCHEMA BASE SPEC OUTPUT | load SCHEMA TABLE DIR OPTIONS_JSON COUNTS");
     }
 }

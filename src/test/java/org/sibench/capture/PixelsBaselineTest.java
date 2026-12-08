@@ -79,15 +79,41 @@ public class PixelsBaselineTest {
     @Test public void differentStorageAndReaderAreRejected() throws Exception {
         var baseline = PixelsBaseline.open(fixture());
         var profile = org.sibench.config.ConfigValues.parse(baseline.manifest().get("storage").toString());
-        var settings = java.util.Map.<String, Object>of("data_storage", java.util.Map.of("profile", profile));
+        var settings = new java.util.LinkedHashMap<String, Object>(java.util.Map.of("data_storage", "cos://bucket/baselines",
+                "properties", java.util.Map.of("cos.endpoint", profile.get("endpoint"), "cos.region", profile.get("region"))));
         var identity = org.sibench.config.ConfigValues.parse(baseline.manifest().get("engine").toString());
         PixelsBaseline.deployment(baseline, settings, identity);
-        profile.put("bucket", "another-bucket");
+        settings.put("data_storage", "cos://another-bucket/baselines");
         assertThrows(java.io.IOException.class, () -> PixelsBaseline.deployment(baseline, settings, identity));
-        profile.put("bucket", "bucket");
+        settings.put("data_storage", "cos://bucket/baselines");
         var changed = new java.util.LinkedHashMap<>(identity);
         changed.put("java", java.util.Map.of("pixels_commit", "c".repeat(40), "pixels_patch_sha256", "b".repeat(64)));
         assertThrows(java.io.IOException.class, () -> PixelsBaseline.deployment(baseline, settings, changed));
+    }
+
+    @Test public void localBaselinesUseTheSameInventoryChecksAndRejectEscapedPaths() throws Exception {
+        Path root = fixture();
+        var document = PixelsBaseline.open(root).manifest();
+        String old = document.get("data_uri").getAsString(), base = "file:///mnt/baselines/runs/one/data";
+        document.addProperty("data_uri", base);
+        document.add("storage", new Gson().toJsonTree(java.util.Map.of("scheme", "file")));
+        var files = document.getAsJsonObject("inventory").getAsJsonArray("files");
+        for (var file : files) {
+            var entry = file.getAsJsonObject();
+            entry.addProperty("uri", base + entry.get("uri").getAsString().substring(old.length()));
+        }
+        Files.writeString(root.resolve("manifest.json"), document.toString());
+        var baseline = PixelsBaseline.open(root);
+        PixelsBaseline.deployment(baseline, java.util.Map.of("data_storage", "file:///mnt/baselines"),
+                org.sibench.config.ConfigValues.parse(document.get("engine").toString()));
+        var first = files.get(0).getAsJsonObject();
+        String uri = first.get("uri").getAsString();
+        first.addProperty("uri", uri.replace("/v-0-ordered/", "/v-0-ordered/../"));
+        Files.writeString(root.resolve("manifest.json"), document.toString());
+        assertThrows(java.io.IOException.class, () -> PixelsBaseline.open(root));
+        first.addProperty("uri", uri); first.addProperty("rows", first.get("rows").getAsLong() + 1);
+        Files.writeString(root.resolve("manifest.json"), document.toString());
+        assertThrows(java.io.IOException.class, () -> PixelsBaseline.open(root));
     }
 
     @Test public void schemaTamperingAndUnpublishedInputsFail() throws Exception {

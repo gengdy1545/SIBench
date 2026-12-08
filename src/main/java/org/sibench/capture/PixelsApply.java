@@ -26,22 +26,26 @@ final class PixelsApply implements AutoCloseable {
     static PixelsApply start(Path build, Map<String, Object> settings, Path root, Path pixelsConfig,
             PixelsCapture capture, PixelsRequestBudget budget, Map<String, Object> freshness, Map<String, Object> trino) throws Exception {
         // File application never connects to PostgreSQL; it gets no Debezium source settings.
-        String properties = PixelsSink.properties(object(settings, "sink_properties"), root, null);
+        var required = new LinkedHashMap<String, String>();
         var options = new ArrayList<String>();
         if (bool(freshness, "enabled")) {
             // PixelsExperimentConfig requires HTTP for external servers; a managed server is http:// on the Pixels host.
             var server = URI.create(string(trino, "server"));
-            properties += "\nsink.monitor.enable=true\nsink.monitor.report.enable=true\nsink.monitor.report.interval=100\n"
-                    + "sink.monitor.report.file=" + root.resolve("metrics.csv") + "\n"
-                    + "sink.monitor.freshness.level=embed\nsink.monitor.freshness.embed.warmup=0\n"
-                    + "sink.monitor.freshness.embed.static=true\nsink.monitor.freshness.embed.tablelist=" + string(freshness, "table") + "\n"
-                    + "sink.monitor.freshness.verbose=true\nsink.monitor.freshness.file=" + root.resolve("freshness.csv") + "\n"
-                    + "sink.query.url=jdbc:trino://" + server.getRawAuthority() + "/" + string(trino, "catalog") + "/" + string(trino, "schema") + "\n"
-                    + "sink.query.user=" + string(trino, "user") + "\nsink.query.password=\nsink.query.parallel=1\n";
+            required.put("sink.monitor.enable", "true");
+            required.put("sink.monitor.report.enable", "true");
+            required.put("sink.monitor.report.file", root.resolve("metrics.csv").toString());
+            required.put("sink.monitor.freshness.level", "embed");
+            required.put("sink.monitor.freshness.embed.static", "true");
+            required.put("sink.monitor.freshness.embed.tablelist", string(freshness, "table"));
+            required.put("sink.monitor.freshness.file", root.resolve("freshness.csv").toString());
+            required.put("sink.query.url", "jdbc:trino://" + server.getRawAuthority() + "/" + string(trino, "catalog") + "/" + string(trino, "schema"));
+            required.put("sink.query.user", string(trino, "user"));
+            required.put("sink.query.password", "");
             options.addAll(List.of("-Dsibench.freshness.table=" + string(freshness, "table"),
                     "-Dsibench.freshness.column=" + string(freshness, "column"), "-Duser.timezone=UTC",
                     "-Dsibench.freshness.sample_ms=" + positive(freshness, "sample_seconds") * 1000));
         }
+        String properties = PixelsSink.properties(object(settings, "sink_properties"), root, null, required);
         var sink = PixelsSink.start(build, settings, root, properties, options, Map.of("PIXELS_CONFIG", pixelsConfig.toString()),
                 "org.sibench.pixels.ProtoApply");
         return new PixelsApply(sink.process(), sink.socket(), sink.reports(), capture, budget,

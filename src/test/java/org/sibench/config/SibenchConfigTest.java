@@ -16,12 +16,31 @@ import org.yaml.snakeyaml.Yaml;
 public class SibenchConfigTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test public void nativeJvmFilesAndLoadNamesAreResolvedWithoutHeapRewriting() throws Exception {
+        var root = Path.of("").toAbsolutePath();
+        var settings = ConfigValues.parse(Files.readString(root.resolve("config/engine/pixels/pixels.yaml")));
+        settings.keySet().removeAll(java.util.Set.of("schema_version", "purpose", "engine"));
+        var load = new java.util.LinkedHashMap<String, Object>(Map.of("consumer_thread_num", 3, "row_num", 16,
+                "encoding_level", 1, "nulls_padding", true));
+        settings.put("load", load);
+        Path jvm = Files.writeString(temporary.getRoot().toPath().resolve("load.config"), "# native options\n-Xmx768m\n-XX:+UseSerialGC -Dexample=value\n");
+        var files = ConfigValues.object(settings, "jvm"); files.put("load", jvm.toString()); settings.put("jvm", files);
+        var resolved = PixelsConfig.read(root.resolve("config/engine/pixels"), settings);
+        assertEquals(java.util.List.of("-Xmx768m", "-XX:+UseSerialGC", "-Dexample=value"), ConfigValues.object(resolved, "jvm").get("load"));
+        assertEquals(Map.of("row_num", "16", "consumer_thread_num", "3", "encoding_level", "1", "nulls_padding", "true"), PixelsConfig.loadOptions(load));
+        load.put("threads", 4);
+        assertThrows(IllegalArgumentException.class, () -> PixelsConfig.read(root.resolve("config/engine/pixels"), settings));
+        for (var invalid : java.util.List.of(java.util.List.of("-Xmx1g", "-Xmx2g"), java.util.List.of("-cp", "elsewhere"),
+                java.util.List.of("-Dsibench.trace.token=x"), java.util.List.of("-Xmx256m -Xmx4g")))
+            assertThrows(IllegalArgumentException.class, () -> PixelsConfig.jvmOptions(invalid));
+    }
+
     @Test public void remoteHostPortMustFitTheNetworkPortRange() throws Exception {
         var root = Path.of("").toAbsolutePath();
         var settings = new java.util.LinkedHashMap<>(ConfigValues.parse(Files.readString(root.resolve("config/engine/pixels/pixels.yaml"))));
         settings.remove("schema_version"); settings.remove("purpose"); settings.remove("engine");
         settings.put("pixels_host", "host:65536");
-        var failure = assertThrows(IllegalArgumentException.class, () -> PixelsConfig.read(root.resolve("config/engine/pixels"), settings, SibenchConfig.read(root.resolve("config/sibench.yaml"))));
+        var failure = assertThrows(IllegalArgumentException.class, () -> PixelsConfig.read(root.resolve("config/engine/pixels"), settings));
         assertEquals("Invalid Pixels host port", failure.getMessage());
     }
 
@@ -30,14 +49,16 @@ public class SibenchConfigTest {
         var settings = new java.util.LinkedHashMap<>(ConfigValues.parse(Files.readString(root.resolve("config/engine/pixels/pixels.yaml"))));
         settings.keySet().removeAll(java.util.Set.of("schema_version", "purpose", "engine"));
         settings.put("data_storage", "cos://bucket/sibench/pixels");
-        var resolved = PixelsConfig.read(root.resolve("config/engine/pixels"), settings, SibenchConfig.read(root.resolve("config/sibench.yaml")));
-        var profile = ConfigValues.object(ConfigValues.object(resolved, "data_storage"), "profile");
-        assertEquals("COS_SECRET_KEY", profile.get("secret_key_env"));
+        var resolved = PixelsConfig.read(root.resolve("config/engine/pixels"), settings);
+        assertEquals("cos://bucket/sibench/pixels", resolved.get("data_storage"));
+        // Runtime publication configuration is not inherited by Pixels.
+        assertFalse(ConfigValues.object(resolved, "properties").containsKey("cos.endpoint"));
+        settings.put("data_storage", "file:///mnt/pixels");
+        assertEquals("file:///mnt/pixels", PixelsConfig.read(root.resolve("config/engine/pixels"), settings).get("data_storage"));
         settings.put("data_storage", "cos://bucket/sibench/../outside");
-        assertThrows(IllegalArgumentException.class, () -> PixelsConfig.read(root.resolve("config/engine/pixels"), settings, SibenchConfig.read(root.resolve("config/sibench.yaml"))));
+        assertThrows(IllegalArgumentException.class, () -> PixelsConfig.read(root.resolve("config/engine/pixels"), settings));
         settings.put("data_storage", "s3://bucket/sibench/pixels");
-        assertTrue(assertThrows(IllegalArgumentException.class, () -> PixelsConfig.read(root.resolve("config/engine/pixels"), settings,
-                SibenchConfig.read(root.resolve("config/sibench.yaml")))).getMessage().contains("AWS S3 is not integrated"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> PixelsConfig.read(root.resolve("config/engine/pixels"), settings)).getMessage().contains("supports file:// and cos://"));
         assertThrows(IllegalArgumentException.class, () -> PixelsConfig.pixelsProperties(Map.of("cos.secret.key", "not-allowed")));
     }
 
@@ -48,7 +69,7 @@ public class SibenchConfigTest {
             assertThrows(IllegalArgumentException.class, () -> PixelsConfig.pixelsProperties(Map.of("metadata.server.port", invalid)));
         assertThrows(IllegalArgumentException.class, () -> PixelsConfig.pixelsProperties(
                 Map.of("metadata.server.port", "18801", "retina.server.port", "18801")));
-        for (String owned : java.util.List.of("metadata.server.host", "unknown.server.port", "etcd.hosts", "metadata.db.url", "index.rocksdb.data.path"))
+        for (String owned : java.util.List.of("metadata.server.host", "etcd.hosts", "metadata.db.url", "index.rocksdb.data.path"))
             assertThrows(IllegalArgumentException.class, () -> PixelsConfig.pixelsProperties(Map.of(owned, "elsewhere")));
     }
 
@@ -113,9 +134,10 @@ public class SibenchConfigTest {
     @Test public void cdcSourceDoesNotReadTargetStorageOrPixelsProperties() throws Exception {
         Path root=temporary.getRoot().toPath();
         Files.writeString(root.resolve("sink.properties"),"sink.proto.maxRecords=2\n");
+        Files.writeString(root.resolve("sink-jvm.config"), "-Xmx1g\n");
         var settings=new java.util.LinkedHashMap<String,Object>(Map.of("schema_version",1,"purpose","engine","engine","pixels",
                 "build_directory","source-build","source",Map.of("settings",Map.of("shared_buffers","64MB")),
-                "memory",Map.of("sink_heap","1g"),"sink_properties","sink.properties",
+                "jvm",Map.of("sink","sink-jvm.config"),"sink_properties","sink.properties",
                 "properties","missing.properties","data_storage",Map.of("config","missing-storage.yaml")));
         Files.writeString(root.resolve("pixels.yaml"),new Yaml().dump(settings));
         var runtime=Map.<String,Object>of("engines",Map.of("pixels","pixels.yaml"));

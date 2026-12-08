@@ -52,7 +52,7 @@ public final class SibenchConfig {
                 new org.sibench.generation.RocksDbRows.Settings(positive(settings, "cache_bytes"),
                         positive(settings, "write_buffer_bytes"), Math.toIntExact(positive(settings, "background_jobs")));
             }
-            case PIXELS -> settings = new java.util.LinkedHashMap<>(PixelsConfig.read(file.getParent(), settings, runtime));
+            case PIXELS -> settings = new java.util.LinkedHashMap<>(PixelsConfig.read(file.getParent(), settings));
         }
         return java.util.Collections.unmodifiableMap(settings);
     }

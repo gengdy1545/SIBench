@@ -75,11 +75,58 @@ public class PixelsHostTest {
         var settings = SibenchConfig.engine(root, SibenchConfig.read(root.resolve("config/sibench.yaml")), Engine.PIXELS);
         assertEquals("local", ConfigValues.string(settings, "pixels_host"));
         assertEquals("false", ConfigValues.object(settings, "properties").get("index.rocksdb.multicf"));
-        assertEquals("none", ConfigValues.object(settings, "sink_properties").get("sink.monitor.freshness.level"));
+        assertFalse(ConfigValues.object(settings, "sink_properties").containsKey("sink.monitor.freshness.level"));
         assertTrue(SibenchConfig.postgresSettings(ConfigValues.object(ConfigValues.object(settings, "source"), "settings")).containsKey("fsync"));
         // Every public override names an upstream Pixels key, so none is silently ignored.
         String upstream = java.nio.file.Files.readString(root.resolve("third_party/pixels/pixels-common/src/main/resources/pixels.properties"));
         PixelsHost.properties(upstream, PixelsConfig.properties(root.resolve("config/engine/pixels/pixels.properties")), Map.of());
+    }
+
+    @Test public void nativePropertiesSurviveAndConflictsNeverSilentlyWin() throws Exception {
+        var overrides = Map.of("cos.endpoint", "https://cos.example.com", "retina.enable", "true",
+                "sibench.cos.secret.key.env", "PIXELS_SECRET", "executor.exchange.folder", "/custom/exchange");
+        PixelsConfig.pixelsProperties(overrides);
+        String configured = PixelsHost.properties("cos.endpoint=https://old\nretina.enable=false\nexecutor.exchange.folder=/tmp\n",
+                overrides, Map.of("retina.enable", "true"));
+        var properties = new java.util.Properties(); properties.load(new java.io.StringReader(configured));
+        overrides.forEach((key, value) -> assertEquals(value, properties.getProperty(key)));
+        assertThrows(IllegalArgumentException.class, () -> PixelsHost.properties("retina.enable=false\n",
+                Map.of("retina.enable", "false"), Map.of("retina.enable", "true")));
+        assertThrows(IllegalArgumentException.class, () -> PixelsHost.properties("node.port=1\n", Map.of("unknown.server.port", "2"), Map.of()));
+        String sink = PixelsSink.properties(Map.of("debezium.offset.flush.interval.ms", "1234"), java.nio.file.Path.of("/run/sink"), 5432);
+        assertTrue(sink.contains("debezium.offset.flush.interval.ms=1234\n"));
+        assertFalse(sink.contains("debezium.offset.flush.interval.ms=60000"));
+        assertThrows(IllegalArgumentException.class, () -> PixelsSink.properties(Map.of("sink.monitor.enable", "false"),
+                java.nio.file.Path.of("/run/sink"), null, Map.of("sink.monitor.enable", "true")));
+    }
+
+    @Test public void nativeDaemonJvmOptionsAreNotReplacedByHostDefaults() throws Exception {
+        var session = session(temporary.getRoot().toPath());
+        var options = java.util.List.of("-Xmx384m", "-XX:+UseSerialGC", "-Dio.netty.leakDetection.level=disabled");
+        setField(session, "jvm", Map.of("retina", options));
+        try {
+            var daemon = session.getClass().getDeclaredMethod("daemon", String.class, java.util.List.class, String.class);
+            daemon.setAccessible(true);
+            var command = (java.util.List<?>) daemon.invoke(session, "retina", java.util.List.of(), "classes");
+            assertEquals(options, command.subList(1, 4));
+            assertEquals(1, command.stream().filter(value -> value.toString().startsWith("-Xmx")).count());
+            assertFalse(command.contains("-Dio.netty.leakDetection.level=advanced"));
+        } finally { ((java.net.Socket) field(session, "socket")).close(); }
+    }
+
+    @Test public void deletingServiceStateRetainsSealedLocalBaseline() throws Exception {
+        var root = temporary.getRoot().toPath();
+        var run = java.nio.file.Files.createDirectory(root.resolve("run"));
+        var storage = java.nio.file.Files.createDirectory(root.resolve("baseline"));
+        var evidence = java.nio.file.Files.writeString(storage.resolve("sealed.pxl"), "sealed");
+        var session = session(root);
+        setField(session, "run", run); setField(session, "storageUri", storage.toUri().toString());
+        setField(session, "stopped", true); setField(session, "retainData", true);
+        try {
+            handle(session, "{\"op\":\"delete\"}");
+            assertFalse(java.nio.file.Files.exists(run));
+            assertEquals("sealed", java.nio.file.Files.readString(evidence));
+        } finally { ((java.net.Socket) field(session, "socket")).close(); }
     }
 
     @Test public void fileApplicationGetsNoPostgresSourceSettings() {
@@ -110,10 +157,10 @@ public class PixelsHostTest {
         }
     }
 
-    private static void handle(Object session, String request) throws Exception {
+    private static Object handle(Object session, String request) throws Exception {
         var method = session.getClass().getDeclaredMethod("handle", JsonObject.class);
         method.setAccessible(true);
-        try { method.invoke(session, JsonParser.parseString(request).getAsJsonObject()); }
+        try { return method.invoke(session, JsonParser.parseString(request).getAsJsonObject()); }
         catch (java.lang.reflect.InvocationTargetException error) {
             if (error.getCause() instanceof Exception cause) throw cause;
             throw error;
@@ -143,6 +190,49 @@ public class PixelsHostTest {
         var field = session.getClass().getDeclaredField(name);
         field.setAccessible(true);
         field.set(session, value);
+    }
+
+    @Test public void nativeLoadOptionsReachTheChildJvmAndInvalidOptionsFailBeforeSetup() throws Exception {
+        var root = temporary.getRoot().toPath();
+        var source = root.resolve("PixelsSetup.java");
+        // Report the actual child JVM limit through the LOAD result, without requiring Pixels services.
+        java.nio.file.Files.writeString(source, """
+                package org.sibench.pixels;
+                public class PixelsSetup {
+                    public static void main(String[] args) throws Exception {
+                        String options = java.nio.file.Files.readString(java.nio.file.Path.of(args[4])).replace((char) 34, (char) 39);
+                        if (!options.contains("'encoding_level':'1'") || !options.contains("'nulls_padding':'true'"))
+                            throw new IllegalArgumentException("Native LOAD options were changed");
+                        java.nio.file.Files.writeString(java.nio.file.Path.of(args[5]),
+                                "t\\t" + Runtime.getRuntime().maxMemory() + "\\n");
+                    }
+                }
+                """);
+        assertEquals(0, javax.tools.ToolProvider.getSystemJavaCompiler().run(null, null, null,
+                "-d", root.toString(), source.toString()));
+        java.nio.file.Files.createDirectory(root.resolve("jars"));
+        try (var jar = new java.util.jar.JarOutputStream(java.nio.file.Files.newOutputStream(root.resolve("jars/sibench-pixels.jar")))) {
+            jar.putNextEntry(new java.util.jar.JarEntry("org/sibench/pixels/PixelsSetup.class"));
+            java.nio.file.Files.copy(root.resolve("org/sibench/pixels/PixelsSetup.class"), jar);
+            jar.closeEntry();
+        }
+        var session = session(root);
+        setField(session, "run", root);
+        setField(session, "environment", Map.of());
+        setField(session, "requestDeadline", System.nanoTime() + TimeUnit.SECONDS.toNanos(30));
+        var request = JsonParser.parseString("""
+                {"op":"load","schema":"postgres","tables":["t"],"options":{"row_num":16,"consumer_thread_num":1,"encoding_level":1,"nulls_padding":true}}
+                """).getAsJsonObject();
+        try {
+            assertThrows(IllegalArgumentException.class, () -> handle(session, request.toString()));
+            setField(session, "jvm", Map.of("load", java.util.List.of("-Xmx256m -Xmx4g")));
+            assertThrows(IllegalArgumentException.class, () -> handle(session, request.toString()));
+            assertFalse(java.nio.file.Files.exists(root.resolve("load")));
+            setField(session, "jvm", Map.of("load", java.util.List.of("-Xmx256m", "-XX:+UseSerialGC")));
+            var response = (Map<?, ?>) handle(session, request.toString());
+            long limit = ((Number) ((Map<?, ?>) response.get("rows")).get("t")).longValue();
+            assertTrue("Actual LOAD heap: " + limit, limit > 128L * 1024 * 1024 && limit <= 256L * 1024 * 1024);
+        } finally { ((java.net.Socket) field(session, "socket")).close(); }
     }
 
     @Test public void uploadsRejectEscapesOversizeAndSymlinksAndRemoveOnlyTheirOwnPartialFile() throws Exception {

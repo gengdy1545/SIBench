@@ -195,6 +195,7 @@ public final class PixelsHost {
         private final Map<String, Process> processes = new LinkedHashMap<>();
         private Path run, config;
         private Map<String, String> environment;
+        private Map<String, Object> jvm;
         private Duration requestTimeout = SETUP;
         private long requestDeadline;
         private boolean stopped;
@@ -303,25 +304,22 @@ public final class PixelsHost {
             Files.writeString(home.resolve("retina"), address + "\n");
             var generated = new LinkedHashMap<String, String>();
             dataUri = "file://" + run.resolve("data");
+            jvm = org.sibench.config.ConfigValues.parse(request.get("jvm").toString());
+            for (String role : PixelsConfig.JVM_ROLES) PixelsConfig.jvmOptions(jvm.get(role));
             if (request.has("data_storage")) {
-                var storage = org.sibench.config.ConfigValues.parse(request.get("data_storage").toString());
-                var profile = org.sibench.config.ConfigValues.object(storage, "profile");
-                String prefix = org.sibench.config.ConfigValues.string(storage, "prefix") + "/runs/" + java.util.UUID.randomUUID();
-                var resolved = new LinkedHashMap<>(profile);
-                resolved.put("prefix", prefix);
-                resolved.put("uri", "cos://" + profile.get("bucket") + "/" + prefix);
-                var connection = org.sibench.config.ObjectStore.connect(resolved);
-                if (!connection.virtualHosted() || !prefix.matches("[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*"))
-                    throw new IOException("Invalid Pixels COS storage prefix/addressing");
-                storageUri = "cos://" + connection.bucket() + "/" + prefix + "/";
+                var base = PixelsConfig.storageUri(request.get("data_storage").getAsString());
+                storageUri = base + "/runs/" + java.util.UUID.randomUUID() + "/";
                 dataUri = storageUri + "data";
-                generated.put("enabled.storage.schemes", "file,cos");
-                generated.put("cos.region", connection.region()); generated.put("cos.endpoint", connection.endpoint());
-                generated.put("cos.access.key", ""); generated.put("cos.secret.key", "");
-                for (String key : List.of("access_key_env", "secret_key_env", "session_token_env"))
-                    if (profile.containsKey(key)) generated.put("sibench.cos." + key.replace('_', '.'),
-                            org.sibench.config.ConfigValues.string(profile, key));
                 retainData = request.has("retain_data") && request.get("retain_data").getAsBoolean();
+                if (base.getScheme().equals("file")) {
+                    Path storage = Path.of(java.net.URI.create(storageUri));
+                    // Persistent baseline files must never be inside disposable service state.
+                    if (storage.startsWith(run) || run.startsWith(Path.of(base)))
+                        throw new IOException("Pixels data_storage overlaps service state");
+                    Files.createDirectories(storage.getParent());
+                    Files.createDirectory(storage);
+                    if (!storage.toRealPath().equals(storage)) throw new IOException("Symbolic Pixels storage path");
+                }
             }
             generated.put("pixels.var.dir", run.resolve("var") + "/");
             generated.put("metadata.db.url", "jdbc:derby:" + run.resolve("var/pixels_metadata") + ";create=true");
@@ -333,12 +331,7 @@ public final class PixelsHost {
             for (var port : PixelsConfig.SERVICE_PORTS.entrySet())
                 generated.put(port.getKey(), Integer.toString(ports.get(port.getValue())));
             generated.put("etcd.hosts", address);
-            generated.put("retina.enable", "true");
-            generated.put("index.server.enabled", "true");
-            generated.put("enabled.single.point.index.schemes", "rocksdb");
-            generated.put("enabled.main.index.scheme", "sqlite");
-            generated.put("retina.storage.gc.enabled", "false");
-            generated.put("retina.upsert-mode.enabled", "false");
+            generated.putAll(PixelsConfig.REQUIRED);
             for (var path : Map.of("index.rocksdb.data.path", "index/rocksdb", "index.sqlite.path", "index/sqlite",
                     "index.mapdb.path", "index/mapdb", "index.base.location", "index/base", "cache.base.location", "cache",
                     "index.rocksdb.stats.path", "index/stats").entrySet())
@@ -348,8 +341,13 @@ public final class PixelsHost {
                 generated.put(folder.getKey(), storageUri == null ? "file://" + run.resolve(folder.getValue()) + "/"
                         : storageUri + folder.getValue() + "/");
             config = home.resolve("pixels.properties");
-            Files.writeString(config, properties(Files.readString(build.resolve("defaults/pixels.properties")), overlay, generated),
-                    StandardOpenOption.CREATE_NEW);
+            String effective = properties(Files.readString(build.resolve("defaults/pixels.properties")), overlay, generated);
+            var resolved = new java.util.Properties();
+            resolved.load(new java.io.StringReader(effective));
+            String scheme = java.net.URI.create(dataUri).getScheme();
+            if (!List.of(resolved.getProperty("enabled.storage.schemes").split(",")).containsAll(List.of("file", scheme)))
+                throw new IOException("enabled.storage.schemes must include file and " + scheme);
+            Files.writeString(config, effective, StandardOpenOption.CREATE_NEW);
             Files.createDirectories(run.resolve("var"));
             environment = Map.of("PIXELS_HOME", run.resolve("home").toString(), "PIXELS_CONFIG", config.toString(), "HOSTNAME", address);
 
@@ -363,14 +361,13 @@ public final class PixelsHost {
             if (storageUri != null) setup("init-storage", storageUri);
             if (request.has("baseline_max_timestamp")) setup("seed-timestamps", request.get("baseline_max_timestamp").getAsString());
             setup("init-meta");
-            var memory = request.getAsJsonObject("memory");
-            launch("coordinator", daemon(memory.get("coordinator_heap").getAsString(), "coordinator", List.of(), build.resolve("jars/pixels-daemon.jar").toString()),
+            launch("coordinator", daemon("coordinator", List.of(), build.resolve("jars/pixels-daemon.jar").toString()),
                     Map.of());
             await(address, ports.get("metadata"));
             var trace = request.get("trace").getAsBoolean()
                     ? List.of("-Dsibench.trace.endpoint=" + request.get("trace_endpoint").getAsString(),
                             "-Dsibench.trace.token=" + request.get("trace_token").getAsString()) : List.<String>of();
-            launch("retina", daemon(memory.get("retina_heap").getAsString(), "retina", trace,
+            launch("retina", daemon("retina", trace,
                     build.resolve("jars/sibench-pixels.jar") + ":" + build.resolve("jars/pixels-daemon.jar")),
                     // As upstream run-class.sh: the Retina library may link the JDK's libjawt.so.
                     Map.of("LD_LIBRARY_PATH", run.resolve("home/lib") + ":" + Path.of(System.getProperty("java.home"), "lib") + ":"
@@ -380,7 +377,7 @@ public final class PixelsHost {
         }
 
         private Map<String, ?> baseline(JsonObject request) throws Exception {
-            if (storageUri == null || stopped) throw new IOException("Baseline operations require an active COS session");
+            if (storageUri == null || stopped) throw new IOException("Baseline operations require an active storage session");
             String operation = request.get("op").getAsString();
             Path result = run.resolve(operation + ".json");
             if (operation.equals("export-baseline")) {
@@ -399,12 +396,11 @@ public final class PixelsHost {
             return Map.of("baseline", JsonParser.parseString(Files.readString(result)));
         }
 
-        private List<String> daemon(String heap, String role, List<String> options, String classpath) throws IOException {
-            var command = new ArrayList<>(List.of(java(), "-Xmx" + heap));
-            for (String line : Files.readAllLines(build.resolve("source/pixels/scripts/etc/" + role + "-jvm.config")))
-                for (String option : line.trim().split("\\s+")) if (!option.isEmpty() && !option.startsWith("-Xmx")) command.add(option);
+        private List<String> daemon(String role, List<String> options, String classpath) {
+            var command = new ArrayList<>(List.of(java()));
+            command.addAll(PixelsConfig.jvmOptions(jvm.get(role)));
             command.addAll(options);
-            command.addAll(List.of("-Dio.netty.leakDetection.level=advanced", "-Doperation=start", "-Drole=" + role, "-cp", classpath,
+            command.addAll(List.of("-Doperation=start", "-Drole=" + role, "-cp", classpath,
                     "io.pixelsdb.pixels.daemon.Pixels" + Character.toUpperCase(role.charAt(0)) + role.substring(1)));
             return command;
         }
@@ -432,8 +428,13 @@ public final class PixelsHost {
         }
 
         private String setup(String... arguments) throws Exception {
-            var command = new ArrayList<>(List.of(java(), "-Xmx4g", "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
-                    "--add-opens=java.base/java.nio=ALL-UNNAMED", "-cp",
+            return setupWithOptions(PixelsConfig.jvmOptions(jvm.get("setup")), arguments);
+        }
+
+        private String setupWithOptions(List<String> options, String... arguments) throws Exception {
+            var command = new ArrayList<>(List.of(java()));
+            command.addAll(options);
+            command.addAll(List.of("-cp",
                     build.resolve("jars/sibench-pixels.jar") + ":" + build.resolve("jars/pixels-cli.jar") + ":"
                             + build.resolve("jars/pixels-daemon.jar"), "org.sibench.pixels.PixelsSetup"));
             command.addAll(List.of(arguments));
@@ -488,6 +489,8 @@ public final class PixelsHost {
         }
 
         private Map<String, ?> load(JsonObject request) throws Exception {
+            var options = PixelsConfig.jvmOptions(jvm == null ? null : jvm.get("load"));
+            var load = PixelsConfig.loadOptions(org.sibench.config.ConfigValues.parse(request.get("options").toString()));
             var tables = new ArrayList<String>();
             for (var value : request.getAsJsonArray("tables")) {
                 String table = value.getAsString();
@@ -498,8 +501,8 @@ public final class PixelsHost {
                 }
                 tables.add(table);
             }
-            setup("load", request.get("schema").getAsString(), String.join(",", tables), run.resolve("load").toString(),
-                    request.get("rows_per_file").getAsString(), request.get("threads").getAsString(), run.resolve("loaded-rows.tsv").toString());
+            setupWithOptions(options, "load", request.get("schema").getAsString(), String.join(",", tables), run.resolve("load").toString(),
+                    write("load-options.json", GSON.toJson(load)).toString(), run.resolve("loaded-rows.tsv").toString());
             var rows = new LinkedHashMap<String, Long>();
             for (String line : Files.readAllLines(run.resolve("loaded-rows.tsv"))) {
                 String[] fields = line.split("\t");
@@ -543,7 +546,7 @@ public final class PixelsHost {
             if (run == null || !stopped || !processes.isEmpty()) throw new IOException("Pixels run has not stopped normally");
             if (storageUri != null && !retainData) {
                 try { setup("delete-storage", storageUri); }
-                catch (Exception failure) { throw new IOException("Cannot delete owned Pixels COS prefix: " + storageUri, failure); }
+                catch (Exception failure) { throw new IOException("Cannot delete owned Pixels storage prefix: " + storageUri, failure); }
             }
             Generation.deleteTree(run);
             run = null;
@@ -610,8 +613,12 @@ public final class PixelsHost {
      * name an upstream key, so a misspelled setting fails instead of being ignored.
      */
     static String properties(String defaults, Map<String, String> overrides, Map<String, String> generated) {
+        for (var entry : generated.entrySet())
+            if (overrides.containsKey(entry.getKey()) && !overrides.get(entry.getKey()).equals(entry.getValue()))
+                throw new IllegalArgumentException("Pixels property conflicts with managed run: " + entry.getKey());
         var pending = new LinkedHashMap<>(generated);
         var unknown = new LinkedHashMap<>(overrides);
+        for (String key : PixelsConfig.COS_ENV) if (unknown.containsKey(key)) pending.put(key, unknown.remove(key));
         var text = new StringBuilder();
         for (String line : defaults.lines().toList()) {
             int equals = line.indexOf('=');
@@ -619,11 +626,11 @@ public final class PixelsHost {
             if (key != null && (pending.containsKey(key) || unknown.containsKey(key))) {
                 String value = pending.containsKey(key) ? pending.remove(key) : unknown.get(key);
                 unknown.remove(key);
-                text.append(key).append('=').append(value).append('\n');
+                text.append(key).append('=').append(PixelsConfig.propertyValue(value)).append('\n');
             } else text.append(line).append('\n');
         }
         if (!unknown.isEmpty()) throw new IllegalArgumentException("Unknown Pixels properties: " + unknown.keySet());
-        pending.forEach((key, value) -> text.append(key).append('=').append(value).append('\n'));
+        pending.forEach((key, value) -> text.append(key).append('=').append(PixelsConfig.propertyValue(value)).append('\n'));
         return text.toString();
     }
 

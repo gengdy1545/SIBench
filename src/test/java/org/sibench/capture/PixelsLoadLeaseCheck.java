@@ -29,7 +29,7 @@ public class PixelsLoadLeaseCheck {
         Path output = Files.createTempDirectory(root.resolve("results/capture"), "pixels-load-lease-");
         try (var host = PixelsHost.local(build, output.resolve("pixels"), PixelsBuild.identity(build))) {
             var started = host.call(Map.of("op", "start", "run", "pixels", "overlay", Map.of(),
-                    "memory", Map.of("coordinator_heap", "1g", "retina_heap", "4g"), "trace", false), Duration.ofMinutes(10));
+                    "jvm", PixelsTestConfig.jvm(), "trace", false), Duration.ofMinutes(10));
             host.call(Map.of("op", "create", "schema", "postgres", "table", "leased",
                     "spec", "leased\tid\tid:bigint;name:varchar(8)\n"), Duration.ofMinutes(5));
             Path input = Files.createDirectories(Path.of(started.get("directory").getAsString(), "load/leased")).resolve("part-000000.tbl");
@@ -46,7 +46,7 @@ public class PixelsLoadLeaseCheck {
             });
             long begin = System.nanoTime();
             var loaded = host.call(Map.of("op", "load", "schema", "postgres", "tables", List.of("leased"),
-                    "rows_per_file", 1024, "threads", 1), Duration.ofMinutes(15));
+                    "options", PixelsTestConfig.load(1024)), Duration.ofMinutes(15));
             writer.join();
             assertTrue("LOAD must outlive one lease", Duration.ofNanos(System.nanoTime() - begin).compareTo(LEASE) > 0);
             assertEquals(4L, loaded.getAsJsonObject("rows").get("leased").getAsLong());
@@ -69,7 +69,7 @@ public class PixelsLoadLeaseCheck {
                 org.sibench.config.SibenchConfig.read(root.resolve("config/sibench.yaml")), org.sibench.config.Engine.PIXELS), "properties");
         try (var host = PixelsHost.local(build, output.resolve("pixels"), PixelsBuild.identity(build))) {
             var pixels = host.call(Map.of("op", "start", "run", "pixels", "overlay", overlay,
-                    "memory", Map.of("coordinator_heap", "1g", "retina_heap", "4g"), "trace", false), Duration.ofMinutes(10));
+                    "jvm", PixelsTestConfig.jvm(), "trace", false), Duration.ofMinutes(10));
             host.call(Map.of("op", "create", "schema", "postgres", "table", "baseline",
                     "spec", PixelsBaseline.targetSchema(PixelsInputs.inspect(source, data).schema().text())), timeout);
             Path input = Files.writeString(output.resolve("rejected.tbl"), "99|1|2300|0|2023-01-01 00:00:00|\\N\n");

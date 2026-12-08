@@ -51,13 +51,12 @@ public class CdcPreparationCheck {
         var yaml = new org.yaml.snakeyaml.Yaml();Path config = work.resolve("runtime.yaml"), engine = work.resolve("pixels.yaml"), benchmark = work.resolve("hybench.yaml");
         Files.writeString(benchmark, yaml.dump(profile));
         var pixels = new LinkedHashMap<>(parse(Files.readString(root.resolve("config/engine/pixels/pixels.yaml"))));
-        pixels.put("build_directory", build);pixels.put("memory", Map.of("coordinator_heap", "1g", "retina_heap", "1g", "sink_heap", "1g"));
-        pixels.put("properties", root.resolve("config/engine/pixels/pixels.properties").toString());
+        pixels.put("build_directory", build);pixels.put("jvm", PixelsTestConfig.jvmFiles(work));
+        pixels.put("properties", System.getProperty("sibench.pixels.properties", root.resolve("config/engine/pixels/pixels.properties").toString()));
         pixels.put("sink_properties", root.resolve("config/engine/pixels/pixels-sink.properties").toString());
         if (parallel) {
-            String storage = System.getProperty("sibench.storage.config");
-            assertNotNull("Set sibench.storage.config", storage);
-            pixels.put("load", Map.of("rows_per_file", 2000, "threads", 1));
+            assertNotNull("Set sibench.storage.config for artifact publication", System.getProperty("sibench.storage.config"));
+            pixels.put("load", PixelsTestConfig.load(2000));
             assertNotNull("Set sibench.storage.uri", System.getProperty("sibench.storage.uri"));
             pixels.put("data_storage", System.getProperty("sibench.storage.uri") + "/prepare-" + java.util.UUID.randomUUID());
         }
@@ -65,7 +64,6 @@ public class CdcPreparationCheck {
         var entry = org.sibench.config.BenchmarkFixtures.entry(benchmark,"postgres",work.resolve("trace"),workload);
         Files.writeString(config, yaml.dump(Map.of("schema_version", 1, "purpose", "sibench",
                 "benchmarks", Map.of("hybench", entry),
-                "object_storage", parallel ? object(SibenchConfig.read(root.resolve(System.getProperty("sibench.storage.config"))), "object_storage") : Map.of(),
                 "engines", Map.of("pixels", engine.toString(), "rocksdb", "/unavailable/engine-config.yaml"))));
         var output = new java.io.ByteArrayOutputStream();var errors = new java.io.ByteArrayOutputStream();
         int prepared = org.sibench.cli.Sibench.run(new String[] {"prepare-csv", "--root", root.toString(), config.toString(), work.resolve("csv").toString()},
