@@ -1,31 +1,36 @@
 # Plotting
 
-Figures use Trace manifests, Java analysis tables and replay reports. Trace decoding, key
-interpretation and transaction semantics remain in Java.
+Figures use Trace manifests, Java analysis tables and replay reports. SIBench decodes Trace
+records, interprets keys and applies transaction semantics. The plotters aggregate and display the
+exported counts.
 
-## Setup and inputs
+## Setup and configuration
 
-Requires Python 3.9+, Linux Libertine O and GNU `sort` for locality/coverage/concentration:
+Install Python 3.9+, the packages in `graph/requirements.txt` and the Linux Libertine O font.
+The access plots also use GNU `sort`.
 
 ```bash
 python3 -m pip install -r graph/requirements.txt
 sudo apt-get install fonts-linuxlibertine
 ```
 
-Build the SIBench JAR for Trace figures. Replay figures need only saved reports and plotting
-dependencies. [global_config.py](config/global_config.py) owns runtime/JAR paths, Trace
-names/labels, output directories and shared style; each `*_config.py` owns figure settings.
+Build the SIBench JAR using [the build instructions](../docs/build.md). The operation mix, access
+plots, access preparation and replay comparison use `trace-paths` to resolve every benchmark
+entry in [the runtime YAML](../config/sibench.yaml). Pass `--runtime` and `--jar` to override the
+defaults. To plot a subset, use a separate runtime YAML containing the desired entries. The
+operation mix, access preparation and access plots require the selected Trace manifests locally.
+Replay uses the selected names to locate saved reports. Update locality takes one analysis
+directory directly.
 
-Defaults select HyBench XP, both Sysbench mixes and YCSB A–F, matching [the
-runtime](../config/sibench.yaml). No Trace or measured figure is bundled. Each selected Trace must
-exist locally; plotting never generates or downloads it. Use [input
-transfer](../docs/generate.md#transfer-inputs) on another host.
+[Global configuration](config/global_config.py) defines shared paths, CSV chunk and sort limits,
+and the plotting style. Its `TRACE_LABELS` mapping controls labels and display order for known
+entries. Entries absent from the runtime are ignored. Unlisted entries follow in runtime order and
+use their entry names as labels. Each `<figure>_config.py` defines that figure's local settings.
+[Analysis preparation](config/analysis_config.py) sets the Java heap limit.
 
-Run scripts from any directory. Configured paths resolve from the repository root; CLI paths resolve
-from the working directory. Trace scripts accept `--runtime` and `--jar`.
-Locality/coverage/concentration also accept `--analysis-directory` and `--out`. Default output names
-are fixed and reruns overwrite figures; choose separate paths for comparisons. Analysis preparation
-rejects stale or mismatched inputs.
+Configured paths resolve from the repository root. Command-line paths resolve from the current
+working directory. Use `--out` to write figures to a separate directory for each comparison.
+Reruns overwrite matching figure files.
 
 ## Operation mix
 
@@ -33,93 +38,42 @@ rejects stale or mismatched inputs.
 python3 graph/scripts/trace/plot_operation_mix.py
 ```
 
-One stacked bar per Trace shows Get, Scan, Put and Delete shares across all exported
-primary/secondary requests. ReadGroup members count separately; baseline and transaction metadata
-are excluded. Counts come from manifests through [the summary tool](../scripts/summarize_trace.py),
-which rejects inconsistent totals. Absent operations disappear from the figure but retain zero rows
-in its CSV.
+Each bar shows the Get, Scan, Put and Delete shares of a Trace's exported workload requests,
+including primary and secondary indexes. ReadGroup members count separately. The
+[manifest summary tool](../scripts/summarize_trace.py) checks the recorded totals. The CSV includes
+zero-count operation rows and manifest hashes. Outputs are `operation_mix.{pdf,png,csv}`.
 
-Shares describe index requests after [write
-coalescing](../docs/trace.md#operations-and-index-expansion), not SQL statements or business
-transactions. Output: `operation_mix.{pdf,png,csv}`; CSV includes manifest identities.
-
-## Access locality
+## Access analysis and figures
 
 ```bash
 python3 graph/scripts/trace/prepare_analysis.py
 python3 graph/scripts/trace/plot_access_locality.py
-```
-
-Preparation runs `analyze-accesses` for each selected Trace. It validates input, loads the
-baseline/committed history into versioned local RocksDB, and executes reads at their recorded
-snapshot with private writes, rejecting result-count mismatches. Rerun preparation when Trace,
-analyzer or runtime changes; style changes need only plotting.
-
-For one entry:
-
-```bash
-java -jar build/sibench/sibench.jar analyze-accesses \
-  config/sibench.yaml hybench-xp results/analysis/trace/hybench-xp/accesses
-```
-
-`analysis.accesses.window_requests` defines windows (default 10,000 exported requests);
-`sort_memory_bytes` bounds each external sort. Exact `(table, primary key)` hits count returned
-Get/Scan rows and Put/Delete entries, including secondary maintenance. Scan returning N rows
-contributes N hits. This measures logical locality, not examined entries, physical I/O or
-compaction.
-
-| Figure | Meaning |
-| --- | --- |
-| Key-range heatmap | Default ten windows per column. Color is each interval's share of column hits, with a shared log scale; zero is blank. Integer keys use up to 256 equal-width intervals over observed span; other keys use canonical order and equal distinct-key counts. Same baseline/table/type shares boundaries. |
-| Window reuse | Share of hits after each key's first hit in the window, and share on keys hit by the same operation in the preceding window. First-window previous reuse is undefined; empty windows leave gaps. Write combines Put/Delete. |
-
-Both include the final partial window. Request-level reuse distances require ordered accesses;
-physical locality requires layout data.
-
-Under `results/analysis/trace/<name>/accesses/`, preparation writes `summary.json`,
-`table-<id>.csv.gz` (`window,pk,key,get_hits,scan_hits,put_hits,delete_hits`), `analysis.log` and
-`preparation.json` binding config, command and JAR. `key` is canonical hex. Figures go to
-`results/plots/trace/<name>/table-<id>/access_{get,scan,write}.{pdf,png}`. Temporary analysis state
-is deleted on success and retained on failure.
-
-Preparation caps Java heap at 2 GiB; native memory is separate. Extraction uses disk sorts and a
-65,536-entry lookup cache. Plotting streams batches into bounded heatmaps and retains
-current/previous windows for exact matching. Noninteger keys need temporary disk for distinct-key
-sorting.
-
-## Cumulative access coverage
-
-```bash
 java -jar build/sibench/sibench.jar count-access-keys config/sibench.yaml \
   > results/analysis/trace/access_key_counts.json
 python3 graph/scripts/trace/plot_access_coverage.py
-```
-
-Run access preparation first. Coverage counts distinct `(table, PK)` pairs returned by Get/Scan up
-to each window. Its fixed denominator is the union of keys in baseline and workload Puts, including
-private contexts. Repeated Puts, deletion and reinsertion do not change that union. Empty universes
-have undefined percentages.
-
-The x-axis counts all exported workload requests; both axes are logarithmic. CSV retains zero-read
-prefixes, final partial window, integer counts, percentages and manifest hashes. The plotter
-verifies key-count/access identities and reconciles hit totals. `count-access-keys` validates
-streams without replaying reads, shares sorts for identical baselines and uses the configured sort
-budget. Append benchmark names to count a subset. Outputs: `access_coverage.{pdf,png,csv}`.
-
-## Access concentration
-
-```bash
 python3 graph/scripts/trace/plot_access_concentration.py
 ```
 
-Uses the same access extraction and key-count receipt. Keys are ranked by total Get/Scan/Put/Delete
-hits; zero-hit keys stay in the denominator. A Scan contributes one hit per returned row. Temporary
-disk holds per-table counts.
+Preparation calls `analyze-accesses` for each selected Trace. The analyzer uses the recorded
+snapshots and private writes and checks read result counts. Use `--analysis-directory` on
+preparation and the access plotters to share a directory other than the default
+`results/analysis/trace`. Put `access_key_counts.json` in that directory for coverage and
+concentration. Rerun preparation if a Trace manifest, the runtime YAML or the JAR changes.
 
-The x-axis is the top-ranked share of keys (logarithmic); y is their share of hits (linear). The 90%
-guide uses the first whole-key rank meeting that threshold. CSV retains exact counts/threshold;
-rendering samples additional display points between equal-frequency ranks. Outputs:
-`access_concentration.{pdf,png,csv}`.
+Each `<entry>/accesses/` directory contains `summary.json`, `preparation.json`, `analysis.log`
+and `table-<id>.csv.gz`. The CSV records one row per request window and exact table/primary key,
+with separate Get, Scan, Put and Delete counts. A Scan contributes one hit per returned row.
+`analysis.accesses.window_requests` and `sort_memory_bytes` in the runtime YAML set the analysis
+window and sort budget. Plots include the final partial window.
+
+| Figure | What it shows |
+| --- | --- |
+| Access locality | Per-table Get, Scan and combined Put/Delete heatmaps and reuse curves in `<entry>/table-<id>/access_{get,scan,write}.{pdf,png}`. Heatmap columns combine ten windows by default, with up to 256 key intervals and a shared log color scale. Integer intervals span observed key values. Other intervals divide the observed keys by canonical rank. Tables with the same baseline, name and key type share intervals. Reuse shows repeat hits within a window and hits on keys accessed by the same plotted operation in the preceding window. |
+| Access coverage | Cumulative distinct primary keys returned by Get or Scan through each window in `access_coverage.{pdf,png,csv}`. The denominator is the union of keys in the baseline and workload Puts, including private writes. The log axes show cumulative requests and key coverage. The CSV retains zero-read prefixes. |
+| Access concentration | Share of Get, Scan, Put and Delete hits held by the most-accessed keys in `access_concentration.{pdf,png,csv}`. The key-share axis is logarithmic and includes zero-hit keys in the denominator. The guide marks the first whole-key rank that reaches 90% of hits. |
+
+These figures describe logical index accesses. Measuring physical locality requires storage layout
+and I/O evidence.
 
 ## Replay performance
 
@@ -127,45 +81,37 @@ rendering samples additional display points between equal-frequency ranks. Outpu
 python3 graph/scripts/replay/plot_replay_performance.py --results path/to/sweep
 ```
 
-[replay_performance_config.py](config/replay_performance_config.py) selects deployments and metrics.
-Each `<trace>/<deployment>/report.json` needs its `report.json.index-manifest.json` sidecar. Trace
-selection is shared with other plots; deployment directory names (default `rocksdb_cloud_efs`,
-`slatedb`, `relive`) describe storage layouts, not new service backend identifiers.
+Put each saved `report.json` and its `report.json.index-manifest.json` sidecar under
+`<entry>/<deployment>/` in the sweep. [Replay figure
+configuration](config/replay_performance_config.py) defines deployment directories and plotted
+metrics. The plotter checks report status, metric values and comparison identities across
+deployments for each Trace.
 
-Six panels show baseline/workload operation throughput and read/write RPC P50/P99. Read combines
-Get/Scan; a WriteBatch contributes one write-latency sample regardless of its operation count.
-Latencies use log axes; unsampled metrics (such as YCSB-C writes) show n/a. Missing/failed reports,
-invalid measurements and nonpositive sampled latencies fail. For each Trace, mismatched
-baseline/workload identities, value modes, source-version coverage, replay settings or ACK/WAL
-policies also fail.
-
-`--results` and `--out` override directories. Output defaults to
-`results/plots/replay/replay_performance.{pdf,png,csv}`. CSV retains source units (operations/s or
-ms), report SHA-256 and empty values for unsampled latencies. These checks do not establish resource
-parity, remote durability or exact values; retain [comparison
-evidence](../docs/index-service.md#comparison-requirements).
+The six panels show baseline and workload throughput and read and write RPC P50 and P99.
+Reads combine Get and Scan. Each WriteBatch contributes one write-latency sample. Latency axes
+are logarithmic and unsampled metrics show `n/a`. Outputs are `replay_performance.{pdf,png,csv}`.
+The CSV preserves operations/s, milliseconds and report hashes. See the
+[comparison requirements](../docs/index-service.md#compare-services-fairly) for the evidence to
+retain with a sweep.
 
 ## Update locality
 
 ```bash
 java -jar build/sibench/sibench.jar analyze-locality \
-  config/sibench.yaml hybench-xp results/analysis/trace/hybench-xp
+  config/sibench.yaml hybench-tp results/analysis/trace/hybench-tp/locality
 python3 graph/scripts/trace/plot_update_locality.py \
-  results/analysis/trace/hybench-xp --out results/plots/trace/hybench-xp
+  results/analysis/trace/hybench-tp/locality --out results/plots/trace/hybench-tp
 ```
 
-Reads `summary.json`, `windows.csv` and `heatmap.csv.gz`; optional `l0-batches.csv` adds static
-L0/L1 overlap estimates. Outputs include per-index heatmaps, block coverage and business coverage.
-These are layout estimates, not measured SST or compaction behavior. Default output:
-`results/plots/trace/locality/`.
+Pass the directory containing `summary.json`, `windows.csv` and `heatmap.csv.gz` from
+`analyze-locality`. Per-index figures show update counts by window and ordered block bin, plus
+cumulative and per-window block coverage. A combined figure shows business-change coverage.
+When present, `l0-batches.csv` adds plots of assumed L0 overlap with a static L1 layout. These
+figures show layout estimates. Use engine measurements for SST layout and compaction behavior.
 
-## Style and validation
+## Validate a plot change
 
-Shared style defines single/double-column widths, Linux Libertine O typography, categorical colors
-and `magma` heatmaps. Figure configs set height and overrides. Exports preserve canvas size with 1
-mm constrained-layout padding; do not use `bbox_inches="tight"`. Scripts use `Agg`, create output
-directories and close figures. Defaults are embedded-font PDF and 300-DPI PNG.
-
-Run the affected scripts above with bounded existing inputs and a separate output directory.
-Check that they complete, inspect the PNG/PDF files, and reconcile exported CSV counts with the
-input reports. Plotting has no dedicated test suite; Java tests cover Trace analysis semantics.
+Run each affected entry point on bounded inputs with a separate output directory. Inspect its
+PDF and PNG and compare exported CSV values with the input counts or reports. The shared style
+preserves single- and double-column canvas widths, uses 1 mm layout padding and exports PDF and
+300-DPI PNG. Java tests cover Trace analysis semantics.

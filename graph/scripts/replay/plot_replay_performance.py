@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Plot load and workload throughput and read/write RPC latency per Trace and backend from replay reports."""
 
-import argparse
 import csv
 import hashlib
 import json
@@ -9,15 +8,12 @@ import math
 from pathlib import Path
 import sys
 
-import matplotlib
-
-matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "trace"))
-from _common import ROOT, save_figure
+from _common import resolve_path, save_figure, trace_argument_parser, trace_entries
 from graph.config import global_config
 from graph.config import replay_performance_config as style
 
@@ -66,7 +62,7 @@ def load_results(results, traces, backends, metrics):
                 if (type(value) not in (int, float) or not math.isfinite(value) or value < 0
                         or (metric["scale"] == "log" and value == 0)):
                     raise ValueError(f"Invalid replay metric {metric['name']}: {path}")
-                values[metric["name"]] = value / metric["divisor"]
+                values[metric["name"]] = value
             table[(trace["name"], backend["name"])] = (values, hashlib.sha256(data).hexdigest())
     return table
 
@@ -78,21 +74,21 @@ def plot(table, traces, backends, metrics):
     centers = np.arange(len(traces))
     width = style.GROUP_WIDTH / len(backends)
     for ax, metric in zip(axes, metrics):
+        missing = []
         for i, backend in enumerate(backends):
             x = centers - style.GROUP_WIDTH / 2 + (i + 0.5) * width
             values = [table[(t["name"], backend["name"])][0][metric["name"]] for t in traces]
-            ax.bar(x, values, width, label=backend["label"], hatch=backend["hatch"],
+            missing.extend(x[np.isnan(values)])
+            ax.bar(x, np.asarray(values) / metric["divisor"], width, label=backend["label"], hatch=backend["hatch"],
                    color=global_config.COLOR_PALETTE[i], **style.BAR_STYLE)
         ax.set_yscale(metric["scale"])
         if metric["scale"] == "log":
             ax.yaxis.set_major_locator(LogLocator(subs=style.LOG_TICK_SUBS))
             ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:g}"))
             ax.yaxis.set_minor_formatter(NullFormatter())
-        for i, backend in enumerate(backends):
-            x = centers - style.GROUP_WIDTH / 2 + (i + 0.5) * width
-            for xi, t in zip(x, traces):
-                if math.isnan(table[(t["name"], backend["name"])][0][metric["name"]]):
-                    ax.text(xi, ax.get_ylim()[0], style.MISSING_LABEL, **style.MISSING_LABEL_STYLE)
+        bottom = ax.get_ylim()[0]
+        for x in missing:
+            ax.text(x, bottom, style.MISSING_LABEL, **style.MISSING_LABEL_STYLE)
         ax.set_ylabel(metric["label"])
         ax.grid(**style.GRID_STYLE)
     axes[-1].set_xticks(centers, [t["label"] for t in traces], **style.X_TICK_LABEL_STYLE)
@@ -101,24 +97,25 @@ def plot(table, traces, backends, metrics):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = trace_argument_parser(__doc__)
     parser.add_argument("--results", type=Path, help="sweep directory (default: RESULTS_DIRECTORY in replay_performance_config.py)")
-    parser.add_argument("--out", type=Path, help="output directory (default: REPLAY_PLOT_DIRECTORY in global_config.py)")
+    parser.add_argument("--out", type=Path, help="output directory (default: PLOT_DIRECTORY in replay_performance_config.py)")
     arguments = parser.parse_args()
-    # Command-line paths are relative to the working directory; ROOT / absolute keeps them unchanged.
-    results = ROOT / (arguments.results.resolve() if arguments.results else style.RESULTS_DIRECTORY)
-    out = ROOT / (arguments.out.resolve() if arguments.out else global_config.REPLAY_PLOT_DIRECTORY) / style.OUTPUT_NAME
-    table = load_results(results, global_config.TRACES, style.BACKENDS, style.METRICS)
-    fig = plot(table, global_config.TRACES, style.BACKENDS, style.METRICS)
+    results = resolve_path(arguments.results, style.RESULTS_DIRECTORY)
+    out = resolve_path(arguments.out, style.PLOT_DIRECTORY) / style.OUTPUT_NAME
+    runtime = resolve_path(arguments.runtime, global_config.RUNTIME_CONFIG)
+    jar = resolve_path(arguments.jar, global_config.SIBENCH_JAR)
+    traces = trace_entries(runtime, jar)
+    table = load_results(results, traces, style.BACKENDS, style.METRICS)
+    fig = plot(table, traces, style.BACKENDS, style.METRICS)
     save_figure(fig, out)
-    plt.close(fig)
     with out.with_suffix(".csv").open("w", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(("trace", "backend", "metric", "value", "report_sha256"))
         for (trace, backend), (values, digest) in table.items():
             for metric in style.METRICS:
                 value = values[metric["name"]]
-                writer.writerow((trace, backend, metric["name"], "" if math.isnan(value) else value * metric["divisor"], digest))
+                writer.writerow((trace, backend, metric["name"], "" if math.isnan(value) else value, digest))
     print(out)
 
 

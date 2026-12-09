@@ -1,29 +1,37 @@
 package org.sibench.replay;
 
-import org.sibench.adapters.TraceRequests;
-import org.sibench.adapters.proto.TraceOperation;
-import org.sibench.capture.IndexOperationTrace;
-import org.sibench.capture.IndexOperationTrace.Operation;
-import org.sibench.trace.IndexKey;
-
 import java.io.IOException;
 import java.math.BigInteger;
 import java.util.*;
 import java.util.concurrent.*;
+import org.sibench.adapters.proto.TraceOperation;
+import org.sibench.trace.IndexKey;
+import org.sibench.trace.IndexOperationTrace;
+import org.sibench.trace.IndexOperationTrace.Operation;
 
 /** Global Trace-order sender: complete write batches, round-robin clients and ACK dependencies. */
 public final class ReplayDispatcher implements AutoCloseable {
-    private record Entry(Operation operation, TraceOperation stored, long arrived, boolean measured, WriteKey writeKey) {}
+    private record Entry(
+            Operation operation,
+            TraceOperation stored,
+            long arrived,
+            boolean measured,
+            WriteKey writeKey) {}
+
     private record WriteKey(int table, int index, IndexKey indexedValue, IndexKey key) {
-        static WriteKey of(Operation o) { return new WriteKey(o.table(), o.index(), o.indexedValue(), o.key()); }
+        static WriteKey of(Operation o) {
+            return new WriteKey(o.table(), o.index(), o.indexedValue(), o.key());
+        }
     }
 
     private static final class Transaction {
         final long version, precedingVersion;
         long started, pendingOperations, pendingWrites;
         boolean sealed, warmup, writesComplete, complete;
+
         Transaction(long version, long precedingVersion) {
-            this.version = version; this.precedingVersion = precedingVersion;
+            this.version = version;
+            this.precedingVersion = precedingVersion;
         }
     }
 
@@ -36,18 +44,42 @@ public final class ReplayDispatcher implements AutoCloseable {
         final boolean write;
         boolean failed;
         long businessCompleted = -1;
-        Pending(long deadline, long started, CompletableFuture<Void> response, int clientId,
-                List<Entry> entries, Transaction transaction) {
-            this.deadline = deadline; this.started = started; this.response = response;
-            this.clientId = clientId; this.entries = entries; this.transaction = transaction;
+
+        Pending(
+                long deadline,
+                long started,
+                CompletableFuture<Void> response,
+                int clientId,
+                List<Entry> entries,
+                Transaction transaction) {
+            this.deadline = deadline;
+            this.started = started;
+            this.response = response;
+            this.clientId = clientId;
+            this.entries = entries;
+            this.transaction = transaction;
             this.write = entries.get(0).operation().kind() != IndexOperationTrace.SEARCH;
         }
-        int members() { return entries.size(); }
+
+        int members() {
+            return entries.size();
+        }
+
         String description() {
             var operation = entries.get(0).operation();
-            return "client " + clientId + ", source event " + operation.sourceEvent()
-                    + ", " + IndexOperationTrace.kindName(operation.kind()) + ", transaction " + operation.transactionId()
-                    + ", version " + operation.version() + ", " + members() + " operations";
+            return "client "
+                    + clientId
+                    + ", source event "
+                    + operation.sourceEvent()
+                    + ", "
+                    + IndexOperationTrace.kindName(operation.kind())
+                    + ", transaction "
+                    + operation.transactionId()
+                    + ", version "
+                    + operation.version()
+                    + ", "
+                    + members()
+                    + " operations";
         }
     }
 
@@ -82,7 +114,8 @@ public final class ReplayDispatcher implements AutoCloseable {
             report.put("percentile_relative_error_bound", 1.0 / 1024);
             report.put("exact_below_ns", 2048);
             report.put("mean_and_max", "unquantized");
-            // Mergeable across runs: [bucket, count] pairs; bucket b < 2048 holds b ns, else upper bound as in percentile.
+            // Mergeable across runs: [bucket, count] pairs; bucket b < 2048 holds b ns, else upper
+            // bound as in percentile.
             var sparse = new ArrayList<long[]>();
             for (int bucket = 0; bucket < buckets.length; bucket++)
                 if (buckets[bucket] != 0) sparse.add(new long[] {bucket, buckets[bucket]});
@@ -99,8 +132,11 @@ public final class ReplayDispatcher implements AutoCloseable {
                 seen += buckets[bucket];
                 if (seen >= target) {
                     int shift = Math.max(0, (bucket >>> 10) - 1);
-                    long upper = bucket < 2048 ? bucket
-                            : ((long) (1024 + (bucket & 1023)) << shift) | ((1L << shift) - 1);
+                    long upper =
+                            bucket < 2048
+                                    ? bucket
+                                    : ((long) (1024 + (bucket & 1023)) << shift)
+                                            | ((1L << shift) - 1);
                     return Math.min(upper, maximumNanos) / 1e6;
                 }
             }
@@ -116,20 +152,43 @@ public final class ReplayDispatcher implements AutoCloseable {
     private final BitSet workUnits = new BitSet();
     private final Map<Long, Pending> inFlight = new LinkedHashMap<>();
     private final Map<WriteKey, Pending> writeTails = new HashMap<>();
+
     /** Outstanding write RPCs by version, including ungrouped version-zero baseline writes. */
     private final NavigableMap<Long, Integer> pendingWriteVersions = new TreeMap<>();
+
     private final NavigableMap<Long, Transaction> unfinishedWrites = new TreeMap<>();
     private final List<Entry> bufferedWrites = new ArrayList<>();
     private final Set<WriteKey> bufferedKeys = new HashSet<>();
     private int bufferedBytes, groupRemaining, groupClient;
     private Transaction transaction;
-    private long lastTransactionVersion, writeCompletionVersion, transactionCount, writtenTransactions, completedTransactions;
+    private long lastTransactionVersion,
+            writeCompletionVersion,
+            transactionCount,
+            writtenTransactions,
+            completedTransactions;
     private final Latency transactionLatency = new Latency();
-    private final Latency writeLatency = new Latency(), searchLatency = new Latency(), searchArrivalLatency = new Latency();
-    private long sent, sendingUnits, operationsSent, admitted, completed, completedOperations, measuredCompleted;
-    private long firstSend, lastSend, lastCompletion, measuredStart, measuredLastSend, measuredLastCompletion;
+    private final Latency writeLatency = new Latency(),
+            searchLatency = new Latency(),
+            searchArrivalLatency = new Latency();
+    private long sent,
+            sendingUnits,
+            operationsSent,
+            admitted,
+            completed,
+            completedOperations,
+            measuredCompleted;
+    private long firstSend,
+            lastSend,
+            lastCompletion,
+            measuredStart,
+            measuredLastSend,
+            measuredLastCompletion;
     private long inFlightMembers, peakInFlight, peakCompletionGroups, workUnitCount, orderChecksum;
-    private long backpressureNanos, dependencyWaitNanos, drainNanos, failedOperations, timedOutOperations;
+    private long backpressureNanos,
+            dependencyWaitNanos,
+            drainNanos,
+            failedOperations,
+            timedOutOperations;
     private long writeCalls, batchedWriteCalls, batchedOperations, largestBatch, largestBatchBytes;
     private boolean measurementStarted;
     private IOException failure;
@@ -138,14 +197,19 @@ public final class ReplayDispatcher implements AutoCloseable {
     private Thread owner;
 
     public ReplayDispatcher(ReplayConfig config, ReplayTarget.Factory factory, long warmup) {
-        this.config = config; this.factory = Objects.requireNonNull(factory); this.warmup = warmup;
+        this.config = config;
+        this.factory = Objects.requireNonNull(factory);
+        this.warmup = warmup;
     }
 
     private synchronized void checkSender() throws IOException {
         if (owner == null) owner = Thread.currentThread();
-        if (owner != Thread.currentThread()) throw new IOException("Only one sending thread is allowed");
+        if (owner != Thread.currentThread())
+            throw new IOException("Only one sending thread is allowed");
         if (closed) throw new IOException("Dispatcher is closed");
-        synchronized (inFlight) { checkFailure(); }
+        synchronized (inFlight) {
+            checkFailure();
+        }
     }
 
     static void requireWorkUnit(Operation operation) throws IOException {
@@ -159,8 +223,12 @@ public final class ReplayDispatcher implements AutoCloseable {
             var first = inFlight.entrySet().iterator().next();
             if (first.getValue().deadline <= System.nanoTime()) {
                 recordFailure(first.getValue(), true);
-                throw fail(new IOException("Service response timeout at dispatch " + first.getKey()
-                        + ": " + first.getValue().description()));
+                throw fail(
+                        new IOException(
+                                "Service response timeout at dispatch "
+                                        + first.getKey()
+                                        + ": "
+                                        + first.getValue().description()));
             }
         }
     }
@@ -189,7 +257,8 @@ public final class ReplayDispatcher implements AutoCloseable {
     /** Sends the transaction's final partial batch without waiting for unrelated ACKs. */
     public void endTransaction() throws IOException {
         checkSender();
-        if (transaction == null || groupRemaining != 0) throw new IOException("Incomplete replay transaction");
+        if (transaction == null || groupRemaining != 0)
+            throw new IOException("Incomplete replay transaction");
         flushWrites();
         synchronized (inFlight) {
             transaction.sealed = true;
@@ -212,16 +281,25 @@ public final class ReplayDispatcher implements AutoCloseable {
         if (tx.pendingOperations == 0 && !tx.complete) {
             tx.complete = true;
             completedTransactions++;
-            if (tx.started != 0 && !tx.warmup) transactionLatency.add(System.nanoTime() - tx.started);
+            if (tx.started != 0 && !tx.warmup)
+                transactionLatency.add(System.nanoTime() - tx.started);
         }
-        writeCompletionVersion = unfinishedWrites.isEmpty() ? lastTransactionVersion
-                : unfinishedWrites.firstEntry().getValue().precedingVersion;
+        writeCompletionVersion =
+                unfinishedWrites.isEmpty()
+                        ? lastTransactionVersion
+                        : unfinishedWrites.firstEntry().getValue().precedingVersion;
     }
 
     public void send(Operation operation, TraceOperation stored) throws IOException {
-        try { accept(operation, stored); }
-        catch (IOException | RuntimeException error) {
-            synchronized (inFlight) { throw fail(error instanceof IOException io ? io : new IOException("Invalid dispatch", error)); }
+        try {
+            accept(operation, stored);
+        } catch (IOException | RuntimeException error) {
+            synchronized (inFlight) {
+                throw fail(
+                        error instanceof IOException io
+                                ? io
+                                : new IOException("Invalid dispatch", error));
+            }
         }
     }
 
@@ -229,8 +307,15 @@ public final class ReplayDispatcher implements AutoCloseable {
         long arrived = System.nanoTime();
         checkSender();
         requireWorkUnit(operation);
-        var entry = new Entry(operation, stored, arrived, admitted++ >= warmup,
-                operation.kind() == IndexOperationTrace.SEARCH ? null : WriteKey.of(operation));
+        var entry =
+                new Entry(
+                        operation,
+                        stored,
+                        arrived,
+                        admitted++ >= warmup,
+                        operation.kind() == IndexOperationTrace.SEARCH
+                                ? null
+                                : WriteKey.of(operation));
         if (operation.kind() == IndexOperationTrace.SEARCH) {
             flushWrites();
             boolean member = operation.grouped() && operation.expansionPosition() > 0;
@@ -241,8 +326,12 @@ public final class ReplayDispatcher implements AutoCloseable {
             } else {
                 if (groupRemaining != 0) throw new IOException("Incomplete search group");
                 int size = operation.grouped() ? operation.expansionSize() : 1;
-                if (size > config.maxInFlight()) throw new IOException("Search group has " + size
-                        + " members, exceeding max_in_flight=" + config.maxInFlight());
+                if (size > config.maxInFlight())
+                    throw new IOException(
+                            "Search group has "
+                                    + size
+                                    + " members, exceeding max_in_flight="
+                                    + config.maxInFlight());
                 awaitDependencies(() -> hasPendingWrites(operation.readTimestamp()));
                 groupClient = nextClient();
                 groupRemaining = size - 1;
@@ -252,7 +341,8 @@ public final class ReplayDispatcher implements AutoCloseable {
         }
         if (groupRemaining != 0) throw new IOException("Incomplete search group");
         int bytes = TraceRequests.writeBatchMemberBytes(operation, stored);
-        if (bytes > config.writeBatchBytes()) throw new IOException("Write exceeds write_batch_bytes");
+        if (bytes > config.writeBatchBytes())
+            throw new IOException("Write exceeds write_batch_bytes");
         if (!bufferedWrites.isEmpty()) {
             var first = bufferedWrites.get(0);
             if (first.operation().transactionId() != operation.transactionId()
@@ -267,28 +357,40 @@ public final class ReplayDispatcher implements AutoCloseable {
         if (bufferedWrites.size() == config.writeBatchOperations()) flushWrites();
     }
 
-    private int nextClient() { return (int) (sendingUnits++ % config.clientCount()); }
+    private int nextClient() {
+        return (int) (sendingUnits++ % config.clientCount());
+    }
 
     private void flushWrites() throws IOException {
         if (bufferedWrites.isEmpty()) return;
         awaitDependencies(() -> bufferedKeys.stream().anyMatch(writeTails::containsKey));
         var batch = List.copyOf(bufferedWrites);
         int bytes = bufferedBytes;
-        bufferedWrites.clear(); bufferedKeys.clear(); bufferedBytes = 0;
+        bufferedWrites.clear();
+        bufferedKeys.clear();
+        bufferedBytes = 0;
         dispatch(batch, nextClient(), batch.size(), true);
         writeCalls++;
-        if (batch.size() > 1) { batchedWriteCalls++; batchedOperations += batch.size(); }
+        if (batch.size() > 1) {
+            batchedWriteCalls++;
+            batchedOperations += batch.size();
+        }
         largestBatch = Math.max(largestBatch, batch.size());
         largestBatchBytes = Math.max(largestBatchBytes, bytes);
     }
 
-    /** The head stays in place while a dependency is pending; later Trace requests cannot overtake. */
+    /**
+     * The head stays in place while a dependency is pending; later Trace requests cannot overtake.
+     */
     private void awaitDependencies(java.util.function.BooleanSupplier blocked) throws IOException {
         synchronized (inFlight) {
             checkFailure();
             if (!blocked.getAsBoolean()) return;
             long start = System.nanoTime();
-            while (blocked.getAsBoolean()) { checkFailure(); waitForResponse(); }
+            while (blocked.getAsBoolean()) {
+                checkFailure();
+                waitForResponse();
+            }
             dependencyWaitNanos += System.nanoTime() - start;
             checkFailure();
         }
@@ -298,32 +400,47 @@ public final class ReplayDispatcher implements AutoCloseable {
         return !pendingWriteVersions.isEmpty() && pendingWriteVersions.firstKey() <= readTimestamp;
     }
 
-    private void dispatch(List<Entry> entries, int clientId, int admissionSize, boolean unitHead) throws IOException {
+    private void dispatch(List<Entry> entries, int clientId, int admissionSize, boolean unitHead)
+            throws IOException {
         synchronized (inFlight) {
-            long wait = inFlightMembers > config.maxInFlight() - admissionSize ? System.nanoTime() : 0;
-            while (inFlightMembers > config.maxInFlight() - admissionSize) { checkFailure(); waitForResponse(); }
+            long wait =
+                    inFlightMembers > config.maxInFlight() - admissionSize ? System.nanoTime() : 0;
+            while (inFlightMembers > config.maxInFlight() - admissionSize) {
+                checkFailure();
+                waitForResponse();
+            }
             if (wait != 0) backpressureNanos += System.nanoTime() - wait;
             checkFailure();
         }
         try {
             ReplayTarget client = clients.get(clientId);
-            if (client == null) { client = Objects.requireNonNull(factory.open(clientId)); clients.put(clientId, client); }
+            if (client == null) {
+                client = Objects.requireNonNull(factory.open(clientId));
+                clients.put(clientId, client);
+            }
             long sequence = sent + 1;
             long started = System.nanoTime();
             long deadline = started + TimeUnit.SECONDS.toNanos(config.requestTimeoutSeconds());
             boolean measured = entries.get(0).measured();
             if (operationsSent == 0) firstSend = started;
             synchronized (inFlight) {
-                if (measured && !measurementStarted) { measuredStart = started; measurementStarted = true; }
+                if (measured && !measurementStarted) {
+                    measuredStart = started;
+                    measurementStarted = true;
+                }
                 if (transaction != null) {
                     if (transaction.started == 0) transaction.started = started;
                     transaction.warmup |= !measured;
                 }
             }
-            ReplayTarget.SendHandle handle = entries.size() == 1
-                    ? client.send(sequence, entries.get(0).operation(), entries.get(0).stored())
-                    : client.sendBatch(sequence, entries.stream().map(Entry::operation).toList(),
-                            entries.stream().map(Entry::stored).toList());
+            ReplayTarget.SendHandle handle =
+                    entries.size() == 1
+                            ? client.send(
+                                    sequence, entries.get(0).operation(), entries.get(0).stored())
+                            : client.sendBatch(
+                                    sequence,
+                                    entries.stream().map(Entry::operation).toList(),
+                                    entries.stream().map(Entry::stored).toList());
             localSend = handle.sent().toCompletableFuture();
             var response = handle.response().toCompletableFuture();
             var pending = new Pending(deadline, started, response, clientId, entries, transaction);
@@ -333,7 +450,8 @@ public final class ReplayDispatcher implements AutoCloseable {
                 peakInFlight = Math.max(peakInFlight, inFlightMembers);
                 peakCompletionGroups = Math.max(peakCompletionGroups, inFlight.size());
                 if (pending.write) {
-                    pendingWriteVersions.merge(entries.get(0).operation().version(), 1, Integer::sum);
+                    pendingWriteVersions.merge(
+                            entries.get(0).operation().version(), 1, Integer::sum);
                     for (var entry : entries) writeTails.put(entry.writeKey(), pending);
                 }
                 if (transaction != null) {
@@ -346,51 +464,81 @@ public final class ReplayDispatcher implements AutoCloseable {
             }
             CompletableFuture<Void> validated = response;
             if (handle.businessResponse() != handle.response()) {
-                var timed = handle.businessResponse().handle((unused, error) -> {
-                    synchronized (inFlight) { pending.businessCompleted = System.nanoTime(); }
-                    return null;
-                });
+                var timed =
+                        handle.businessResponse()
+                                .handle(
+                                        (unused, error) -> {
+                                            synchronized (inFlight) {
+                                                pending.businessCompleted = System.nanoTime();
+                                            }
+                                            return null;
+                                        });
                 validated = response.thenCombine(timed, (unused, time) -> null);
             }
-            validated.whenComplete((unused, error) -> {
-                synchronized (inFlight) {
-                    if (inFlight.remove(sequence) == null) return;
-                    inFlightMembers -= pending.members();
-                    if (pending.write) {
-                        pendingWriteVersions.compute(pending.entries.get(0).operation().version(),
-                                (version, count) -> count == 1 ? null : count - 1);
-                        for (var entry : pending.entries) writeTails.remove(entry.writeKey(), pending);
-                    }
-                    if (error != null && !closed) {
-                        recordFailure(pending, false);
-                        fail(new IOException("Service response failed at dispatch " + sequence + ", client " + clientId, error));
-                    } else if (!closed) {
-                        if (deadline <= System.nanoTime()) {
-                            recordFailure(pending, true);
-                            fail(new IOException("Service response timeout at dispatch " + sequence + ", client " + clientId));
-                        } else {
-                            long now = System.nanoTime();
-                            if (pending.businessCompleted < 0) pending.businessCompleted = now;
-                            completed++; completedOperations += pending.members();
-                            lastCompletion = now;
-                            // Writes are cut at warmup; every read RPC has exactly one entry.
-                            long measuredMembers = pending.entries.get(0).measured() ? pending.members() : 0;
-                            measuredCompleted += measuredMembers;
-                            if (measuredMembers != 0) {
-                                measuredLastCompletion = now;
-                                (pending.write ? writeLatency : searchLatency).add(pending.businessCompleted - started);
-                                if (!pending.write) searchArrivalLatency.add(pending.businessCompleted - entries.get(0).arrived());
+            validated.whenComplete(
+                    (unused, error) -> {
+                        synchronized (inFlight) {
+                            if (inFlight.remove(sequence) == null) return;
+                            inFlightMembers -= pending.members();
+                            if (pending.write) {
+                                pendingWriteVersions.compute(
+                                        pending.entries.get(0).operation().version(),
+                                        (version, count) -> count == 1 ? null : count - 1);
+                                for (var entry : pending.entries)
+                                    writeTails.remove(entry.writeKey(), pending);
                             }
-                            if (pending.transaction != null) {
-                                pending.transaction.pendingOperations -= pending.members();
-                                if (pending.write) pending.transaction.pendingWrites -= pending.members();
-                                updateTransaction(pending.transaction);
+                            if (error != null && !closed) {
+                                recordFailure(pending, false);
+                                fail(
+                                        new IOException(
+                                                "Service response failed at dispatch "
+                                                        + sequence
+                                                        + ", client "
+                                                        + clientId,
+                                                error));
+                            } else if (!closed) {
+                                if (deadline <= System.nanoTime()) {
+                                    recordFailure(pending, true);
+                                    fail(
+                                            new IOException(
+                                                    "Service response timeout at dispatch "
+                                                            + sequence
+                                                            + ", client "
+                                                            + clientId));
+                                } else {
+                                    long now = System.nanoTime();
+                                    if (pending.businessCompleted < 0)
+                                        pending.businessCompleted = now;
+                                    completed++;
+                                    completedOperations += pending.members();
+                                    lastCompletion = now;
+                                    // Writes are cut at warmup; every read RPC has exactly one
+                                    // entry.
+                                    long measuredMembers =
+                                            pending.entries.get(0).measured()
+                                                    ? pending.members()
+                                                    : 0;
+                                    measuredCompleted += measuredMembers;
+                                    if (measuredMembers != 0) {
+                                        measuredLastCompletion = now;
+                                        (pending.write ? writeLatency : searchLatency)
+                                                .add(pending.businessCompleted - started);
+                                        if (!pending.write)
+                                            searchArrivalLatency.add(
+                                                    pending.businessCompleted
+                                                            - entries.get(0).arrived());
+                                    }
+                                    if (pending.transaction != null) {
+                                        pending.transaction.pendingOperations -= pending.members();
+                                        if (pending.write)
+                                            pending.transaction.pendingWrites -= pending.members();
+                                        updateTransaction(pending.transaction);
+                                    }
+                                }
                             }
+                            inFlight.notifyAll();
                         }
-                    }
-                    inFlight.notifyAll();
-                }
-            });
+                    });
             long remaining = deadline - System.nanoTime();
             if (remaining <= 0) throw new TimeoutException("Local send timeout");
             localSend.get(remaining, TimeUnit.NANOSECONDS);
@@ -406,27 +554,41 @@ public final class ReplayDispatcher implements AutoCloseable {
                 clientCounts[0]++;
                 clientCounts[operation.kind() == IndexOperationTrace.SEARCH ? 1 : 2]++;
                 if (operation.workUnitId() != 0 && !workUnits.get((int) operation.workUnitId())) {
-                    workUnits.set((int) operation.workUnitId()); workUnitCount++;
+                    workUnits.set((int) operation.workUnitId());
+                    workUnitCount++;
                 }
                 orderChecksum = 31 * orderChecksum + operation.hashCode();
             }
-            synchronized (inFlight) { checkFailure(); }
+            synchronized (inFlight) {
+                checkFailure();
+            }
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
-            synchronized (inFlight) { throw fail(new IOException("Replay interrupted", error)); }
+            synchronized (inFlight) {
+                throw fail(new IOException("Replay interrupted", error));
+            }
         } catch (ExecutionException | TimeoutException | RuntimeException error) {
-            synchronized (inFlight) { throw fail(new IOException("Local send failed", error)); }
+            synchronized (inFlight) {
+                throw fail(new IOException("Local send failed", error));
+            }
         } catch (IOException error) {
-            synchronized (inFlight) { throw fail(error); }
+            synchronized (inFlight) {
+                throw fail(error);
+            }
         }
     }
 
     private void waitForResponse() throws IOException {
-        if (inFlight.isEmpty()) throw new IOException("Unresolved replay dependency without a pending response");
+        if (inFlight.isEmpty())
+            throw new IOException("Unresolved replay dependency without a pending response");
         long nanos = inFlight.values().iterator().next().deadline - System.nanoTime();
-        if (nanos <= 0) { checkFailure(); return; }
-        try { TimeUnit.NANOSECONDS.timedWait(inFlight, nanos); }
-        catch (InterruptedException error) {
+        if (nanos <= 0) {
+            checkFailure();
+            return;
+        }
+        try {
+            TimeUnit.NANOSECONDS.timedWait(inFlight, nanos);
+        } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
             throw fail(new IOException("Replay interrupted while draining responses", error));
         }
@@ -434,11 +596,15 @@ public final class ReplayDispatcher implements AutoCloseable {
 
     public void drain() throws IOException {
         checkSender();
-        if (groupRemaining != 0 || transaction != null) throw new IOException("Incomplete replay group or transaction");
+        if (groupRemaining != 0 || transaction != null)
+            throw new IOException("Incomplete replay group or transaction");
         long start = System.nanoTime();
         flushWrites();
         synchronized (inFlight) {
-            while (!inFlight.isEmpty()) { checkFailure(); waitForResponse(); }
+            while (!inFlight.isEmpty()) {
+                checkFailure();
+                waitForResponse();
+            }
             checkFailure();
         }
         drainNanos += System.nanoTime() - start;
@@ -446,8 +612,12 @@ public final class ReplayDispatcher implements AutoCloseable {
 
     public void requireClientCoverage() throws IOException {
         if (config.clientCount() > 1 && counts.size() != config.clientCount())
-            throw new IOException("Insufficient sending-unit coverage: configured " + config.clientCount()
-                    + " clients, used " + counts.size() + "; reduce clients or batch size, or use a larger Trace");
+            throw new IOException(
+                    "Insufficient sending-unit coverage: configured "
+                            + config.clientCount()
+                            + " clients, used "
+                            + counts.size()
+                            + "; reduce clients or batch size, or use a larger Trace");
     }
 
     public Map<String, Object> describe() {
@@ -466,9 +636,19 @@ public final class ReplayDispatcher implements AutoCloseable {
         report.put("dependency_wait_seconds", dependencyWaitNanos / 1e9);
         report.put("latency_boundary", "client_api_entry_to_final_response_excluding_replay_waits");
         report.put("latency_unit", "rpc");
-        report.put("write_batching", Map.of("write_rpcs", writeCalls, "batch_rpcs", batchedWriteCalls,
-                "batched_operations", batchedOperations, "largest_operations", largestBatch,
-                "largest_encoded_bytes_bound", largestBatchBytes));
+        report.put(
+                "write_batching",
+                Map.of(
+                        "write_rpcs",
+                        writeCalls,
+                        "batch_rpcs",
+                        batchedWriteCalls,
+                        "batched_operations",
+                        batchedOperations,
+                        "largest_operations",
+                        largestBatch,
+                        "largest_encoded_bytes_bound",
+                        largestBatchBytes));
         synchronized (inFlight) {
             report.put("completed_responses", completed);
             report.put("completed_operations", completedOperations);
@@ -483,31 +663,66 @@ public final class ReplayDispatcher implements AutoCloseable {
             report.put("search_latency", searchLatency.describe());
             report.put("search_latency_including_replay_waits", searchArrivalLatency.describe());
             report.put("write_latency", writeLatency.describe());
-            report.put("transactions", Map.of("sent", transactionCount, "writes_completed", writtenTransactions,
-                    "completed", completedTransactions, "write_completion_version", writeCompletionVersion,
-                    "latency", transactionLatency.describe()));
+            report.put(
+                    "transactions",
+                    Map.of(
+                            "sent",
+                            transactionCount,
+                            "writes_completed",
+                            writtenTransactions,
+                            "completed",
+                            completedTransactions,
+                            "write_completion_version",
+                            writeCompletionVersion,
+                            "latency",
+                            transactionLatency.describe()));
         }
-        report.put("per_client", counts.entrySet().stream().map(entry -> {
-            long[] c = entry.getValue();
-            return Map.of("client_id", entry.getKey(), "operations", c[0], "queries", c[1],
-                    "writes", c[2], "sending_units", c[3]);
-        }).toList());
+        report.put(
+                "per_client",
+                counts.entrySet().stream()
+                        .map(
+                                entry -> {
+                                    long[] c = entry.getValue();
+                                    return Map.of(
+                                            "client_id",
+                                            entry.getKey(),
+                                            "operations",
+                                            c[0],
+                                            "queries",
+                                            c[1],
+                                            "writes",
+                                            c[2],
+                                            "sending_units",
+                                            c[3]);
+                                })
+                        .toList());
         return report;
     }
 
-    @Override public void close() throws IOException {
+    @Override
+    public void close() throws IOException {
         if (closed) return;
         closed = true;
         if (localSend != null) localSend.cancel(false);
         synchronized (inFlight) {
             for (var pending : List.copyOf(inFlight.values())) pending.response.cancel(false);
-            inFlight.clear(); writeTails.clear(); pendingWriteVersions.clear(); unfinishedWrites.clear();
-            bufferedWrites.clear(); bufferedKeys.clear(); inFlightMembers = 0;
+            inFlight.clear();
+            writeTails.clear();
+            pendingWriteVersions.clear();
+            unfinishedWrites.clear();
+            bufferedWrites.clear();
+            bufferedKeys.clear();
+            inFlightMembers = 0;
             inFlight.notifyAll();
         }
         IOException error = null;
-        for (var client : clients.values()) try { client.close(); }
-        catch (IOException other) { if (error == null) error = other; else error.addSuppressed(other); }
+        for (var client : clients.values())
+            try {
+                client.close();
+            } catch (IOException other) {
+                if (error == null) error = other;
+                else error.addSuppressed(other);
+            }
         if (error != null) throw error;
     }
 
@@ -521,13 +736,18 @@ public final class ReplayDispatcher implements AutoCloseable {
         report.put("target_arrival_rate", "N/A");
         if (calls > 0) {
             double sending = (measuredLastSend - measuredStart) / 1e9;
-            double completing = measuredLastCompletion == 0 ? 0 : (measuredLastCompletion - measuredStart) / 1e9;
+            double completing =
+                    measuredLastCompletion == 0
+                            ? 0
+                            : (measuredLastCompletion - measuredStart) / 1e9;
             report.put("send_seconds", sending);
             report.put("send_rate", sending > 0 ? calls / sending : 0.0);
             report.put("completion_seconds", completing);
             report.put("completion_rate", completing > 0 ? measuredCompleted / completing : 0.0);
         }
-        report.put("first_send_to_last_completion_seconds", Math.max(0, lastCompletion - firstSend) / 1e9);
+        report.put(
+                "first_send_to_last_completion_seconds",
+                Math.max(0, lastCompletion - firstSend) / 1e9);
         report.put("drain_seconds", drainNanos / 1e9);
         return report;
     }

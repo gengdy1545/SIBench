@@ -6,31 +6,29 @@ import json
 from pathlib import Path
 import subprocess
 
-from _common import ROOT, load_inputs, parse_arguments
-from graph.config import global_config
+from _common import ROOT, access_directory, load_inputs, parse_arguments, sha256
+from graph.config import analysis_config, global_config
 
 
 def main():
-    arguments = parse_arguments(__doc__)
+    arguments = parse_arguments(__doc__, analysis=True)
     config_bytes = {Path(module.__file__): Path(module.__file__).read_bytes()
-                    for module in (global_config,)}
+                    for module in (global_config, analysis_config)}
     config = load_inputs(arguments)
     runtime_bytes = config["runtime"].read_bytes()
     jar = config["jar"]
-    if not jar.is_file():
-        raise FileNotFoundError(f"Build SIBench with mvn package first: {jar}")
-    identity = hashlib.sha256(jar.read_bytes()).hexdigest()
+    identity = sha256(jar)
     for trace in config["traces"]:
-        output = config["analysis_directory"] / trace["name"] / "accesses"
+        output = access_directory(config, trace)
         output.mkdir(parents=True, exist_ok=True)
-        command = ["java", "-Xmx2g", "-jar", str(jar), "analyze-accesses", str(config["runtime"]), trace["name"],
-                   str(output)]
+        command = ["java", f"-Xmx{analysis_config.JAVA_HEAP}", "-jar", str(jar), "analyze-accesses",
+                   str(config["runtime"]), trace["name"], str(output)]
         print(f"Analyzing {trace['label']} ...", flush=True)
         (output / "summary.json").unlink(missing_ok=True)
         (output / "preparation.json").unlink(missing_ok=True)
         with (output / "analysis.log").open("w") as log:
             subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
-        if hashlib.sha256(jar.read_bytes()).hexdigest() != identity:
+        if sha256(jar) != identity:
             raise RuntimeError("SIBench JAR changed during analysis")
         if (any(path.read_bytes() != data for path, data in config_bytes.items())
                 or config["runtime"].read_bytes() != runtime_bytes):

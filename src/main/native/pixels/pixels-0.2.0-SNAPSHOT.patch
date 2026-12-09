@@ -53,3 +53,109 @@
                  latch.countDown();
              }
 
+
+--- a/pixels-common/src/main/java/io/pixelsdb/pixels/common/utils/ConfigFactory.java
++++ b/pixels-common/src/main/java/io/pixelsdb/pixels/common/utils/ConfigFactory.java
+@@ -27,6 +27,8 @@
+ import java.util.HashMap;
+ import java.util.Map;
+ import java.util.Properties;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
+ 
+ /**
+  * @author hank
+@@ -51,6 +53,12 @@
+     private final Properties prop;
+ 
+     /**
++     * A value may name an environment variable as ${NAME}, so that a properties file names a credential
++     * instead of holding it; ${NAME:-} reads as empty when NAME is unset.
++     */
++    private static final Pattern REFERENCE = Pattern.compile("\\$\\{([A-Za-z_][A-Za-z0-9_]*)(:-)?\\}");
++
++    /**
+      * Issue #114:
+      * Add configuration update callbacks.
+      * By registering update callback, other class can get their
+@@ -195,7 +203,32 @@
+ 
+     public synchronized String getProperty(String key)
+     {
+-        return this.prop.getProperty(key);
++        return expand(key, this.prop.getProperty(key));
++    }
++
++    private static String expand(String key, String value)
++    {
++        if (value == null || !value.contains("${"))
++        {
++            return value;
++        }
++        Matcher matcher = REFERENCE.matcher(value);
++        StringBuilder result = new StringBuilder();
++        while (matcher.find())
++        {
++            String resolved = System.getenv(matcher.group(1));
++            if (resolved == null || resolved.isEmpty())
++            {
++                if (matcher.group(2) == null)
++                {
++                    throw new IllegalStateException("Property " + key + " needs environment variable " + matcher.group(1));
++                }
++                resolved = "";
++            }
++            matcher.appendReplacement(result, Matcher.quoteReplacement(resolved));
++        }
++        matcher.appendTail(result);
++        return result.toString();
+     }
+ 
+     /**
+@@ -216,7 +249,7 @@
+ 
+             if (key.startsWith(prefix)) {
+                 String newKey = stripPrefix ? key.substring(prefix.length()) : key;
+-                result.setProperty(newKey, value);
++                result.setProperty(newKey, expand(key, value));
+             }
+         }
+ 
+--- a/pixels-storage/pixels-storage-s3/src/main/java/io/pixelsdb/pixels/storage/s3/Cos.java
++++ b/pixels-storage/pixels-storage-s3/src/main/java/io/pixelsdb/pixels/storage/s3/Cos.java
+@@ -23,6 +23,7 @@
+ import io.pixelsdb.pixels.common.utils.ConfigFactory;
+ import software.amazon.awssdk.http.apache.ApacheHttpClient;
+ import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
++import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
+ import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+ import software.amazon.awssdk.regions.Region;
+ import software.amazon.awssdk.services.s3.S3Client;
+@@ -53,6 +54,7 @@
+     private static String cosEndpoint;
+     private static String cosAccessKey;
+     private static String cosSecretKey;
++    private static String cosSessionToken;
+ 
+     static
+     {
+@@ -60,6 +62,8 @@
+         cosEndpoint = ConfigFactory.Instance().getProperty("cos.endpoint");
+         cosAccessKey = ConfigFactory.Instance().getProperty("cos.access.key");
+         cosSecretKey = ConfigFactory.Instance().getProperty("cos.secret.key");
++        // Optional; temporary credentials add a session token to the key pair.
++        cosSessionToken = ConfigFactory.Instance().getProperty("cos.session.token");
+     }
+ 
+     /**
+@@ -118,7 +122,9 @@
+                 .endpointOverride(URI.create(cosEndpoint))
+                 .region(Region.of(cosRegion))
+                 .credentialsProvider(StaticCredentialsProvider.create(
+-                        AwsBasicCredentials.create(cosAccessKey, cosSecretKey))).build();
++                        cosSessionToken == null || cosSessionToken.isEmpty()
++                                ? AwsBasicCredentials.create(cosAccessKey, cosSecretKey)
++                                : AwsSessionCredentials.create(cosAccessKey, cosSecretKey, cosSessionToken))).build();
+         
+     }
+ 

@@ -2,11 +2,10 @@ package org.sibench.trace;
 
 import static org.junit.Assert.*;
 
-import org.junit.Test;
-
 import java.io.IOException;
 import java.time.LocalDateTime;
 import java.util.*;
+import org.junit.Test;
 
 public class IndexKeyTest {
     private static int sign(int value) {
@@ -39,16 +38,16 @@ public class IndexKeyTest {
             long a = i < 36 ? edges[i % 6] : random.nextLong();
             long b = i < 36 ? edges[i / 6] : random.nextInt(3) == 0 ? a : random.nextLong();
             assertEquals(
-                    sign(Long.compare(a, b)),
-                    sign(IndexKey.ofInt(a).compareTo(IndexKey.ofInt(b))));
+                    sign(Long.compare(a, b)), sign(IndexKey.ofInt(a).compareTo(IndexKey.ofInt(b))));
             assertEquals(a, IndexKey.ofInt(a).intValue());
             String x = randomText(random), y = random.nextInt(4) == 0 ? x : randomText(random);
             assertEquals(
                     sign(compareTexts(x, y)),
                     sign(IndexKey.ofText(x).compareTo(IndexKey.ofText(y))));
-            var t = LocalDateTime.of(1 + random.nextInt(9998), 1, 1, 0, 0)
-                    .plusSeconds(random.nextInt(366 * 86400))
-                    .plusNanos(1000L * random.nextInt(1_000_000));
+            var t =
+                    LocalDateTime.of(1 + random.nextInt(9998), 1, 1, 0, 0)
+                            .plusSeconds(random.nextInt(366 * 86400))
+                            .plusNanos(1000L * random.nextInt(1_000_000));
             var u = random.nextBoolean() ? t : t.plusNanos(1000L * (random.nextInt(2001) - 1000));
             assertEquals(
                     sign(t.compareTo(u)),
@@ -79,11 +78,16 @@ public class IndexKeyTest {
             assertTrue(IndexKey.NULL.compareTo(IndexKey.parse(type, maximum(type))) > 0);
         assertTrue(IndexKey.parse("int", null).isNull());
         assertThrows(IOException.class, () -> IndexKey.parse("text", "a\0b"));
-        assertEquals(IndexKey.MAX_BYTES, IndexKey.ofText("a".repeat(IndexKey.MAX_BYTES - 2)).length());
+        assertEquals(
+                IndexKey.MAX_BYTES, IndexKey.ofText("a".repeat(IndexKey.MAX_BYTES - 2)).length());
         assertThrows(IOException.class, () -> IndexKey.ofText("a".repeat(IndexKey.MAX_BYTES - 1)));
-        assertThrows(IOException.class, () -> IndexKey.ofText("中".repeat(IndexKey.MAX_BYTES / 3 + 1)));
-        assertThrows(IOException.class, () -> IndexKey.parse("timestamp", "0044-03-15 00:00:00 BC"));
-        assertThrows(IOException.class, () -> IndexKey.parse("timestamp", "2024-01-02T03:04:05.0000001"));
+        assertThrows(
+                IOException.class, () -> IndexKey.ofText("中".repeat(IndexKey.MAX_BYTES / 3 + 1)));
+        assertThrows(
+                IOException.class, () -> IndexKey.parse("timestamp", "0044-03-15 00:00:00 BC"));
+        assertThrows(
+                IOException.class,
+                () -> IndexKey.parse("timestamp", "2024-01-02T03:04:05.0000001"));
         assertThrows(IOException.class, () -> IndexKey.parse("numeric", "1"));
         assertThrows(IOException.class, () -> IndexKey.parse("int", "1.0"));
     }
@@ -124,8 +128,7 @@ public class IndexKeyTest {
             boolean inRange =
                     Arrays.compareUnsigned(key, start) >= 0 && Arrays.compareUnsigned(key, end) < 0;
             assertEquals(entry[0].equals(probe[0]), inRange);
-            assertEquals(
-                    entry[0].compareTo(probe[0]) > 0, Arrays.compareUnsigned(key, end) >= 0);
+            assertEquals(entry[0].compareTo(probe[0]) > 0, Arrays.compareUnsigned(key, end) >= 0);
         }
     }
 
@@ -152,7 +155,8 @@ public class IndexKeyTest {
                     {1, 0, 0, 0, 0, 0, 0, 0, 0, 0}
                 }) {
             assertThrows(IOException.class, () -> IndexKey.decode(bad));
-            assertThrows(IOException.class,
+            assertThrows(
+                    IOException.class,
                     () -> IndexKey.decode(java.nio.ByteBuffer.wrap(bad), bad.length));
         }
     }
@@ -169,9 +173,12 @@ public class IndexKeyTest {
         Arrays.fill(source.array(), (byte) 0);
         assertEquals(expected, actual);
         assertThrows(IOException.class, () -> IndexKey.decode(source, 1));
-        assertThrows(IOException.class,
-                () -> IndexKey.decode(java.nio.ByteBuffer.allocate(1), -1));
-        assertThrows(IOException.class,
-                () -> IndexKey.decode(java.nio.ByteBuffer.allocate(IndexKey.MAX_BYTES + 1), IndexKey.MAX_BYTES + 1));
+        assertThrows(IOException.class, () -> IndexKey.decode(java.nio.ByteBuffer.allocate(1), -1));
+        assertThrows(
+                IOException.class,
+                () ->
+                        IndexKey.decode(
+                                java.nio.ByteBuffer.allocate(IndexKey.MAX_BYTES + 1),
+                                IndexKey.MAX_BYTES + 1));
     }
 }

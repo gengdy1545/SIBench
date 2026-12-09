@@ -3,11 +3,19 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import zipfile
+
+# Maven Central publishes a bare SHA-1 (or the hash with its file name, as sha1sum writes it);
+# one line only, so a second record cannot be ignored.
+CHECKSUM = re.compile(r"([0-9a-fA-F]{40})(?:[ \t]+\S+)?\Z")
+# SIBench and Pixels run on JDK 17; the pinned Trino release needs 23.
+TRINO_JAVA_MAJOR = "23"
+JAVA_VERSION = re.compile(r'version "([0-9]+)[."]')
 
 
 def digest(path, algorithm="sha256"):
@@ -19,15 +27,19 @@ def digest(path, algorithm="sha256"):
 
 
 def install(connector, archive, central_checksum, java, destination):
-    version = subprocess.run([str(java / "bin/java"), "-version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True).stdout.decode()
-    if '"23.' not in version:
+    runtime = subprocess.run([str(java / "bin/java"), "-version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True).stdout.decode()
+    version = JAVA_VERSION.search(runtime)
+    if version is None or version.group(1) != TRINO_JAVA_MAJOR:
         raise ValueError("Trino requires a JDK 23 runtime")
     receipt = json.loads((connector / "java-build.json").read_text())
     for name, expected in receipt["files"].items():
         if digest(connector / name) != expected:
             raise ValueError("Connector build file changed: " + name)
-    expected = central_checksum.read_text().strip()
-    if len(expected) != 40 or digest(archive, "sha1") != expected:
+    recorded = CHECKSUM.fullmatch(central_checksum.read_text().strip())
+    if recorded is None:
+        raise ValueError("Checksum file must hold one SHA-1, optionally followed by its file name")
+    expected = recorded.group(1).lower()
+    if digest(archive, "sha1") != expected:
         raise ValueError("Distribution differs from its Maven Central SHA-1 checksum")
     destination.mkdir(parents=True, exist_ok=False)
     with tarfile.open(str(archive)) as package:

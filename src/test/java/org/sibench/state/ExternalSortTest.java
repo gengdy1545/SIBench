@@ -6,17 +6,15 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
-import org.junit.Rule;
-import org.junit.Test;
-import org.junit.rules.TemporaryFolder;
-
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Random;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
 public class ExternalSortTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
@@ -90,7 +88,8 @@ public class ExternalSortTest {
                 // One reduction level is enough: no record needs to be rewritten twice.
                 try (var files = Files.list(directory)) {
                     for (Path run : files.toList())
-                        assertTrue("unbalanced merged run " + run,
+                        assertTrue(
+                                "unbalanced merged run " + run,
                                 Files.size(run) <= 64L * (16 + 3 + 29));
                 }
                 assertSame(expected(input), drain(sorted));
@@ -107,9 +106,13 @@ public class ExternalSortTest {
                 try (var files = Files.list(directory)) {
                     Files.write(files.findFirst().orElseThrow(), new byte[bytes]);
                 }
-                assertThrows(java.io.EOFException.class, () -> {
-                    try (var sorted = sort.sorted()) { drain(sorted); }
-                });
+                assertThrows(
+                        java.io.EOFException.class,
+                        () -> {
+                            try (var sorted = sort.sorted()) {
+                                drain(sorted);
+                            }
+                        });
             }
         }
     }

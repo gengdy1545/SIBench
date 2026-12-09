@@ -147,7 +147,10 @@ def main():
             def marker(messages, prefix):
                 deadline = time.monotonic() + timeout
                 while True:
-                    line = messages.get(timeout=max(0.001, deadline - time.monotonic()))
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("No " + prefix + " within the execution timeout")
+                    line = messages.get(timeout=remaining)
                     if line is None:
                         raise RuntimeError("Writer exited before " + prefix)
                     if line.startswith(prefix + " "):
@@ -171,12 +174,11 @@ def main():
                                        "flush_or_close_called_after_tail": False})
             if writer.returncode == 0:
                 raise RuntimeError("SIGKILL unexpectedly produced a successful exit")
-            if engine == "rocksdb_cloud":
-                syncs = [line for line in (folder / "writer.syscalls").read_text().splitlines()
-                         if ("fdatasync(" in line or "fsync(" in line) and ".log>" in line and "= 0" in line]
-                save(folder / "wal-syncs.json", {"successful_wal_syncs": len(syncs), "syscalls": syncs})
-                if len(syncs) < 34:
-                    raise RuntimeError("Fewer WAL synchronization calls than sequential write requests")
+            syncs = [line for line in (folder / "writer.syscalls").read_text().splitlines()
+                     if ("fdatasync(" in line or "fsync(" in line) and ".log>" in line and "= 0" in line]
+            save(folder / "wal-syncs.json", {"successful_wal_syncs": len(syncs), "syscalls": syncs})
+            if len(syncs) < 34:
+                raise RuntimeError("Fewer WAL synchronization calls than sequential write requests")
 
             print(engine + ": recover after SIGKILL", flush=True)
             finish(launch("verify", "recover"), "recover")

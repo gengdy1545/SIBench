@@ -12,22 +12,46 @@ import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
-/** A Retina update stream that the server fails must fail its pending and later requests, not leave them waiting. */
+/**
+ * A Retina update stream that the server fails must fail its pending and later requests, not leave
+ * them waiting.
+ */
 public final class StreamFailureProbe {
     public static void main(String[] args) throws Exception {
-        var server = ServerBuilder.forPort(0).addService(new RetinaWorkerServiceGrpc.RetinaWorkerServiceImplBase() {
-            @Override public StreamObserver<RetinaProto.UpdateRecordRequest> streamUpdateRecord(
-                    StreamObserver<RetinaProto.UpdateRecordResponse> response) {
-                return new StreamObserver<>() {
-                    @Override public void onNext(RetinaProto.UpdateRecordRequest request) {
-                        response.onError(Status.UNAVAILABLE.withDescription("injected stream failure").asRuntimeException());
-                    }
-                    @Override public void onError(Throwable error) {}
-                    @Override public void onCompleted() {}
-                };
-            }
-        }).build().start();
-        var channel = ManagedChannelBuilder.forAddress("127.0.0.1", server.getPort()).usePlaintext().build();
+        var server =
+                ServerBuilder.forPort(0)
+                        .addService(
+                                new RetinaWorkerServiceGrpc.RetinaWorkerServiceImplBase() {
+                                    @Override
+                                    public StreamObserver<RetinaProto.UpdateRecordRequest>
+                                            streamUpdateRecord(
+                                                    StreamObserver<RetinaProto.UpdateRecordResponse>
+                                                            response) {
+                                        return new StreamObserver<>() {
+                                            @Override
+                                            public void onNext(
+                                                    RetinaProto.UpdateRecordRequest request) {
+                                                response.onError(
+                                                        Status.UNAVAILABLE
+                                                                .withDescription(
+                                                                        "injected stream failure")
+                                                                .asRuntimeException());
+                                            }
+
+                                            @Override
+                                            public void onError(Throwable error) {}
+
+                                            @Override
+                                            public void onCompleted() {}
+                                        };
+                                    }
+                                })
+                        .build()
+                        .start();
+        var channel =
+                ManagedChannelBuilder.forAddress("127.0.0.1", server.getPort())
+                        .usePlaintext()
+                        .build();
         int status = 1;
         try {
             var service = RetinaService.Instance();

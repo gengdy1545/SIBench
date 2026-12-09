@@ -2,11 +2,11 @@ package org.sibench.config;
 
 import static org.sibench.config.ConfigValues.*;
 
-import java.nio.file.Path;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.LinkedHashMap;
-import java.util.Map;
 import java.util.List;
+import java.util.Map;
 
 /** Benchmark profiles and runtime entries for generation and integration tests. */
 public final class BenchmarkFixtures {
@@ -26,9 +26,23 @@ public final class BenchmarkFixtures {
         return document;
     }
 
-    public static Map<String, Object> entry(Path config, String engine, Path trace, String... workloads) {
-        return new LinkedHashMap<>(Map.of("config", config.toString(), "engine", engine,
-                "workloads", List.of(workloads),
-                "trace", Map.of("generate", true, "directory", trace.toString(), "upload", Map.of("enabled", false))));
+    public static Map<String, Object> entry(
+            Path config, String engine, Path trace, String... workloads) {
+        return new LinkedHashMap<>(
+                Map.of(
+                        "config",
+                        config.toString(),
+                        "engine",
+                        engine,
+                        "workloads",
+                        List.of(workloads),
+                        "trace",
+                        Map.of(
+                                "generate",
+                                true,
+                                "directory",
+                                trace.toString(),
+                                "upload",
+                                Map.of("enabled", false))));
     }
 }

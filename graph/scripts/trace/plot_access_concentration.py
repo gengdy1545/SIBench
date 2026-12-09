@@ -2,36 +2,26 @@
 """Plot the cumulative share of key hits ranked by exact PK frequency."""
 
 from collections import Counter
-import json
-import os
-import subprocess
 import tempfile
 
-import matplotlib
-
-matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.ticker import FuncFormatter, PercentFormatter
 import numpy as np
 import pandas as pd
 
-from _common import load_analysis, load_inputs, parse_arguments, save_figure
+from _common import (HIT_COLUMNS, access_analyses, access_batches, access_table_path,
+                     expected_hits, key_count, load_inputs, load_key_counts, parse_arguments,
+                     save_curve, sort_rows, styled_curves)
 from graph.config import access_concentration_config as style
 from graph.config import global_config
-from plot_access_coverage import key_count
-from plot_access_locality import HIT_COLUMNS, batches
-
-CHUNK_ROWS = 1_000_000
 
 
-def table_frequencies(path, chunksize=CHUNK_ROWS):
+def table_frequencies(path):
     frequencies = Counter()
     totals = np.zeros(len(HIT_COLUMNS), dtype=np.int64)
-    with tempfile.TemporaryFile() as keys, subprocess.Popen(
-            ["sort", "-k1,1", "-S", "512M", "--parallel=4"], stdin=subprocess.PIPE,
-            stdout=keys, env={**os.environ, "LC_ALL": "C"}) as sorter:
+    with tempfile.TemporaryFile() as keys, sort_rows(keys, "-k1,1") as sorter:
         with sorter.stdin as stream:
-            for batch in batches(path, ("key", *HIT_COLUMNS), chunksize):
+            for batch in access_batches(path, ("key", *HIT_COLUMNS)):
                 counts = batch[list(HIT_COLUMNS)].to_numpy()
                 if (counts < 0).any():
                     raise ValueError(f"Negative hit count in {path}")
@@ -47,7 +37,7 @@ def table_frequencies(path, chunksize=CHUNK_ROWS):
             tail_key, tail_hits = None, 0
             for batch in pd.read_csv(keys, sep=" ", names=["key", "hits"],
                                      dtype={"key": str, "hits": np.int64},
-                                     keep_default_na=False, chunksize=chunksize):
+                                     keep_default_na=False, chunksize=global_config.ACCESS_CHUNK_ROWS):
                 grouped = batch.groupby("key", sort=False)["hits"].sum()
                 if grouped.index[0] == tail_key:
                     grouped.iloc[0] += tail_hits
@@ -65,12 +55,12 @@ def trace_frequencies(directory, summary):
     frequencies = Counter()
     totals = np.zeros(len(HIT_COLUMNS), dtype=np.int64)
     for table in summary["tables"]:
-        path = directory / f"table-{table['id']}.csv.gz"
+        path = access_table_path(directory, table)
         print(f"Counting per-PK hits in {path}", flush=True)
         table_counts, table_totals = table_frequencies(path)
         frequencies.update(table_counts)
         totals += table_totals
-    expected = [summary["row_hits"][column[:-5]] for column in HIT_COLUMNS]
+    expected = expected_hits(summary)
     if totals.tolist() != expected or sum(hits * count for hits, count in frequencies.items()) != sum(expected):
         raise ValueError(f"PK hit totals differ from the analysis summary in {directory}")
     return frequencies
@@ -114,49 +104,37 @@ def concentration_curve(frequencies, total_keys, target_percent):
 def plot_concentration(series, output):
     global_config.apply_style()
     figure, axis = plt.subplots(figsize=style.FIGURE_SIZE)
-    curves = series.groupby("trace", sort=False)
-    colors = plt.get_cmap(style.COLOR_MAP, len(curves))
-    axis.axhline(style.TARGET_PERCENT, color=global_config.MUTED_TEXT_COLOR,
-                 linewidth=0.6, linestyle="--", zorder=1)
-    for index, (_, curve) in enumerate(curves):
-        color = colors(index)
+    axis.axhline(style.TARGET_PERCENT, **style.TARGET_GUIDE_STYLE)
+    for curve, color, linestyle in styled_curves(series):
         crossing = curve[curve["is_threshold"]]
         label = curve["label"].iat[0]
         if not crossing.empty:
             key_share = crossing["pk_percent"].iat[0]
             hit_share = crossing["hit_percent"].iat[0]
-            axis.plot(key_share, hit_share, marker="o", markersize=3.5, color=color, zorder=4)
-            label += f" ({key_share:.3g}%)"
+            axis.plot(key_share, hit_share, color=color, **style.TARGET_MARKER_STYLE)
+            label += f" ({key_share:.{style.SHARE_SIGNIFICANT_DIGITS}g}%)"
         axis.semilogx(curve["pk_percent"].where(curve["pk_percent"] > 0), curve["hit_percent"],
-                      label=label, color=color, linestyle=style.LINE_STYLES[index % len(style.LINE_STYLES)])
-    axis.set(xlabel=style.X_LABEL, ylabel=style.Y_LABEL, xlim=(None, 100), ylim=(0, 102),
-             yticks=sorted({0, 25, 50, 75, style.TARGET_PERCENT, 100}))
+                      label=label, color=color, linestyle=linestyle)
+    axis.set(xlabel=style.X_LABEL, ylabel=style.Y_LABEL, xlim=style.X_LIMITS, ylim=style.Y_LIMITS,
+             yticks=sorted({*style.Y_TICKS, style.TARGET_PERCENT}))
     axis.xaxis.set_major_formatter(FuncFormatter(
-        lambda value, _: np.format_float_positional(value, precision=3, fractional=False, trim="-") + "%"))
-    axis.yaxis.set_major_formatter(PercentFormatter(100, decimals=0))
-    axis.legend(title=f"PK share at {style.TARGET_PERCENT}% of hits", **style.LEGEND_STYLE)
-    save_figure(figure, output)
-    series.to_csv(output.with_suffix(".csv"), index=False)
-    plt.close(figure)
-    print(output, flush=True)
+        lambda value, _: np.format_float_positional(
+            value, precision=style.SHARE_SIGNIFICANT_DIGITS, fractional=False, trim="-") + "%"))
+    axis.yaxis.set_major_formatter(PercentFormatter(100, decimals=style.Y_TICK_DECIMALS))
+    axis.legend(title=style.LEGEND_TITLE.format(target=style.TARGET_PERCENT), **style.LEGEND_STYLE)
+    save_curve(figure, series, output)
 
 
 def main():
-    config = load_inputs(parse_arguments(__doc__, analysis_paths=True))
-    counts_path = config["analysis_directory"] / "access_key_counts.json"
-    if not counts_path.is_file():
-        raise FileNotFoundError(f"Missing key counts at {counts_path}. Run count-access-keys first.")
-    counts = json.loads(counts_path.read_text())
+    config = load_inputs(parse_arguments(__doc__, analysis=True, plots=True))
+    counts = load_key_counts(config)
     series = []
-    for trace in config["traces"]:
-        directory, summary = load_analysis(config, trace)
+    for trace, directory, summary in access_analyses(config):
         name = trace["name"]
-        if name not in counts:
-            raise ValueError(f"Missing key counts for {name}. Run count-access-keys first.")
-        total = key_count(summary, counts[name])
+        total = key_count(counts, name, summary)
         curve = concentration_curve(trace_frequencies(directory, summary), total, style.TARGET_PERCENT)
         series.append(curve.assign(trace=name, label=trace["label"], manifest_sha256=summary["manifest_sha256"]))
-    plot_concentration(pd.concat(series, ignore_index=True), config["plot_directory"] / "access_concentration")
+    plot_concentration(pd.concat(series, ignore_index=True), config["plot_directory"] / style.OUTPUT_NAME)
 
 
 if __name__ == "__main__":

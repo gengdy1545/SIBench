@@ -15,7 +15,8 @@ public final class ByteKeys {
             out.write(b);
             if (b == 0) out.write(255);
         }
-        out.write(0); out.write(0);
+        out.write(0);
+        out.write(0);
         return out.toByteArray();
     }
 

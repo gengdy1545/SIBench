@@ -1,17 +1,16 @@
 package org.sibench.capture;
 
-import org.sibench.config.Digests;
 import static org.junit.Assert.*;
-
-import org.junit.Rule;
-import org.junit.Test;
-import org.junit.rules.TemporaryFolder;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+import org.sibench.config.Digests;
 
 public class NativeClientParsingTest {
     @Rule public TemporaryFolder folder = new TemporaryFolder();
@@ -100,7 +99,9 @@ public class NativeClientParsingTest {
 
     @Test
     public void failedYcsbCallsStillCountTowardSourceCompleteness() {
-        var measured=YcsbSummary.parse("""
+        var measured =
+                YcsbSummary.parse(
+                        """
                 [READ], Operations, 491
                 [UPDATE], Operations, 491
                 [UPDATE-FAILED], Operations, 18
@@ -108,21 +109,24 @@ public class NativeClientParsingTest {
                 [UPDATE], Return=ERROR, 18
                 [CLEANUP], Operations, 32
                 """);
-        assertEquals(509,YcsbSummary.operations(measured,"UPDATE"));
-        assertEquals(1000,(long)YcsbSummary.observed(measured).get("total"));
-        var rmw=YcsbSummary.parse("""
+        assertEquals(509, YcsbSummary.operations(measured, "UPDATE"));
+        assertEquals(1000, (long) YcsbSummary.observed(measured).get("total"));
+        var rmw =
+                YcsbSummary.parse(
+                        """
                 [READ], Operations, 100
                 [UPDATE], Operations, 95
                 [UPDATE-FAILED], Operations, 5
                 [READ-MODIFY-WRITE], Operations, 100
                 """);
-        assertEquals(100,(long)YcsbSummary.observed(rmw).get("total"));
-        assertEquals(0,(long)YcsbSummary.observed(rmw).get("update"));
+        assertEquals(100, (long) YcsbSummary.observed(rmw).get("total"));
+        assertEquals(0, (long) YcsbSummary.observed(rmw).get("update"));
     }
 
     @Test
     public void buildCopyMustMatchThePinnedSourceByteForByte() throws Exception {
-        Path pinned = folder.newFolder("pinned").toPath(), build = folder.newFolder("build").toPath();
+        Path pinned = folder.newFolder("pinned").toPath(),
+                build = folder.newFolder("build").toPath();
         Files.createDirectories(pinned.resolve("src/lua"));
         Files.createDirectories(build.resolve("src/lua"));
         Files.writeString(pinned.resolve("src/lua/a.lua"), "print(1)\n");
@@ -131,18 +135,32 @@ public class NativeClientParsingTest {
         index(pinned);
         NativeBuildCheck.require(pinned, build, List.of("src/lua"), java.util.Map.of());
         Files.createDirectories(pinned.resolve("target"));
-        Files.writeString(pinned.resolve("target/checkstyle-checker.xml"), "generated, not a pinned source");
+        Files.writeString(
+                pinned.resolve("target/checkstyle-checker.xml"), "generated, not a pinned source");
         NativeBuildCheck.require(pinned, build, List.of("."), java.util.Map.of());
         Files.writeString(build.resolve("src/lua/a.lua"), "print(2)\n");
         assertTrue(
                 assertThrows(
                                 IOException.class,
-                                () -> NativeBuildCheck.require(pinned, build, List.of("src/lua"), java.util.Map.of()))
+                                () ->
+                                        NativeBuildCheck.require(
+                                                pinned,
+                                                build,
+                                                List.of("src/lua"),
+                                                java.util.Map.of()))
                         .getMessage()
                         .contains("differs from the pinned source"));
         Files.delete(build.resolve("src/lua/a.lua"));
-        assertThrows(IOException.class, () -> NativeBuildCheck.require(pinned, build, List.of("src/lua"), java.util.Map.of()));
-        assertThrows(IOException.class, () -> NativeBuildCheck.require(pinned, build, List.of("src/missing"), java.util.Map.of()));
+        assertThrows(
+                IOException.class,
+                () ->
+                        NativeBuildCheck.require(
+                                pinned, build, List.of("src/lua"), java.util.Map.of()));
+        assertThrows(
+                IOException.class,
+                () ->
+                        NativeBuildCheck.require(
+                                pinned, build, List.of("src/missing"), java.util.Map.of()));
         // A single pinned file is compared too.
         Files.writeString(pinned.resolve("src/one.c"), "int x;\n");
         Files.writeString(build.resolve("src/one.c"), "int x;\n");
@@ -150,6 +168,7 @@ public class NativeClientParsingTest {
         index(pinned);
         NativeBuildCheck.require(pinned, build, List.of("src/one.c"), java.util.Map.of());
     }
+
     @Test
     public void nativeExecutableMustMatchItsRecordedBuild() throws Exception {
         Path pinned = folder.newFolder("pinned-binary").toPath();
@@ -162,50 +181,99 @@ public class NativeClientParsingTest {
         index(pinned);
         Path patch = folder.getRoot().toPath().resolve("scripts/patches/sysbench-1.1.0.patch");
         Files.createDirectories(patch.getParent());
-        Files.writeString(patch, "--- a/src/a.c\n+++ b/src/a.c\n@@ -1 +1 @@\n"
-                + "-int main() { return 0; }\n+int main() { return 1; }\n");
+        Files.writeString(
+                patch,
+                "--- a/src/a.c\n+++ b/src/a.c\n@@ -1 +1 @@\n"
+                        + "-int main() { return 0; }\n+int main() { return 1; }\n");
         Files.writeString(build.resolve("src/a.c"), "int main() { return 1; }\n");
         Path executable = build.resolve("src/sysbench");
         Files.writeString(executable, "compiled client");
         assertTrue(executable.toFile().setExecutable(true));
-        assertThrows(IOException.class, () -> NativeBuildCheck.verify(
-                folder.getRoot().toPath(), "sysbench", pinned, build, "source-identity"));
-        var manifest = Map.of("benchmark", "sysbench", "source_commit", "source-identity",
-                "native_stop_patch_sha256", Digests.sha256(patch),
-                "artifacts", Map.of("src/sysbench", Digests.sha256(executable)));
-        Files.writeString(build.resolve("native-build.json"), new com.google.gson.Gson().toJson(manifest));
-        NativeBuildCheck.verify(folder.getRoot().toPath(), "sysbench", pinned, build, "source-identity");
+        assertThrows(
+                IOException.class,
+                () ->
+                        NativeBuildCheck.verify(
+                                folder.getRoot().toPath(),
+                                "sysbench",
+                                pinned,
+                                build,
+                                "source-identity"));
+        var manifest =
+                Map.of(
+                        "benchmark",
+                        "sysbench",
+                        "source_commit",
+                        "source-identity",
+                        "native_stop_patch_sha256",
+                        Digests.sha256(patch),
+                        "artifacts",
+                        Map.of("src/sysbench", Digests.sha256(executable)));
+        Files.writeString(
+                build.resolve("native-build.json"), new com.google.gson.Gson().toJson(manifest));
+        NativeBuildCheck.verify(
+                folder.getRoot().toPath(), "sysbench", pinned, build, "source-identity");
         Files.writeString(build.resolve("src/a.c"), "int main() { return 1; }\nint unrelated;\n");
-        assertThrows(IOException.class, () -> NativeBuildCheck.verify(
-                folder.getRoot().toPath(), "sysbench", pinned, build, "source-identity"));
+        assertThrows(
+                IOException.class,
+                () ->
+                        NativeBuildCheck.verify(
+                                folder.getRoot().toPath(),
+                                "sysbench",
+                                pinned,
+                                build,
+                                "source-identity"));
         Files.writeString(build.resolve("src/a.c"), "int main() { return 1; }\n");
         Files.writeString(executable, "#!/bin/sh\nexit 0\n");
-        assertTrue(assertThrows(IOException.class, () -> NativeBuildCheck.verify(
-                folder.getRoot().toPath(), "sysbench", pinned, build, "source-identity"))
-                .getMessage().contains("differs from its recorded build"));
+        assertTrue(
+                assertThrows(
+                                IOException.class,
+                                () ->
+                                        NativeBuildCheck.verify(
+                                                folder.getRoot().toPath(),
+                                                "sysbench",
+                                                pinned,
+                                                build,
+                                                "source-identity"))
+                        .getMessage()
+                        .contains("differs from its recorded build"));
     }
 
-    private static void index(Path directory)throws Exception {
-        for(var arguments:List.of(List.of("git","-C",directory.toString(),"init","-q"),
-                List.of("git","-C",directory.toString(),"add","."))) {
-            var process=new ProcessBuilder(arguments).redirectErrorStream(true).start();
-            assertTrue(process.waitFor(5,java.util.concurrent.TimeUnit.SECONDS));assertEquals(0,process.exitValue());
+    private static void index(Path directory) throws Exception {
+        for (var arguments :
+                List.of(
+                        List.of("git", "-C", directory.toString(), "init", "-q"),
+                        List.of("git", "-C", directory.toString(), "add", "."))) {
+            var process = new ProcessBuilder(arguments).redirectErrorStream(true).start();
+            assertTrue(process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals(0, process.exitValue());
         }
     }
 
     @Test
-    public void shellAssignmentsPreserveQuotedPathsWithoutExecutingTheirContents() throws Exception {
+    public void shellAssignmentsPreserveQuotedPathsWithoutExecutingTheirContents()
+            throws Exception {
         String value = "path with spaces'$(printf injected)";
         var buffer = new java.io.ByteArrayOutputStream();
         var previous = System.out;
-        try (var output = new java.io.PrintStream(buffer, true, java.nio.charset.StandardCharsets.UTF_8)) {
+        try (var output =
+                new java.io.PrintStream(buffer, true, java.nio.charset.StandardCharsets.UTF_8)) {
             System.setOut(output);
             NativeProcess.assignment("CAPTURE_PATH", value);
-        } finally { System.setOut(previous); }
-        var process = new ProcessBuilder("/bin/sh", "-c", buffer.toString(java.nio.charset.StandardCharsets.UTF_8)
-                + "printf '%s' \"$CAPTURE_PATH\"").start();
-        assertEquals(value, new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+        } finally {
+            System.setOut(previous);
+        }
+        var process =
+                new ProcessBuilder(
+                                "/bin/sh",
+                                "-c",
+                                buffer.toString(java.nio.charset.StandardCharsets.UTF_8)
+                                        + "printf '%s' \"$CAPTURE_PATH\"")
+                        .start();
+        assertEquals(
+                value,
+                new String(
+                        process.getInputStream().readAllBytes(),
+                        java.nio.charset.StandardCharsets.UTF_8));
         assertEquals(0, process.waitFor());
     }
-
 }

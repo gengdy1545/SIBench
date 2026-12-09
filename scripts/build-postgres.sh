@@ -7,7 +7,9 @@ native_dir="$root/src/main/native/postgres"
 [[ "$#" -le 1 ]] || { echo "usage: $0 [RUNTIME_CONFIG]" >&2; exit 2; }
 java=${JAVA_HOME:+$JAVA_HOME/bin/}java
 config=${1:-config/sibench.yaml}
-check() { "$java" -cp "$root/build/sibench/sibench.jar" org.sibench.capture.NativeBuildCheck "$1" "$root" "$config"; }
+# Absolute, because the last check runs from inside the copied source tree.
+jar=$(realpath -e "${SIBENCH_JAR:-$root/build/sibench/sibench.jar}")
+check() { "$java" -cp "$jar" org.sibench.capture.NativeBuildCheck "$1" "$root" "$config"; }
 assignments=$(check postgres-path)
 eval "$assignments"
 [[ ! -e "$BUILD" ]] || { echo "build already exists: $BUILD; use a fresh build directory" >&2; exit 1; }

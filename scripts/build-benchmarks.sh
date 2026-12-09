@@ -5,6 +5,8 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 JAVA=${JAVA_HOME:+$JAVA_HOME/bin/}java
 CORE=${SIBENCH_JAR:-$ROOT/build/sibench/sibench.jar}
+JOBS=${JOBS:-2}
+[[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo 'JOBS must be a positive integer' >&2; exit 1; }
 PROFILE=$1
 cd "$ROOT"
 ASSIGNMENTS=$("$JAVA" -cp "$CORE" org.sibench.capture.NativeBuildCheck paths "$ROOT" "$PROFILE")
@@ -30,7 +32,7 @@ case "$BENCHMARK" in
       -C "$BUILD/sibench-api/classes" .
     ;;
   sysbench)
-    (cd "$BUILD" && ./autogen.sh && ./configure --with-pgsql --without-mysql && make -j"${JOBS:-2}")
+    (cd "$BUILD" && ./autogen.sh && ./configure --with-pgsql --without-mysql && make -j"$JOBS")
     ;;
 esac
 "$JAVA" -cp "$CORE" org.sibench.capture.NativeBuildCheck record "$ROOT" "$PROFILE"

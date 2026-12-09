@@ -14,7 +14,8 @@ import org.junit.rules.TemporaryFolder;
 public class InputFilesTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
-    @Test public void manifestsBindExactBytesAndRejectLinksAndOversizedFiles() throws Exception {
+    @Test
+    public void manifestsBindExactBytesAndRejectLinksAndOversizedFiles() throws Exception {
         Path directory = temporary.newFolder().toPath();
         Path file = Files.writeString(directory.resolve("manifest.json"), "{}\n");
         var first = InputFiles.manifest(directory);
@@ -26,24 +27,33 @@ public class InputFilesTest {
         Files.createSymbolicLink(file, original);
         assertThrows(IOException.class, () -> InputFiles.manifest(directory));
         Files.delete(file);
-        try (var large = new RandomAccessFile(file.toFile(), "rw")) { large.setLength((16L << 20) + 1); }
+        try (var large = new RandomAccessFile(file.toFile(), "rw")) {
+            large.setLength((16L << 20) + 1);
+        }
         assertThrows(IOException.class, () -> InputFiles.manifest(directory));
         assertThrows(IOException.class, () -> CsvInput.open(directory));
         assertThrows(IOException.class, () -> CdcInput.open(directory));
         assertThrows(IOException.class, () -> PixelsBaseline.open(directory));
     }
 
-    @Test public void descriptorChecksRejectSameSizeReplacementAndNonintegerCounts() throws Exception {
+    @Test
+    public void descriptorChecksRejectSameSizeReplacementAndNonintegerCounts() throws Exception {
         Path directory = temporary.newFolder().toPath();
         Path file = Files.writeString(directory.resolve("payload"), "old");
         var descriptor = InputFiles.file(directory, file);
         assertEquals(file, InputFiles.verified(directory, descriptor));
         Files.writeString(file, "new");
         assertThrows(IOException.class, () -> InputFiles.verified(directory, descriptor));
-        for (String value : new String[] {"\"3\"", "0.5", "1.0", "1e3", "-1", "9223372036854775808", "true", "null"}) {
+        for (String value :
+                new String[] {
+                    "\"3\"", "0.5", "1.0", "1e3", "-1", "9223372036854775808", "true", "null"
+                }) {
             var document = JsonParser.parseString("{\"rows\":" + value + "}").getAsJsonObject();
             assertThrows(value, IOException.class, () -> InputFiles.number(document, "rows"));
         }
-        assertEquals(3L, InputFiles.number(JsonParser.parseString("{\"rows\":3}").getAsJsonObject(), "rows"));
+        assertEquals(
+                3L,
+                InputFiles.number(
+                        JsonParser.parseString("{\"rows\":3}").getAsJsonObject(), "rows"));
     }
 }

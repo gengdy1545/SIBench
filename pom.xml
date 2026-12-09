@@ -137,6 +137,26 @@
         <version>3.3.1</version>
       </plugin>
       <plugin>
+        <!-- Java layout: mvn spotless:apply formats, mvn spotless:check verifies. Not bound to a phase. -->
+        <groupId>com.diffplug.spotless</groupId>
+        <artifactId>spotless-maven-plugin</artifactId>
+        <version>2.43.0</version>
+        <configuration>
+          <java>
+            <includes>
+              <include>src/main/java/**/*.java</include>
+              <include>src/test/java/**/*.java</include>
+              <include>src/main/native/**/*.java</include>
+              <include>src/test/native/**/*.java</include>
+            </includes>
+            <googleJavaFormat>
+              <version>1.22.0</version>
+              <style>AOSP</style>
+            </googleJavaFormat>
+          </java>
+        </configuration>
+      </plugin>
+      <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-compiler-plugin</artifactId>
         <version>3.13.0</version>

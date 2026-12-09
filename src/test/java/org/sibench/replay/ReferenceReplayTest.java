@@ -2,19 +2,16 @@ package org.sibench.replay;
 
 import static org.junit.Assert.*;
 
-
-import org.junit.Test;
-import org.sibench.capture.IndexOperationTrace;
-import org.sibench.capture.ProtoTrace;
-import org.sibench.capture.TestOps;
-import org.sibench.capture.IndexOperationTrace.Operation;
-import org.sibench.capture.IndexReferenceReplay;
-
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.List;
 import java.util.Map;
+import org.junit.Test;
+import org.sibench.trace.IndexOperationTrace;
+import org.sibench.trace.IndexOperationTrace.Operation;
+import org.sibench.trace.IndexReferenceReplay;
+import org.sibench.trace.ProtoTrace;
+import org.sibench.trace.TestOps;
 
 public class ReferenceReplayTest {
     private static Operation row(int kind, long version, long file, long rowId) {
@@ -22,8 +19,7 @@ public class ReferenceReplayTest {
     }
 
     private static Operation search(int index, long key, long count) {
-        return TestOps.op(
-                2, IndexOperationTrace.SEARCH, 5, index, 0, key, 0, 0, 0, 0, 0, 0, count);
+        return TestOps.op(2, IndexOperationTrace.SEARCH, 5, index, 0, key, 0, 0, 0, 0, 0, 0, count);
     }
 
     @Test
@@ -35,14 +31,14 @@ public class ReferenceReplayTest {
         Path report = directory.resolve("report.json");
         try {
             try (var writer = new ProtoTrace.Writer(baseline, true)) {
-                org.sibench.capture.TransferIndexFixtures.appendRow(writer, row(1, 0, 5, 50));
+                org.sibench.trace.TransferIndexFixtures.appendRow(writer, row(1, 0, 5, 50));
             }
             try (var writer = new ProtoTrace.Writer(workload, true)) {
                 writer.accept(search(0, 1, 1));
                 writer.accept(search(1, 10, 1));
                 writer.accept(search(2, 20, 1));
                 writer.accept(IndexOperationTrace.transaction(0, 6, 7, 7, 0));
-                org.sibench.capture.TransferIndexFixtures.appendRow(
+                org.sibench.trace.TransferIndexFixtures.appendRow(
                         writer, TestOps.op(3, 5, 5, 0, 0, 1, 7, 0, 0, 50, 10, 20, 0, 7, 1));
                 writer.accept(IndexOperationTrace.transaction(0, 7, 7, 7, 1));
             }
@@ -92,24 +88,25 @@ public class ReferenceReplayTest {
                 workload = directory.resolve("workload.pb.zst");
         try {
             try (var writer = new ProtoTrace.Writer(baseline, true)) {
-                org.sibench.capture.TransferIndexFixtures.appendRow(writer, row(1, 0, 5, 50));
+                org.sibench.trace.TransferIndexFixtures.appendRow(writer, row(1, 0, 5, 50));
             }
             try (var writer = new ProtoTrace.Writer(workload, true)) {
                 writer.accept(IndexOperationTrace.transaction(0, 6, 1, 1, 0));
-                org.sibench.capture.TransferIndexFixtures.appendRow(
+                org.sibench.trace.TransferIndexFixtures.appendRow(
                         writer, TestOps.op(1, 3, 5, 0, 2, 1, 1, 9, 0, 50, 10, 20, 0, 1, 1));
-                org.sibench.capture.TransferIndexFixtures.appendRow(
+                org.sibench.trace.TransferIndexFixtures.appendRow(
                         writer, TestOps.op(2, 3, 5, 0, 2, 1, 1, 9, 1, 50, 10, 20, 0, 1, 2));
-                org.sibench.capture.TransferIndexFixtures.appendRow(
+                org.sibench.trace.TransferIndexFixtures.appendRow(
                         writer, TestOps.op(3, 3, 5, 0, 1, 2, 1, 9, 2, 51, 10, 20, 0, 1, 3));
-                org.sibench.capture.TransferIndexFixtures.appendRow(
+                org.sibench.trace.TransferIndexFixtures.appendRow(
                         writer, TestOps.op(4, 5, 5, 0, 0, 2, 1, 0, 0, 51, 10, 20, 0, 1, 4));
                 writer.accept(IndexOperationTrace.transaction(0, 7, 1, 1, 4));
                 writer.accept(TestOps.op(11, 2, 5, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1));
                 writer.accept(TestOps.op(12, 2, 5, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0));
             }
             for (boolean secondary : new boolean[] {true, false}) {
-                var groupedConfig = new ReplayConfig(secondary, 0, 0, 0, 0, 2, 4096, 60, 3, 1 << 20);
+                var groupedConfig =
+                        new ReplayConfig(secondary, 0, 0, 0, 0, 2, 4096, 60, 3, 1 << 20);
                 var rawConfig = new ReplayConfig(secondary, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20);
                 var grouped =
                         ReferenceReplayFixture.run(
@@ -142,10 +139,16 @@ public class ReferenceReplayTest {
                                         baseline,
                                         workload,
                                         new ReplayConfig(
-                                                secondary, 1,
+                                                secondary,
+                                                1,
                                                 secondary ? 9 : 5,
                                                 0,
-                                                0, 1, 4096, 60, 1, 1 << 20)));
+                                                0,
+                                                1,
+                                                4096,
+                                                60,
+                                                1,
+                                                1 << 20)));
             }
         } finally {
             try (var paths = Files.walk(directory)) {

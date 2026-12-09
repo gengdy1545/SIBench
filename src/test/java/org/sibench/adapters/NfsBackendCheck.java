@@ -29,7 +29,8 @@ public final class NfsBackendCheck {
     private static final int BATCH = 32;
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 4) throw new IllegalArgumentException("Expected CONFIG SERVICE_CONFIG PHASE REPORT");
+        if (args.length != 4)
+            throw new IllegalArgumentException("Expected CONFIG SERVICE_CONFIG PHASE REPORT");
         Path report = Path.of(args[3]);
         if (Files.exists(report)) throw new IOException("Report already exists: " + report);
         var result = new LinkedHashMap<String, Object>();
@@ -37,11 +38,15 @@ public final class NfsBackendCheck {
         result.put("pid", ProcessHandle.current().pid());
         long started = System.nanoTime();
         try {
-            var config = ServiceConfig.ofServer(Path.of(""), Path.of(args[1]), SibenchConfig.read(Path.of(args[0])));
+            var config =
+                    ServiceConfig.ofServer(
+                            Path.of(""), Path.of(args[1]), SibenchConfig.read(Path.of(args[0])));
             if (!config.adapter().equals("rocksdb_cloud"))
-                throw new IOException("The NFS check requires RocksDB-Cloud; SlateDB uses object storage only");
+                throw new IOException(
+                        "The NFS check requires RocksDB-Cloud; SlateDB uses object storage only");
             String type = Files.getFileStore(config.path().getParent()).type();
-            if (!type.startsWith("nfs")) throw new IOException("Expected an NFS path, found " + type);
+            if (!type.startsWith("nfs"))
+                throw new IOException("Expected an NFS path, found " + type);
             result.put("filesystem", type);
             result.put("path", config.path().toString());
             switch (args[2]) {
@@ -62,7 +67,8 @@ public final class NfsBackendCheck {
     }
 
     private static void seed(ServiceConfig config, Map<String, Object> result) throws Exception {
-        if (config.reopen() || config.wal()) throw new IOException("Seed requires a new no-WAL index and explicit flush");
+        if (config.reopen() || config.wal())
+            throw new IOException("Seed requires a new no-WAL index and explicit flush");
         try (var backend = config.backend()) {
             result.put("description", backend.describe());
             var times = new ArrayList<Long>();
@@ -80,7 +86,8 @@ public final class NfsBackendCheck {
         }
     }
 
-    private static void writer(ServiceConfig config, Map<String, Object> result, Path report, long started)
+    private static void writer(
+            ServiceConfig config, Map<String, Object> result, Path report, long started)
             throws Exception {
         requireDurable(config);
         // Intentionally no try-with-resources: the parent kills this process after observing ACK.
@@ -96,8 +103,13 @@ public final class NfsBackendCheck {
         for (int first = 0; first < ROWS; first += BATCH) {
             var batch = new ArrayList<Mutation>();
             for (int i = first; i < first + BATCH; i++) {
-                batch.add(i % 2 == 0 ? put(i, 20, 20000 + i) : Mutation.newBuilder()
-                        .setDelete(DeleteRequest.newBuilder().setKey(key(i)).setTs(20)).build());
+                batch.add(
+                        i % 2 == 0
+                                ? put(i, 20, 20000 + i)
+                                : Mutation.newBuilder()
+                                        .setDelete(
+                                                DeleteRequest.newBuilder().setKey(key(i)).setTs(20))
+                                        .build());
             }
             long begin = System.nanoTime();
             backend.writeBatchAsync(batch).get();
@@ -118,7 +130,8 @@ public final class NfsBackendCheck {
         save(report, result, started);
         System.out.println("ACK " + ProcessHandle.current().pid());
         System.out.flush();
-        // Remain alive without invoking flush or shutdown hooks until the orchestrator sends SIGKILL.
+        // Remain alive without invoking flush or shutdown hooks until the orchestrator sends
+        // SIGKILL.
         if (input.readLine() == null) throw new IOException("Parent disconnected before SIGKILL");
         throw new IOException("Unexpected command after ACK");
     }
@@ -138,7 +151,8 @@ public final class NfsBackendCheck {
         try {
             unexpected = config.backend();
         } catch (IOException failure) {
-            // The orchestrator independently requires a failed locking syscall on this directory's LOCK file.
+            // The orchestrator independently requires a failed locking syscall on this directory's
+            // LOCK file.
             result.put("rejected_second_opener", failure.toString());
             return;
         }
@@ -147,14 +161,16 @@ public final class NfsBackendCheck {
     }
 
     private static void requireDurable(ServiceConfig config) throws IOException {
-        if (!config.reopen() || !config.wal()) throw new IOException("Expected reopen with WAL enabled");
+        if (!config.reopen() || !config.wal())
+            throw new IOException("Expected reopen with WAL enabled");
     }
 
     static Map<String, Object> check(IndexBackend backend, boolean updated) throws IOException {
         long gets = 0, scans = 0, scanValues = 0;
         for (int ts : new int[] {9, 10, 19, 20, 29, 30}) {
             for (int i = 0; i < ROWS; i++) {
-                ByteString actual = backend.get(GetRequest.newBuilder().setKey(key(i)).setReadTs(ts).build());
+                ByteString actual =
+                        backend.get(GetRequest.newBuilder().setKey(key(i)).setReadTs(ts).build());
                 if (!Objects.equals(expected(i, ts, updated), actual))
                     throw new IOException("Get value mismatch at key " + i + ", timestamp " + ts);
                 gets++;
@@ -170,17 +186,37 @@ public final class NfsBackendCheck {
                     if (limit > 0 && expected.size() > limit)
                         expected = new ArrayList<>(expected.subList(0, limit));
                     var actual = new ArrayList<ByteString>();
-                    backend.scan(ScanRequest.newBuilder().setStartKey(key(3)).setEndKey(key(ROWS - 3))
-                            .setReadTs(ts).setReverse(reverse).setLimit(limit).build(), actual::add);
-                    if (!expected.equals(actual)) throw new IOException("Scan mismatch at timestamp " + ts
-                            + ", reverse " + reverse + ", limit " + limit);
+                    backend.scan(
+                            ScanRequest.newBuilder()
+                                    .setStartKey(key(3))
+                                    .setEndKey(key(ROWS - 3))
+                                    .setReadTs(ts)
+                                    .setReverse(reverse)
+                                    .setLimit(limit)
+                                    .build(),
+                            actual::add);
+                    if (!expected.equals(actual))
+                        throw new IOException(
+                                "Scan mismatch at timestamp "
+                                        + ts
+                                        + ", reverse "
+                                        + reverse
+                                        + ", limit "
+                                        + limit);
                     scans++;
                     scanValues += actual.size();
                 }
             }
         }
-        return Map.of("gets", gets, "scans", scans, "scan_values", scanValues,
-                "oracle", "closed-form row IDs, deletes and reinserts at timestamps 10, 20 and 30");
+        return Map.of(
+                "gets",
+                gets,
+                "scans",
+                scans,
+                "scan_values",
+                scanValues,
+                "oracle",
+                "closed-form row IDs, deletes and reinserts at timestamps 10, 20 and 30");
     }
 
     private static ByteString expected(int i, int ts, boolean updated) {
@@ -195,21 +231,35 @@ public final class NfsBackendCheck {
     }
 
     private static Mutation put(int i, long ts, long value) {
-        return Mutation.newBuilder().setPut(PutRequest.newBuilder().setKey(key(i)).setTs(ts)
-                .setValue(IndexEntry.rowId(value))).build();
+        return Mutation.newBuilder()
+                .setPut(
+                        PutRequest.newBuilder()
+                                .setKey(key(i))
+                                .setTs(ts)
+                                .setValue(IndexEntry.rowId(value)))
+                .build();
     }
 
     private static Map<String, Object> latency(List<Long> nanos) {
         var sorted = new ArrayList<>(nanos);
         Collections.sort(sorted);
-        return Map.of("requests", sorted.size(), "total_ms", sorted.stream().mapToLong(Long::longValue).sum() / 1e6,
-                "p50_ms", sorted.get((sorted.size() - 1) / 2) / 1e6,
-                "p99_ms", sorted.get((int) Math.ceil(sorted.size() * 0.99) - 1) / 1e6);
+        return Map.of(
+                "requests",
+                sorted.size(),
+                "total_ms",
+                sorted.stream().mapToLong(Long::longValue).sum() / 1e6,
+                "p50_ms",
+                sorted.get((sorted.size() - 1) / 2) / 1e6,
+                "p99_ms",
+                sorted.get((int) Math.ceil(sorted.size() * 0.99) - 1) / 1e6);
     }
 
-    private static void save(Path report, Map<String, Object> result, long started) throws IOException {
+    private static void save(Path report, Map<String, Object> result, long started)
+            throws IOException {
         result.put("elapsed_seconds", (System.nanoTime() - started) / 1e9);
-        Files.writeString(report, new GsonBuilder().setPrettyPrinting().create().toJson(result) + "\n",
+        Files.writeString(
+                report,
+                new GsonBuilder().setPrettyPrinting().create().toJson(result) + "\n",
                 StandardOpenOption.CREATE_NEW);
     }
 }

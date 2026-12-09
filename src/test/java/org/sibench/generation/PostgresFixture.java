@@ -1,6 +1,7 @@
 package org.sibench.generation;
 
 import static org.junit.Assert.*;
+
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -17,16 +18,24 @@ public abstract class PostgresFixture {
     @Rule public Timeout timeout = Timeout.seconds(90);
     private PostgresDatabase cluster;
 
-    @Before public void start() throws Exception {
+    @Before
+    public void start() throws Exception {
         String runtime = System.getProperty("sibench.postgres.runtime");
-        assertNotNull("Build the pinned PostgreSQL runtime and set sibench.postgres.runtime", runtime);
-        cluster = PostgresDatabase.create(Path.of(runtime), temporary.getRoot().toPath().resolve("cluster"),
-                Map.of("shared_buffers", "16MB", "fsync", "off", "autovacuum", "off"));
+        assertNotNull(
+                "Build the pinned PostgreSQL runtime and set sibench.postgres.runtime", runtime);
+        cluster =
+                PostgresDatabase.create(
+                        Path.of(runtime),
+                        temporary.getRoot().toPath().resolve("cluster"),
+                        Map.of("shared_buffers", "16MB", "fsync", "off", "autovacuum", "off"));
     }
 
-    @After public void stop() throws Exception {
+    @After
+    public void stop() throws Exception {
         if (cluster != null) cluster.close();
     }
 
-    protected Connection connect() throws SQLException { return cluster.connect("sql-fixture"); }
+    protected Connection connect() throws SQLException {
+        return cluster.connect("sql-fixture");
+    }
 }

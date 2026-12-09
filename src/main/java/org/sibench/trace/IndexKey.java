@@ -10,10 +10,9 @@ import java.util.Arrays;
 import java.util.HexFormat;
 
 /**
- * One order-preserving key component. Unsigned lexicographic order of the bytes preserves
- * ascending source order with NULLS LAST and binary UTF-8 text comparison. Every component
- * is self-delimiting, so concatenated components
- * compare as the tuple they encode.
+ * One order-preserving key component. Unsigned lexicographic order of the bytes preserves ascending
+ * source order with NULLS LAST and binary UTF-8 text comparison. Every component is
+ * self-delimiting, so concatenated components compare as the tuple they encode.
  *
  * <pre>
  * NULL       0x02
@@ -57,7 +56,8 @@ public final class IndexKey implements Comparable<IndexKey> {
     public static IndexKey ofText(String value) throws IOException {
         if (value.indexOf('\0') >= 0) throw new IOException("Text key contains NUL");
         byte[] text = value.getBytes(StandardCharsets.UTF_8);
-        if (text.length > MAX_BYTES - 2) throw new IOException("Key exceeds " + MAX_BYTES + " bytes");
+        if (text.length > MAX_BYTES - 2)
+            throw new IOException("Key exceeds " + MAX_BYTES + " bytes");
         byte[] bytes = new byte[text.length + 2];
         bytes[0] = VALUE;
         System.arraycopy(text, 0, bytes, 1, text.length);
@@ -69,8 +69,8 @@ public final class IndexKey implements Comparable<IndexKey> {
     }
 
     /**
-     * Encodes a source value of {@code type}: int, timestamp, date (midnight), varchar or text.
-     * A null value is {@link #NULL}.
+     * Encodes a source value of {@code type}: int, timestamp, date (midnight), varchar or text. A
+     * null value is {@link #NULL}.
      */
     public static IndexKey parse(String type, String text) throws IOException {
         if (text == null) return NULL;
@@ -118,9 +118,7 @@ public final class IndexKey implements Comparable<IndexKey> {
         if (bytes.length < 2 || bytes[bytes.length - 1] != 0) return false;
         for (int i = 1; i < bytes.length - 1; i++) if (bytes[i] == 0) return false;
         try {
-            StandardCharsets.UTF_8
-                    .newDecoder()
-                    .decode(ByteBuffer.wrap(bytes, 1, bytes.length - 2));
+            StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes, 1, bytes.length - 2));
             return true;
         } catch (java.nio.charset.CharacterCodingException error) {
             return false;
@@ -150,9 +148,9 @@ public final class IndexKey implements Comparable<IndexKey> {
     }
 
     /**
-     * The smallest byte string greater than every string that starts with these bytes. A KV
-     * adapter uses it to turn an exclusive lower or inclusive upper bound into a byte range over
-     * keys that continue with further components (PK, version).
+     * The smallest byte string greater than every string that starts with these bytes: it turns an
+     * exclusive lower or inclusive upper bound into a byte range over keys that continue with
+     * further components (PK, version).
      */
     public byte[] prefixSuccessor() {
         byte[] result = bytes.clone();
@@ -175,14 +173,16 @@ public final class IndexKey implements Comparable<IndexKey> {
 
     /**
      * Hashed with {@link KeyHash}: {@code Arrays.hashCode} collides heavily on the big-endian
-     * integer keys this encoding gives, which turned hash maps of keys into trees.
+     * integer keys this encoding gives, which degrades hash maps of keys into trees.
      */
     @Override
     public int hashCode() {
         return KeyHash.of(bytes);
     }
 
-    /** The base-31 polynomial of the bytes, which the replay reports' checksums are defined with. */
+    /**
+     * The base-31 polynomial of the bytes, which the replay reports' checksums are defined with.
+     */
     public int checksumWord() {
         return Arrays.hashCode(bytes);
     }

@@ -15,8 +15,8 @@ replay:
   write_batch_operations: 256
   write_batch_bytes: 1048576
   request_timeout_seconds: 600
-# URI schemes select a connection: s3:// uses aws; cos:// uses cos.
-# Bucket and object prefix belong to each URI. Credentials are resolved only on use.
+# SIBench's object-storage connections: artifact transfer, RocksDB-Cloud, SlateDB and Pixels storage
+# (Relive uses its client YAML). s3:// selects aws, cos:// selects cos; see docs/generate.md.
 object_storage:
   aws:
     endpoint: https://s3.us-east-1.amazonaws.com
@@ -33,9 +33,7 @@ object_storage:
     secret_key_env: COS_SECRET_KEY
     session_token_env: COS_SESSION_TOKEN
 benchmarks:
-  # Prospective inputs. Generate explicitly before replay; this repository ships no Trace artifacts.
-  # Default datasets: HyBench SF10 and Sysbench 100 million rows.
-  # Pixels preparation requires one selected entry; keep large-scale variants with run results.
+  # One workload per entry; Pixels preparation needs exactly one entry. Sizes: docs/generate.md#scale.
   hybench-tp:
     config: config/benchmark/hybench.yaml
     engine: postgres
@@ -59,7 +57,8 @@ engines:
   rocksdb: config/engine/rocksdb.yaml
   pixels: config/engine/pixels/pixels.yaml
 # pixels-experiment CONFIG [CDC_INPUT_DIRECTORY] PIXELS_BASELINE_DIRECTORY OUTPUT_DIRECTORY; independent of prepare-cdc.
-# With updates: false, omit the CDC input directory and set both workload request controls to zero.
+# With updates: false, omit the CDC input directory, set both workload request controls and
+# max_transactions to zero and disable freshness.
 pixels_experiment:
   trace: true
   updates: true

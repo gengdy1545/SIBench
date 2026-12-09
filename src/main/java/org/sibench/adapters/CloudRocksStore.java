@@ -1,16 +1,15 @@
 package org.sibench.adapters;
 
-import org.sibench.config.ObjectStore;
-
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import org.sibench.config.ObjectStore;
 
 /**
  * rocksdb-cloud through the thin JNI binding in src/main/native/index/rocksdb_cloud: SST files and
- * the MANIFEST go to an S3-compatible bucket, the native SST retention option controls local copies, and the optional WAL stays at the database path.
- * The native library is loaded from {@code sibench.rocksdb_cloud.library}, by default
- * {@code build/index/librocksdb_cloud_jni.so}.
+ * the MANIFEST go to an S3-compatible bucket, the native SST retention option controls local
+ * copies, and the optional WAL stays at the database path. The native library is loaded from {@code
+ * sibench.rocksdb_cloud.library}, by default {@code build/index/librocksdb_cloud_jni.so}.
  */
 final class CloudRocksStore implements OrderedStore {
     private static boolean loaded;
@@ -20,7 +19,8 @@ final class CloudRocksStore implements OrderedStore {
     private final boolean wal;
     private boolean closed;
 
-    private CloudRocksStore(long handle, String bucket, String objectPath, String location, boolean wal) {
+    private CloudRocksStore(
+            long handle, String bucket, String objectPath, String location, boolean wal) {
         this.handle = handle;
         this.bucket = bucket;
         this.objectPath = objectPath;
@@ -42,18 +42,24 @@ final class CloudRocksStore implements OrderedStore {
     }
 
     /** A new database in the local directory {@code path} and at the store's object path. */
-    static CloudRocksStore create(Path path, ObjectStore store, boolean wal,
-            CloudEngineOptions.RocksDbCloud options) throws IOException {
+    static CloudRocksStore create(
+            Path path, ObjectStore store, boolean wal, CloudEngineOptions.RocksDbCloud options)
+            throws IOException {
         return open(path, store, true, wal, options);
     }
 
     /** The database at the store's object path, with or without its local directory. */
-    static CloudRocksStore open(Path path, ObjectStore store, boolean wal,
-            CloudEngineOptions.RocksDbCloud options) throws IOException {
+    static CloudRocksStore open(
+            Path path, ObjectStore store, boolean wal, CloudEngineOptions.RocksDbCloud options)
+            throws IOException {
         return open(path, store, false, wal, options);
     }
 
-    private static CloudRocksStore open(Path path, ObjectStore store, boolean create, boolean wal,
+    private static CloudRocksStore open(
+            Path path,
+            ObjectStore store,
+            boolean create,
+            boolean wal,
             CloudEngineOptions.RocksDbCloud options)
             throws IOException {
         load();
@@ -69,11 +75,22 @@ final class CloudRocksStore implements OrderedStore {
                         store.secretKey(),
                         store.sessionToken(),
                         create,
-                        wal, options.blockCacheBytes(), options.blockSizeBytes(), options.writeBufferSizeBytes(),
-                        options.maxWriteBufferNumber(), options.minWriteBufferNumberToMerge(),
-                        options.maxBackgroundJobs(), options.maxBackgroundFlushes(), options.maxBackgroundCompactions(),
-                        options.pipelinedWrite(), options.bottommostCompression(), options.compression(), options.keepLocalSstFiles());
-        var opened = new CloudRocksStore(handle, store.bucket(), store.objectPath(), store.location(), wal);
+                        wal,
+                        options.blockCacheBytes(),
+                        options.blockSizeBytes(),
+                        options.writeBufferSizeBytes(),
+                        options.maxWriteBufferNumber(),
+                        options.minWriteBufferNumberToMerge(),
+                        options.maxBackgroundJobs(),
+                        options.maxBackgroundFlushes(),
+                        options.maxBackgroundCompactions(),
+                        options.pipelinedWrite(),
+                        options.bottommostCompression(),
+                        options.compression(),
+                        options.keepLocalSstFiles());
+        var opened =
+                new CloudRocksStore(
+                        handle, store.bucket(), store.objectPath(), store.location(), wal);
         try {
             opened.objectRequests();
         } catch (IOException error) {
@@ -123,7 +140,8 @@ final class CloudRocksStore implements OrderedStore {
     }
 
     @Override
-    public void putAll(java.util.List<byte[]> keys, java.util.List<byte[]> values) throws IOException {
+    public void putAll(java.util.List<byte[]> keys, java.util.List<byte[]> values)
+            throws IOException {
         requireOpen();
         putAll(handle, keys.toArray(byte[][]::new), values.toArray(byte[][]::new));
     }
@@ -199,10 +217,17 @@ final class CloudRocksStore implements OrderedStore {
         return OrderedStore.parseRequests(requests(handle));
     }
 
-    @Override public java.util.Map<String, Object> objectRequestMeasurement() {
-        return java.util.Map.of("scope", "rocksdb_cloud_sdk_callbacks",
-                "http_requests", "N/A", "http_latency_micros", "N/A",
-                "duration", "upstream callback scope; SDK retries are included, not counted separately");
+    @Override
+    public java.util.Map<String, Object> objectRequestMeasurement() {
+        return java.util.Map.of(
+                "scope",
+                "rocksdb_cloud_sdk_callbacks",
+                "http_requests",
+                "N/A",
+                "http_latency_micros",
+                "N/A",
+                "duration",
+                "upstream callback scope; SDK retries are included, not counted separately");
     }
 
     @Override
@@ -231,15 +256,24 @@ final class CloudRocksStore implements OrderedStore {
             String sessionToken,
             boolean create,
             boolean wal,
-            long blockCacheBytes, int blockSizeBytes, long writeBufferSizeBytes,
-            int maxWriteBufferNumber, int minWriteBufferNumberToMerge, int maxBackgroundJobs,
-            int maxBackgroundFlushes, int maxBackgroundCompactions, boolean pipelinedWrite,
-            String bottommostCompression, String compression, boolean keepLocalSstFiles)
+            long blockCacheBytes,
+            int blockSizeBytes,
+            long writeBufferSizeBytes,
+            int maxWriteBufferNumber,
+            int minWriteBufferNumberToMerge,
+            int maxBackgroundJobs,
+            int maxBackgroundFlushes,
+            int maxBackgroundCompactions,
+            boolean pipelinedWrite,
+            String bottommostCompression,
+            String compression,
+            boolean keepLocalSstFiles)
             throws IOException;
 
     private static native void write(long handle, byte[] key, byte[] value) throws IOException;
 
-    private static native void putAll(long handle, byte[][] keys, byte[][] values) throws IOException;
+    private static native void putAll(long handle, byte[][] keys, byte[][] values)
+            throws IOException;
 
     private static native byte[] get(long handle, byte[] key) throws IOException;
 

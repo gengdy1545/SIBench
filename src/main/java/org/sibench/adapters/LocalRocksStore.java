@@ -1,5 +1,7 @@
 package org.sibench.adapters;
 
+import java.io.IOException;
+import java.nio.file.Path;
 import org.rocksdb.FlushOptions;
 import org.rocksdb.Options;
 import org.rocksdb.ReadOptions;
@@ -8,9 +10,6 @@ import org.rocksdb.RocksDBException;
 import org.rocksdb.RocksIterator;
 import org.rocksdb.Slice;
 import org.rocksdb.WriteOptions;
-
-import java.io.IOException;
-import java.nio.file.Path;
 
 /** A RocksDB instance in a local directory, through RocksJava. */
 final class LocalRocksStore implements OrderedStore {
@@ -79,7 +78,8 @@ final class LocalRocksStore implements OrderedStore {
     }
 
     @Override
-    public void putAll(java.util.List<byte[]> keys, java.util.List<byte[]> values) throws IOException {
+    public void putAll(java.util.List<byte[]> keys, java.util.List<byte[]> values)
+            throws IOException {
         try (var batch = new org.rocksdb.WriteBatch()) {
             for (int i = 0; i < keys.size(); i++) batch.put(keys.get(i), values.get(i));
             db.write(logged, batch);
@@ -169,13 +169,14 @@ final class LocalRocksStore implements OrderedStore {
 
     @Override
     public java.util.Map<String, String> properties() {
-        return RocksDbStatistics.read(name -> {
-            try {
-                return db.getProperty(name);
-            } catch (RocksDBException error) {
-                return null;
-            }
-        });
+        return RocksDbStatistics.read(
+                name -> {
+                    try {
+                        return db.getProperty(name);
+                    } catch (RocksDBException error) {
+                        return null;
+                    }
+                });
     }
 
     @Override

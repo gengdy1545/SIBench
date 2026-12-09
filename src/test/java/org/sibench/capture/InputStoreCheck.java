@@ -10,7 +10,8 @@ import org.sibench.config.ObjectStore;
 
 /** Explicit small remote-storage acceptance; retains its unique input prefix and local evidence. */
 public class InputStoreCheck {
-    @Test public void remoteRoundTripPreservesThePublishedInput() throws Exception {
+    @Test
+    public void remoteRoundTripPreservesThePublishedInput() throws Exception {
         String configuration = System.getProperty("sibench.storage.config");
         String prefix = System.getProperty("sibench.storage.uri");
         assertNotNull("Set sibench.storage.config", configuration);
@@ -26,9 +27,23 @@ public class InputStoreCheck {
             store.fetch(restored);
             assertEquals(original.sha256(), CsvInput.open(restored).sha256());
             assertEquals(original.sha256(), CsvInput.open(input.output()).sha256());
-            Files.writeString(work.resolve("acceptance.json"), new com.google.gson.GsonBuilder().setPrettyPrinting().create().toJson(
-                    Map.of("status", "passed", "store", settings.toString(), "publication", receipt,
-                            "csv_manifest_sha256", original.sha256(), "seconds", (System.nanoTime() - started) / 1e9)));
+            Files.writeString(
+                    work.resolve("acceptance.json"),
+                    new com.google.gson.GsonBuilder()
+                            .setPrettyPrinting()
+                            .create()
+                            .toJson(
+                                    Map.of(
+                                            "status",
+                                            "passed",
+                                            "store",
+                                            settings.toString(),
+                                            "publication",
+                                            receipt,
+                                            "csv_manifest_sha256",
+                                            original.sha256(),
+                                            "seconds",
+                                            (System.nanoTime() - started) / 1e9)));
         }
         System.out.println("Input storage acceptance: " + work);
     }

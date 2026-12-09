@@ -3,14 +3,79 @@
 import argparse
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import traceback
 from typing import NamedTuple
+
+
+def require(budget, name):
+    """A required budget field; a missing key names the file, not a bare KeyError."""
+    if name not in budget:
+        raise ValueError('budget.json is missing required field: ' + name)
+    return budget[name]
+
+
+def nonnegative(name, value):
+    if type(value) is not int or value < 0:
+        raise ValueError('{} must be a nonnegative integer'.format(name))
+    return value
+
+
+def positive_integer(name, value):
+    if type(value) is not int or value < 1:
+        raise ValueError('{} must be a positive integer'.format(name))
+    return value
+
+
+def positive_number(name, value):
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise ValueError('{} must be a positive number'.format(name))
+    return value
+
+
+HEAP_SIZE = re.compile(r'[1-9][0-9]*[kKmMgGtT]?')
+
+
+def heap_size(name, value):
+    """A JVM maximum heap such as 1g or 512m, exactly as -Xmx accepts it."""
+    if not isinstance(value, str) or not HEAP_SIZE.fullmatch(value):
+        raise ValueError('{} must be a JVM heap size such as 1g or 512m'.format(name))
+    return value
+
+
+def java_launcher():
+    """The JDK on PATH, as every other stage command resolves it."""
+    found = shutil.which('java')
+    if found is None:
+        raise ValueError('No java on PATH; set PATH or install a JDK 17')
+    return found
+
+
+def cgroup_memory():
+    """The run's cgroup memory usage, from the v2 or v1 hierarchy that this host mounts."""
+    roots = []
+    try:
+        for hierarchy, controllers, path in (line.split(':', 2) for line in Path('/proc/self/cgroup').read_text().splitlines()):
+            if hierarchy == '0' and not controllers:
+                roots.append((Path('/sys/fs/cgroup') / path.lstrip('/'), 'memory.current'))
+            elif 'memory' in controllers.split(','):
+                roots.append((Path('/sys/fs/cgroup/memory') / path.lstrip('/'), 'memory.usage_in_bytes'))
+        for directory, name in roots:
+            for group in (directory, *directory.parents):
+                counter = group / name
+                if counter.exists():
+                    return int(counter.read_text())
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def write(path, value):
@@ -45,6 +110,14 @@ def process_table():
 class Supervisor:
     STOP_GRACE_SECONDS = 60
     KILL_WAIT_SECONDS = 10
+    # Documented bounds: input size is sampled at most once per minute, and PostgreSQL stops with
+    # its own pg_ctl under a 70-second limit after the controller's shutdown grace.
+    INPUT_SAMPLE_SECONDS = 60
+    INPUT_MEASURE_TIMEOUT_SECONDS = 15
+    POSTGRES_STOP_SECONDS = 60
+    POSTGRES_STOP_TIMEOUT_SECONDS = 70
+    # Documented default for the controller's polling interval; a budget may override it.
+    DEFAULT_POLL_SECONDS = 10
 
     def __init__(self, directory):
         self.directory = directory.resolve()
@@ -52,15 +125,25 @@ class Supervisor:
             raise FileExistsError('Supervisor evidence already exists; use a fresh run directory')
         self.budget = json.loads((self.directory / 'budget.json').read_text())
         self.root = Path(self.budget.get('worktree', str(self.directory / 'worktree'))).resolve()
-        self.benchmark = self.budget['benchmark']
-        self.workload = self.budget['workload']
+        self.benchmark = require(self.budget, 'benchmark')
+        self.workload = require(self.budget, 'workload')
         self.reuse_cdc = self.budget.get('reuse_cdc', False)
         self.reuse_baseline = self.budget.get('reuse_baseline', False)
         # A sealed baseline may front a newly captured CDC input: the experiment refuses to start
         # unless both bind the same sealed CSV manifest, which is what makes TP and XP comparable.
-        self.workload_requests = self.budget['workload_requests']
-        if type(self.workload_requests) is not int or self.workload_requests < 0:
-            raise ValueError('workload_requests must be a nonnegative integer')
+        self.workload_requests = nonnegative('workload_requests', require(self.budget, 'workload_requests'))
+        # Ask for CPUs this process may actually use; a larger count only oversubscribes its JVM.
+        self.cpu_affinity_count = positive_integer('cpu_affinity_count', require(self.budget, 'cpu_affinity_count'))
+        allowed = len(os.sched_getaffinity(0))
+        if self.cpu_affinity_count > allowed:
+            raise ValueError('cpu_affinity_count {} exceeds the {} CPUs this supervisor may use'.format(
+                self.cpu_affinity_count, allowed))
+        self.poll_seconds = positive_number('poll_seconds', self.budget.get('poll_seconds', self.DEFAULT_POLL_SECONDS))
+        for name in ('minimum_free_disk_bytes', 'maximum_process_rss_bytes'):
+            nonnegative(name, require(self.budget, name))
+        nonnegative('maximum_input_bytes', self.budget.get('maximum_input_bytes', 0))
+        self.space_guards = {path: nonnegative('space_guards[{}]'.format(path), minimum)
+                             for path, minimum in self.budget.get('space_guards', {}).items()}
         self.last_input_check = 0.0
         self.last_input_bytes = 0
         self.started = time.time()
@@ -69,16 +152,18 @@ class Supervisor:
         self.source_started = False
         self.interrupted = False
         self.current_phase = 'starting'
-        self.java = ['java', '-Xmx' + self.budget['controller_heap'],
-                     '-XX:ActiveProcessorCount=' + str(self.budget['cpu_affinity_count']),
+        self.java = [java_launcher(), '-Xmx' + heap_size('controller_heap', require(self.budget, 'controller_heap')),
+                     '-XX:ActiveProcessorCount=' + str(self.cpu_affinity_count),
                      '-jar', str(self.root / 'build/sibench/sibench.jar')]
         self.config = str(self.root / self.budget.get('config', 'run-config/runtime.json'))
-        self.cdc = self.budget.get('cdc_directory', 'results/capture/sysbench-cdc')
-        self.csv = self.budget.get('csv_directory', self.cdc + '/baseline-input')
-        self.baseline = self.budget.get('baseline_directory', 'results/inputs/sysbench-pixels')
-        self.experiment = self.budget.get('experiment_directory', 'results/pixels/sysbench')
+        self.cdc = require(self.budget, 'cdc_directory')
+        # Sysbench exports its CSV baseline inside the CDC input; HyBench seals it separately.
+        self.csv = (self.budget.get('csv_directory', self.cdc + '/baseline-input') if self.benchmark == 'sysbench'
+                    else require(self.budget, 'csv_directory'))
+        self.baseline = require(self.budget, 'baseline_directory')
+        self.experiment = require(self.budget, 'experiment_directory')
         self.trace = self.experiment + '/trace'
-        self.data = (self.root / self.budget['working_directory'] / 'database/data').resolve()
+        self.data = (self.root / require(self.budget, 'working_directory') / 'database/data').resolve()
 
     def status(self, state='running', **extra):
         write(self.directory / 'status.json', dict(status=state, stage=self.current_phase,
@@ -109,15 +194,15 @@ class Supervisor:
             selected.update(pid for pid, info in processes.items() if info.parent in selected)
             if len(selected) == previous:
                 break
-        memory_files = [Path('/sys/fs/cgroup/memory/memory.usage_in_bytes'), Path('/sys/fs/cgroup/memory.current')]
-        cgroup_memory = next((int(path.read_text()) for path in memory_files if path.exists()), None)
+        # cgroup v1 and v2 name the same counter differently; report whichever this host mounts.
+        cgroup_memory_bytes = cgroup_memory()
         return dict(epoch=time.time(), stage=self.current_phase,
                     disk_free_bytes=shutil.disk_usage(str(self.root)).free,
                     process_rss_bytes=sum(processes[p].rss for p in selected if p in processes),
                     cpu_ticks=sum(processes[p].cpu_ticks for p in selected if p in processes),
                     process_count=len(selected), postgres_pid=pg,
-                    cgroup_memory_bytes=cgroup_memory,
-                    guarded_free_bytes={p: shutil.disk_usage(p).free for p in self.budget.get('space_guards', {})})
+                    cgroup_memory_bytes=cgroup_memory_bytes,
+                    guarded_free_bytes={p: shutil.disk_usage(p).free for p in self.space_guards})
 
     def start(self, name, arguments):
         if name == 'cdc' and self.postgres_pid():
@@ -142,25 +227,20 @@ class Supervisor:
         if self.interrupted:
             raise RuntimeError('Supervisor received a stop signal')
         sample = self.resources()
-        if self.budget.get('maximum_input_bytes') and time.monotonic() - self.last_input_check >= 60:
-            directory = self.root / self.cdc
-            if directory.exists():
-                measured = subprocess.run(['du', '-sb', str(directory)], stdout=subprocess.PIPE,
-                                          stderr=subprocess.PIPE, universal_newlines=True, timeout=15)
-                if measured.returncode != 0:
-                    raise RuntimeError('Cannot account for remote input size: ' + measured.stderr)
-                self.last_input_bytes = int(measured.stdout.split()[0])
+        # Input size is sampled at most once per minute; the run budget bounds the CDC directory.
+        if self.budget.get('maximum_input_bytes') and time.monotonic() - self.last_input_check >= self.INPUT_SAMPLE_SECONDS:
+            self.last_input_bytes = self.measure_input()
             self.last_input_check = time.monotonic()
         sample['input_bytes'] = self.last_input_bytes
         with (self.directory / 'resources.jsonl').open('a') as output:
             output.write(json.dumps(sample) + '\n')
         if sample['disk_free_bytes'] < self.budget['minimum_free_disk_bytes']:
             raise RuntimeError('Local free disk is below the configured reserve')
-        for path, minimum in self.budget.get('space_guards', {}).items():
+        for path, minimum in self.space_guards.items():
             if sample['guarded_free_bytes'][path] < minimum:
                 raise RuntimeError('Free space is below the reserve at ' + path)
         if self.budget.get('maximum_input_bytes') and self.last_input_bytes > self.budget['maximum_input_bytes']:
-            raise RuntimeError('Remote input exceeds its explicit byte budget')
+            raise RuntimeError('Input under ' + self.cdc + ' exceeds its explicit byte budget')
         if sample['process_rss_bytes'] > self.budget['maximum_process_rss_bytes']:
             raise RuntimeError('Owned process RSS exceeds the configured budget')
         for name, job in list(self.active.items()):
@@ -176,11 +256,25 @@ class Supervisor:
                 self.stop_jobs([name], reason)
         self.status()
 
+    def measure_input(self):
+        """Bytes under the CDC directory; a missing du or stalled mount fails instead of reporting zero."""
+        directory = self.root / self.cdc
+        if not directory.exists():
+            return 0
+        try:
+            measured = subprocess.run(['du', '-sb', str(directory)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      universal_newlines=True, timeout=self.INPUT_MEASURE_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RuntimeError('Cannot account for input size under ' + str(directory) + ': ' + str(error))
+        if measured.returncode != 0:
+            raise RuntimeError('Cannot account for input size under ' + str(directory) + ': ' + measured.stderr.strip())
+        return int(measured.stdout.split()[0])
+
     def wait(self, name):
         while name in self.active:
             self.tick()
             if name in self.active:
-                time.sleep(self.budget.get('poll_seconds', 10))
+                time.sleep(self.poll_seconds)
 
     @staticmethod
     def signal_groups(jobs, signum):
@@ -236,9 +330,11 @@ class Supervisor:
                 executable = Path('/proc/{}/exe'.format(pid)).resolve(strict=True)
                 if executable.name != 'postgres':
                     raise RuntimeError('Source PID is not PostgreSQL; refusing to stop it')
-                command = [str(executable.with_name('pg_ctl')), '-D', str(self.data), '-m', 'fast', '-t', '60', 'stop']
+                command = [str(executable.with_name('pg_ctl')), '-D', str(self.data), '-m', 'fast',
+                           '-t', str(self.POSTGRES_STOP_SECONDS), 'stop']
                 with (self.directory / 'postgres-stop.log').open('a') as log:
-                    subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=70, check=True)
+                    subprocess.run(command, stdout=log, stderr=subprocess.STDOUT,
+                                   timeout=self.POSTGRES_STOP_TIMEOUT_SECONDS, check=True)
                 if self.postgres_pid():
                     raise RuntimeError('Source PostgreSQL remains running after pg_ctl stop')
             except Exception as error:
@@ -268,7 +364,7 @@ class Supervisor:
 
     def run(self):
         try:
-            os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:self.budget['cpu_affinity_count']])
+            os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:self.cpu_affinity_count])
             write(self.directory / 'started.json', dict(pid=os.getpid(), started_epoch=self.started,
                   cpu_affinity=sorted(os.sched_getaffinity(0)), budget=self.budget))
             if self.reuse_cdc:
@@ -366,9 +462,17 @@ class Supervisor:
             self.current_phase = 'complete'
             self.status('complete' if not failures else 'trace_complete_backup_failed', finished_epoch=time.time())
         except BaseException as error:
-            (self.directory / 'failure.txt').write_text(traceback.format_exc())
+            report = traceback.format_exc()
+            # Stop owned processes before writing evidence: a full disk must not leave them running.
             cleanup_errors = self.halt()
-            self.status('failed', error=str(error), cleanup_errors=cleanup_errors, finished_epoch=time.time())
+            try:
+                (self.directory / 'failure.txt').write_text(report)
+            except OSError as diagnostic:
+                cleanup_errors.append('failure.txt: ' + str(diagnostic))
+            try:
+                self.status('failed', error=str(error), cleanup_errors=cleanup_errors, finished_epoch=time.time())
+            except OSError as diagnostic:
+                print('Cannot record the failure: ' + str(diagnostic), file=sys.stderr)
             raise
 
 

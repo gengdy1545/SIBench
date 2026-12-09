@@ -9,7 +9,8 @@ import org.junit.Test;
 
 public class RequestStatisticsTest {
     @Test
-    public void requestLatencyBoundsIncludeFailedRequestsAndMatchHandComputedRanks() throws Exception {
+    public void requestLatencyBoundsIncludeFailedRequestsAndMatchHandComputedRanks()
+            throws Exception {
         // Nine observed durations: 0, 1, 2, 5, 6, 7, 8, 17, 32 us. Nearest-rank p50=6, p95=p99=32.
         long[] counts = new long[36];
         counts[0] = 9;
@@ -20,11 +21,16 @@ public class RequestStatisticsTest {
         counts[5] = 1;
         counts[7] = 4;
         counts[9] = 2;
-        String text = "write " + Arrays.stream(counts).mapToObj(Long::toString).collect(Collectors.joining(" "));
+        String text =
+                "write "
+                        + Arrays.stream(counts)
+                                .mapToObj(Long::toString)
+                                .collect(Collectors.joining(" "));
         assertArrayEquals(counts, OrderedStore.parseRequests(text + "\n").get("write"));
         // Service call timing uses the same bucket rule as the native request counters.
         var times = new CallTimes();
-        for (long micros : new long[] {0, 1, 2, 5, 6, 7, 8, 17, 32}) times.record(micros * 1000, micros != 2);
+        for (long micros : new long[] {0, 1, 2, 5, 6, 7, 8, 17, 32})
+            times.record(micros * 1000, micros != 2);
         long[] recorded = times.snapshot();
         recorded[2] = counts[2];
         assertArrayEquals(counts, recorded);

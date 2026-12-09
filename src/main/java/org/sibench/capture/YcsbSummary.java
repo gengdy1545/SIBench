@@ -6,7 +6,8 @@ import java.util.regex.Pattern;
 
 /** Counts reported by the pinned YCSB client. */
 final class YcsbSummary {
-    private static final Pattern MEASUREMENT = Pattern.compile("^\\[([A-Z][A-Z-]*)\\], ([^,]+), (.+)$");
+    private static final Pattern MEASUREMENT =
+            Pattern.compile("^\\[([A-Z][A-Z-]*)\\], ([^,]+), (.+)$");
 
     private YcsbSummary() {}
 
@@ -52,5 +53,4 @@ final class YcsbSummary {
         return measured.getOrDefault(kind, Map.of()).getOrDefault("Operations", 0L)
                 + measured.getOrDefault(kind + "-FAILED", Map.of()).getOrDefault("Operations", 0L);
     }
-
 }

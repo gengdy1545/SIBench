@@ -1,13 +1,6 @@
 package org.sibench.adapters;
 
 import com.google.protobuf.ByteString;
-import org.relive.Protocol;
-import org.relive.ReliveClient;
-import org.relive.ReliveClientConfig;
-import org.sibench.adapters.proto.GetRequest;
-import org.sibench.adapters.proto.Mutation;
-import org.sibench.adapters.proto.ScanRequest;
-
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -19,6 +12,12 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
+import org.relive.Protocol;
+import org.relive.ReliveClient;
+import org.relive.ReliveClientConfig;
+import org.sibench.adapters.proto.GetRequest;
+import org.sibench.adapters.proto.Mutation;
+import org.sibench.adapters.proto.ScanRequest;
 
 /**
  * SIBench's backend over embedded Relive clients in this process. Each of the {@code clients}
@@ -35,7 +34,8 @@ public final class ReliveBackend implements IndexBackend {
     private final String shard;
     private final String location;
     private final ValueKind valueKind;
-    // A batch part's estimated size stays below the client's record limit, leaving room for the record envelope.
+    // A batch part's estimated size stays below the client's record limit, leaving room for the
+    // record envelope.
     private final long maxWriteBytes;
     private final AtomicInteger next = new AtomicInteger();
     private volatile String binding;
@@ -45,9 +45,15 @@ public final class ReliveBackend implements IndexBackend {
         if (count < 1) throw new IllegalArgumentException("Relive needs at least one client");
         valueKind = Objects.requireNonNull(value);
         var config = ReliveClientConfig.load(clientConfig);
-        if (config.shards().size() != 1) throw new IOException("The Relive backend serves a single-shard index");
+        if (config.shards().size() != 1)
+            throw new IOException("The Relive backend serves a single-shard index");
         shard = config.shards().get(0);
-        location = config.cfsRoot() + " " + config.metastore().endpoint() + "/" + config.metastore().table();
+        location =
+                config.cfsRoot()
+                        + " "
+                        + config.metastore().endpoint()
+                        + "/"
+                        + config.metastore().table();
         maxWriteBytes = config.maxRecordBytes() / 8L * 7;
         ReliveClient.initialize(config);
         var opened = new ArrayList<ReliveClient>();
@@ -60,13 +66,23 @@ public final class ReliveBackend implements IndexBackend {
         clients = List.copyOf(opened);
     }
 
-    private ReliveClient client() { return clients.get(Math.floorMod(next.getAndIncrement(), clients.size())); }
-
-    @Override public IndexDescription describe() {
-        return new IndexDescription("relive", valueKind, Acknowledgement.ACK_WAL, true, "cfs_segment_append_fsync", location);
+    private ReliveClient client() {
+        return clients.get(Math.floorMod(next.getAndIncrement(), clients.size()));
     }
 
-    @Override public void bind(String supplied) throws IOException {
+    @Override
+    public IndexDescription describe() {
+        return new IndexDescription(
+                "relive",
+                valueKind,
+                Acknowledgement.ACK_WAL,
+                true,
+                "cfs_segment_append_fsync",
+                location);
+    }
+
+    @Override
+    public void bind(String supplied) throws IOException {
         if (supplied == null || supplied.isBlank()) throw new IOException("Missing Trace binding");
         String selected = "sibench " + valueKind.name() + " " + supplied;
         if (selected.equals(binding)) return;
@@ -74,7 +90,8 @@ public final class ReliveBackend implements IndexBackend {
             if (selected.equals(binding)) return;
             if (binding != null) throw new IOException("Relive index belongs to another input");
             try {
-                // The catalog records one binding; every client and process must name the same input.
+                // The catalog records one binding; every client and process must name the same
+                // input.
                 client().bind(selected);
             } catch (ReliveClient.Conflict other) {
                 throw new IOException("Relive index holds another input than " + selected, other);
@@ -88,7 +105,8 @@ public final class ReliveBackend implements IndexBackend {
     }
 
     /** Acknowledges a split batch only after every part is durable. */
-    @Override public CompletableFuture<Void> writeBatchAsync(List<Mutation> writes) throws IOException {
+    @Override
+    public CompletableFuture<Void> writeBatchAsync(List<Mutation> writes) throws IOException {
         requireBinding();
         var rows = new ArrayList<Protocol.Mutation>(Math.min(writes.size(), MAX_ROWS));
         long bytes = 0;
@@ -110,21 +128,25 @@ public final class ReliveBackend implements IndexBackend {
 
     private void commit(ReliveClient client, List<Protocol.Mutation> rows) throws IOException {
         var ack = client.write(shard, new Protocol.Write(rows));
-        if (ack.rows() != rows.size()) throw new IOException("Incomplete Relive write acknowledgement");
+        if (ack.rows() != rows.size())
+            throw new IOException("Incomplete Relive write acknowledgement");
         writeParts.increment();
     }
 
     private static Protocol.Mutation encodeMutation(Mutation mutation) {
         if (mutation.hasPut()) {
             var put = mutation.getPut();
-            return new Protocol.Mutation(encodeKey(put.getKey()), put.getTs(),
+            return new Protocol.Mutation(
+                    encodeKey(put.getKey()),
+                    put.getTs(),
                     HexFormat.of().formatHex(put.getValue().toByteArray()));
         }
         var delete = mutation.getDelete();
         return new Protocol.Mutation(encodeKey(delete.getKey()), delete.getTs(), null);
     }
 
-    @Override public ByteString get(GetRequest get) throws IOException {
+    @Override
+    public ByteString get(GetRequest get) throws IOException {
         requireBinding();
         if (get.getLocalWritesCount() != 0) {
             // A private write of the key decides the answer without a store read.
@@ -132,54 +154,88 @@ public final class ReliveBackend implements IndexBackend {
             return local.hasPut() ? local.getPut().getValue() : null;
         }
         ByteString[] found = {null};
-        client().stream(shard, new Protocol.Read(get.getReadTs(), List.of(point(encodeKey(get.getKey())))),
-                sink((key, value) -> found[0] = ByteString.copyFrom(HexFormat.of().parseHex(value))));
+        client().stream(
+                shard,
+                new Protocol.Read(get.getReadTs(), List.of(point(encodeKey(get.getKey())))),
+                sink(
+                        (key, value) ->
+                                found[0] = ByteString.copyFrom(HexFormat.of().parseHex(value))));
         return found[0];
     }
 
-    @Override public void scan(ScanRequest scan, ValueSink sink) throws IOException {
+    @Override
+    public void scan(ScanRequest scan, ValueSink sink) throws IOException {
         requireBinding();
         String start = scan.hasStartKey() ? encodeKey(scan.getStartKey()) : DATA_PREFIX;
         String end = scan.hasEndKey() ? encodeKey(scan.getEndKey()) : DATA_END;
         if (start.compareTo(end) >= 0) return;
         var merge = new PrivateScan(scan, sink, ByteString::toByteArray);
         long limit = scan.getLocalWritesCount() == 0 ? scan.getLimit() : 0;
-        var request = new Protocol.Read(scan.getReadTs(),
-                List.of(new Protocol.Scan(start, true, end, false, scan.getReverse(), limit)));
+        var request =
+                new Protocol.Read(
+                        scan.getReadTs(),
+                        List.of(
+                                new Protocol.Scan(
+                                        start, true, end, false, scan.getReverse(), limit)));
         IOException[] failure = {null};
-        client().stream(shard, request, sink((key, value) -> {
-            if (failure[0] != null) return;
-            try { merge.accept(decodeKey(key), ByteString.copyFrom(HexFormat.of().parseHex(value))); }
-            catch (IOException error) { failure[0] = error; }
-        }));
+        client().stream(
+                shard,
+                request,
+                sink(
+                        (key, value) -> {
+                            if (failure[0] != null) return;
+                            try {
+                                merge.accept(
+                                        decodeKey(key),
+                                        ByteString.copyFrom(HexFormat.of().parseHex(value)));
+                            } catch (IOException error) {
+                                failure[0] = error;
+                            }
+                        }));
         if (failure[0] != null) throw failure[0];
         merge.finish();
     }
 
-    @FunctionalInterface private interface Entries { void accept(String key, String value); }
+    @FunctionalInterface
+    private interface Entries {
+        void accept(String key, String value);
+    }
 
     private static ReliveClient.ReadSink sink(Entries entries) {
         return new ReliveClient.ReadSink() {
-            @Override public void begin(long ts, int scans) {}
-            @Override public void entry(int scan, Protocol.Entry entry) { entries.accept(entry.key(), entry.value()); }
+            @Override
+            public void begin(long ts, int scans) {}
+
+            @Override
+            public void entry(int scan, Protocol.Entry entry) {
+                entries.accept(entry.key(), entry.value());
+            }
         };
     }
 
-    private static Protocol.Scan point(String key) { return new Protocol.Scan(key, true, key, true, false, 1); }
+    private static Protocol.Scan point(String key) {
+        return new Protocol.Scan(key, true, key, true, false, 1);
+    }
 
     // A common leading byte preserves byte order and lets Relive represent the empty SIBench key.
     private static String encodeKey(ByteString key) {
-        if (key.size() > 65_535) throw new IllegalArgumentException("Relive keys are limited to 65535 bytes");
+        if (key.size() > 65_535)
+            throw new IllegalArgumentException("Relive keys are limited to 65535 bytes");
         return DATA_PREFIX + HexFormat.of().formatHex(key.toByteArray());
     }
 
     private static byte[] decodeKey(String key) throws IOException {
-        if (!key.startsWith(DATA_PREFIX)) throw new IOException("Relive key lacks the SIBench namespace");
+        if (!key.startsWith(DATA_PREFIX))
+            throw new IOException("Relive key lacks the SIBench namespace");
         return HexFormat.of().parseHex(key, DATA_PREFIX.length(), key.length());
     }
 
-    /** Sums of every client's counters and read counters; each timing histogram is merged across clients and described like CallTimes. */
-    @Override public Map<String, Object> statistics() {
+    /**
+     * Sums of every client's counters and read counters; each timing histogram is merged across
+     * clients and described like CallTimes.
+     */
+    @Override
+    public Map<String, Object> statistics() {
         var counts = new LinkedHashMap<String, Long>();
         var reads = new LinkedHashMap<String, Long>();
         var timings = new LinkedHashMap<String, long[]>();
@@ -206,7 +262,10 @@ public final class ReliveBackend implements IndexBackend {
             counts.merge("query_nanos", stats.queryNanos(), Long::sum);
             counts.merge("run_opens", stats.runOpens(), Long::sum);
             stats.reads().forEach((name, count) -> reads.merge(name, count, Long::sum));
-            stats.timings().forEach((name, histogram) -> timings.merge(name, histogram, ReliveBackend::sum));
+            stats.timings()
+                    .forEach(
+                            (name, histogram) ->
+                                    timings.merge(name, histogram, ReliveBackend::sum));
         }
         var totals = new LinkedHashMap<String, Object>();
         totals.put("clients", clients.size());
@@ -228,7 +287,11 @@ public final class ReliveBackend implements IndexBackend {
     }
 
     // Each successful write already forced its segment record.
-    @Override public void flush() {}
+    @Override
+    public void flush() {}
 
-    @Override public void close() { clients.forEach(ReliveClient::close); }
+    @Override
+    public void close() {
+        clients.forEach(ReliveClient::close);
+    }
 }

@@ -2,38 +2,27 @@
 """Plot key-range hit shares and windowed key reuse for each table and operation."""
 
 from collections import defaultdict
-import json
-import os
-import subprocess
 import tempfile
 
-import matplotlib
-
-matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
 from matplotlib.ticker import EngFormatter, FuncFormatter, PercentFormatter
 import numpy as np
 import pandas as pd
 
-from _common import load_analysis, load_inputs, parse_arguments, save_figure
+from _common import (HIT_COLUMNS, access_analyses, access_batches, access_table_path,
+                     expected_hits, format_percent, load_inputs, parse_arguments, save_figure, sort_rows)
 from graph.config import access_locality_config as style
-from graph.config.global_config import apply_style
+from graph.config.global_config import FRACTION_LIMITS, apply_style
 
-HIT_COLUMNS = ("get_hits", "scan_hits", "put_hits", "delete_hits")
 OPERATIONS = ("get", "scan", "write")
-
-
-def batches(path, columns, chunksize=1_000_000):
-    return pd.read_csv(path, usecols=columns, keep_default_na=False, chunksize=chunksize,
-                       dtype={column: str if column == "key" else np.int64 for column in columns})
 
 
 def key_cuts(paths, key_column):
     if key_column == "pk":
         low, high = np.iinfo(np.int64).max, np.iinfo(np.int64).min
         for path in paths:
-            for batch in batches(path, [key_column]):
+            for batch in access_batches(path, [key_column]):
                 if len(batch):
                     low = min(low, int(batch[key_column].min()))
                     high = max(high, int(batch[key_column].max()))
@@ -43,28 +32,26 @@ def key_cuts(paths, key_column):
                          for i in range(1, count)], dtype=np.int64)
 
     # Canonical hex keys can be sorted as whole lines in byte order.
-    with tempfile.TemporaryFile() as keys, subprocess.Popen(
-            ["sort", "-u", "-S", "512M", "--parallel=4"], stdin=subprocess.PIPE, stdout=keys,
-            env={**os.environ, "LC_ALL": "C"}) as sorter:
+    with tempfile.TemporaryFile() as keys, sort_rows(keys, "-u") as sorter:
         with sorter.stdin as data:
             for path in paths:
-                for batch in batches(path, [key_column]):
+                for batch in access_batches(path, [key_column]):
                     if len(batch):
                         data.write(b"\n".join(batch[key_column].unique().astype("S")) + b"\n")
         if sorter.wait():
             raise RuntimeError("Could not sort the distinct primary keys")
         keys.seek(0)
-        size = sum(block.count(b"\n") for block in iter(lambda: keys.read(1 << 20), b""))
+        size = sum(block.count(b"\n") for block in iter(lambda: keys.read(style.KEY_SORT_READ_BYTES), b""))
         count = min(style.KEY_BINS, size)
         offsets = {(i * size + count - 1) // count for i in range(1, count)}
         keys.seek(0)
         return np.array([line.rstrip(b"\n") for i, line in enumerate(keys) if i in offsets], dtype="S")
 
 
-def access_windows(path, key_column, chunksize):
+def access_windows(path, key_column):
     pending = []
     previous = -1
-    for batch in batches(path, ("window", key_column, *HIT_COLUMNS), chunksize):
+    for batch in access_batches(path, ("window", key_column, *HIT_COLUMNS)):
         windows = batch["window"].to_numpy()
         cuts = np.r_[0, np.flatnonzero(windows[1:] != windows[:-1]) + 1, len(windows)]
         for start, stop in zip(cuts[:-1], cuts[1:]):
@@ -83,7 +70,7 @@ def access_windows(path, key_column, chunksize):
         yield previous, pending[0] if len(pending) == 1 else pd.concat(pending)
 
 
-def summarize_table(path, key_column, cuts, window_count, windows_per_column, chunksize=1_000_000):
+def summarize_table(path, key_column, cuts, window_count, windows_per_column):
     display_columns = (window_count + windows_per_column - 1) // windows_per_column
     grid = np.zeros((display_columns, len(cuts) + 1, len(OPERATIONS)), dtype=np.int64)
     totals = np.zeros((window_count, len(OPERATIONS)), dtype=np.int64)
@@ -91,7 +78,7 @@ def summarize_table(path, key_column, cuts, window_count, windows_per_column, ch
     adjacent = np.zeros_like(totals)
     original_totals = np.zeros(len(HIT_COLUMNS), dtype=np.int64)
     previous_window = -2
-    for window, rows in access_windows(path, key_column, chunksize):
+    for window, rows in access_windows(path, key_column):
         if window >= window_count:
             raise ValueError(f"Window outside analysis range in {path}: {window}")
         keys = rows[key_column].to_numpy(dtype="S" if key_column == "key" else np.int64)
@@ -120,7 +107,7 @@ def summarize_table(path, key_column, cuts, window_count, windows_per_column, ch
 
 def plot_operation(output, title, integer_keys, summary, grid, totals, repeats, adjacent):
     figure = plt.figure(figsize=style.FIGURE_SIZE)
-    layout = figure.add_gridspec(2, 2, width_ratios=(1, 0.035))
+    layout = figure.add_gridspec(2, 2, width_ratios=(1, style.COLORBAR_WIDTH_RATIO))
     spatial = figure.add_subplot(layout[0, 0])
     scale = figure.add_subplot(layout[0, 1])
     temporal = figure.add_subplot(layout[1, 0], sharex=spatial)
@@ -128,14 +115,14 @@ def plot_operation(output, title, integer_keys, summary, grid, totals, repeats, 
     work = summary["workload_requests"]
     width = summary["window_requests"]
     heatmap_width = width * style.WINDOWS_PER_HEATMAP_COLUMN
-    spatial.set_title(f"{heatmap_width:,} requests per column", loc="left")
-    spatial.set_ylabel("Integer PK span" if integer_keys else "Observed PK rank")
+    spatial.set_title(style.HEATMAP_TITLE.format(requests=heatmap_width), loc="left")
+    spatial.set_ylabel(style.HEATMAP_Y_LABELS[integer_keys])
     spatial.yaxis.set_major_formatter(PercentFormatter(1))
-    spatial.set_ylim(0, 1)
+    spatial.set_ylim(FRACTION_LIMITS)
     spatial.tick_params(labelbottom=False)
-    temporal.set_ylabel("Share of hits")
+    temporal.set_ylabel(style.REUSE_Y_LABEL)
     temporal.yaxis.set_major_formatter(PercentFormatter(1))
-    temporal.set(ylim=(0, 1), xlim=(0, max(1, work)),
+    temporal.set(ylim=FRACTION_LIMITS, xlim=(0, max(1, work)),
                  xlabel=style.X_LABEL.format(window_requests=width))
     temporal.xaxis.set_major_formatter(EngFormatter())
     if totals.any():
@@ -144,39 +131,37 @@ def plot_operation(output, title, integer_keys, summary, grid, totals, repeats, 
         image = spatial.pcolormesh(x_edges, np.linspace(0, 1, grid.shape[1] + 1),
                                    np.ma.masked_equal(shares.T, 0), rasterized=True,
                                    norm=LogNorm(*style.HEATMAP_SHARE_LIMITS))
-        figure.colorbar(image, cax=scale, label="Share of window hits",
-                        format=FuncFormatter(lambda value, _: f"{value * 100:g}%"))
+        figure.colorbar(image, cax=scale, label=style.COLORBAR_LABEL,
+                        format=FuncFormatter(lambda value, position: format_percent(value * 100, position)))
         edges = np.minimum(np.arange(len(totals) + 1) * width, work)
         centers = (edges[:-1] + edges[1:]) / 2
         denominator = np.where(totals > 0, totals, np.nan)
-        curves = (repeats / denominator, adjacent / denominator)
-        curves[1][0] = np.nan
-        for values, (label, options) in zip(curves, style.REUSE_LINES.items()):
-            temporal.plot(centers, values, label=label, linewidth=0.9, marker=".", markersize=1, **options)
-        temporal.legend(loc="lower left", bbox_to_anchor=(0, 1), borderaxespad=0, ncol=2)
+        previous_share = adjacent / denominator
+        previous_share[0] = np.nan
+        temporal.plot(centers, repeats / denominator, **style.REUSE_LINE_STYLE, **style.REPEAT_LINE_STYLE)
+        temporal.plot(centers, previous_share, **style.REUSE_LINE_STYLE, **style.PREVIOUS_LINE_STYLE)
+        temporal.legend(**style.LEGEND_STYLE)
     else:
         scale.set_axis_off()
         for axis in (spatial, temporal):
-            axis.text(0.5, 0.5, "No hits", transform=axis.transAxes, **style.EMPTY_TEXT_STYLE)
+            axis.text(0.5, 0.5, style.EMPTY_TEXT, transform=axis.transAxes, **style.EMPTY_TEXT_STYLE)
     save_figure(figure, output)
-    plt.close(figure)
 
 
 def main():
-    arguments = parse_arguments(__doc__, analysis_paths=True)
+    arguments = parse_arguments(__doc__, analysis=True, plots=True)
     config = load_inputs(arguments)
     apply_style()
     groups = defaultdict(list)
     expected = {}
     actual = {}
-    for trace in config["traces"]:
-        directory, summary = load_analysis(config, trace)
+    for trace, directory, summary in access_analyses(config):
         name = trace["name"]
-        expected[name] = [summary["row_hits"][column[:-5]] for column in HIT_COLUMNS]
+        expected[name] = expected_hits(summary)
         actual[name] = np.zeros(len(HIT_COLUMNS), dtype=np.int64)
         for table in summary["tables"]:
             group = (summary["baseline_trace_sha256"], table["name"], table["key_type"])
-            path = directory / f"table-{table['id']}.csv.gz"
+            path = access_table_path(directory, table)
             groups[group].append((trace, summary, table, path))
 
     for (_, table_name, key_type), sources in groups.items():
@@ -188,8 +173,10 @@ def main():
                 path, key_column, cuts, summary["windows"], style.WINDOWS_PER_HEATMAP_COLUMN)
             actual[trace["name"]] += counts
             for index, operation in enumerate(OPERATIONS):
-                output = config["plot_directory"] / trace["name"] / f"table-{table['id']}" / f"access_{operation}"
-                title = f"{trace['label']} · {table_name} · {operation.title()}"
+                output = (config["plot_directory"] / trace["name"] / f"table-{table['id']}"
+                          / style.OUTPUT_NAME.format(operation=operation))
+                title = style.TITLE.format(trace=trace["label"], table=table_name,
+                                           operation=style.OPERATION_LABELS[operation])
                 plot_operation(output, title, key_type == "int", summary,
                                grid[:, :, index], totals[:, index], repeats[:, index], adjacent[:, index])
                 print(output, flush=True)

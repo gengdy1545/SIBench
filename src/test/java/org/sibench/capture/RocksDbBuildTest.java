@@ -28,7 +28,8 @@ public class RocksDbBuildTest {
         return output;
     }
 
-    @Before public void prepare() throws Exception {
+    @Before
+    public void prepare() throws Exception {
         root = temporary.getRoot().toPath();
         source = root.resolve("third_party/rocksdb");
         build = root.resolve("build/services/rocksdb");
@@ -37,8 +38,17 @@ public class RocksDbBuildTest {
         Files.writeString(source.resolve("upstream.cc"), "source\n");
         git(source, "init", "-q");
         git(source, "add", ".");
-        git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                "-c", "commit.gpgsign=false", "commit", "-qm", "source");
+        git(
+                source,
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "source");
         git(root, "init", "-q");
         String pin = git(source, "rev-parse", "HEAD");
         git(root, "update-index", "--add", "--cacheinfo", "160000," + pin + ",third_party/rocksdb");
@@ -48,26 +58,50 @@ public class RocksDbBuildTest {
         Path script = root.resolve("scripts/build-rocksdb.sh");
         Files.createDirectories(script.getParent());
         Files.writeString(script, "recipe\n");
-        inputs = Map.of("source_commit", pin, "native_sources",
-                Map.of("timestamps_jni.cc", Digests.sha256(bridge)), "build_script_sha256", Digests.sha256(script));
-        for (String name : List.of("rocksdbjni.jar", "libsibench_rocksdb.so", "source-files.json",
-                "compiler-version.txt", "cmake/CMakeCache.txt", "cmake/compile_commands.json"))
+        inputs =
+                Map.of(
+                        "source_commit",
+                        pin,
+                        "native_sources",
+                        Map.of("timestamps_jni.cc", Digests.sha256(bridge)),
+                        "build_script_sha256",
+                        Digests.sha256(script));
+        for (String name :
+                List.of(
+                        "rocksdbjni.jar",
+                        "libsibench_rocksdb.so",
+                        "source-files.json",
+                        "compiler-version.txt",
+                        "cmake/CMakeCache.txt",
+                        "cmake/compile_commands.json"))
             Files.writeString(build.resolve(name), "fixture " + name);
-        try (var runtime = org.rocksdb.RocksDB.class.getResourceAsStream("/librocksdbjni-linux64.so")) {
+        try (var runtime =
+                org.rocksdb.RocksDB.class.getResourceAsStream("/librocksdbjni-linux64.so")) {
             assertNotNull(runtime);
             Files.copy(runtime, build.resolve("librocksdbjni-linux64.so"));
         }
-        for (String name : List.of("rocksdbjni.jar", "libsibench_rocksdb.so", "librocksdbjni-linux64.so",
-                "source-files.json", "compiler-version.txt", "cmake/CMakeCache.txt", "cmake/compile_commands.json"))
+        for (String name :
+                List.of(
+                        "rocksdbjni.jar",
+                        "libsibench_rocksdb.so",
+                        "librocksdbjni-linux64.so",
+                        "source-files.json",
+                        "compiler-version.txt",
+                        "cmake/CMakeCache.txt",
+                        "cmake/compile_commands.json"))
             artifacts.put(name, Digests.sha256(build.resolve(name)));
     }
 
     private void receipt() throws IOException {
-        Files.writeString(build.resolve("engine-build.json"), new GsonBuilder().create().toJson(
-                Map.of("inputs", inputs, "artifacts", artifacts)));
+        Files.writeString(
+                build.resolve("engine-build.json"),
+                new GsonBuilder()
+                        .create()
+                        .toJson(Map.of("inputs", inputs, "artifacts", artifacts)));
     }
 
-    @Test public void requiresCompleteReceiptAndRejectsChangedArtifacts() throws Exception {
+    @Test
+    public void requiresCompleteReceiptAndRejectsChangedArtifacts() throws Exception {
         assertThrows(IOException.class, () -> NativeBuildCheck.verifyRocks(root, build));
         receipt();
         var original = NativeBuildCheck.verifyRocks(root, build);
@@ -84,39 +118,66 @@ public class RocksDbBuildTest {
         assertThrows(IOException.class, () -> NativeBuildCheck.verifyRocks(root, build));
     }
 
-    @Test public void bindsPinProjectSourcesAndCleanUpstream() throws Exception {
+    @Test
+    public void bindsPinProjectSourcesAndCleanUpstream() throws Exception {
         receipt();
         NativeBuildCheck.verifyRocks(root, build);
-        for (Path file : List.of(bridge, root.resolve("scripts/build-rocksdb.sh"), source.resolve("upstream.cc"))) {
+        for (Path file :
+                List.of(
+                        bridge,
+                        root.resolve("scripts/build-rocksdb.sh"),
+                        source.resolve("upstream.cc"))) {
             byte[] bytes = Files.readAllBytes(file);
             Files.writeString(file, "changed");
             assertThrows(IOException.class, () -> NativeBuildCheck.verifyRocks(root, build));
             Files.write(file, bytes);
         }
-        git(root, "update-index", "--cacheinfo", "160000," + "0".repeat(39) + "1,third_party/rocksdb");
+        git(
+                root,
+                "update-index",
+                "--cacheinfo",
+                "160000," + "0".repeat(39) + "1,third_party/rocksdb");
         assertThrows(IOException.class, () -> NativeBuildCheck.verifyRocks(root, build));
-        git(root, "update-index", "--cacheinfo", "160000," + inputs.get("source_commit") + ",third_party/rocksdb");
+        git(
+                root,
+                "update-index",
+                "--cacheinfo",
+                "160000," + inputs.get("source_commit") + ",third_party/rocksdb");
         Files.writeString(source.resolve("unexpected.h"), "untracked");
         assertThrows(IOException.class, () -> NativeBuildCheck.verifyRocks(root, build));
     }
 
-    @Test public void matchingReceiptCannotAuthorizeAnotherPackagedRuntime() throws Exception {
+    @Test
+    public void matchingReceiptCannotAuthorizeAnotherPackagedRuntime() throws Exception {
         Files.writeString(build.resolve("librocksdbjni-linux64.so"), "another build");
-        artifacts.put("librocksdbjni-linux64.so", Digests.sha256(build.resolve("librocksdbjni-linux64.so")));
+        artifacts.put(
+                "librocksdbjni-linux64.so",
+                Digests.sha256(build.resolve("librocksdbjni-linux64.so")));
         receipt();
-        var error = assertThrows(IOException.class, () -> NativeBuildCheck.verifyRocks(root, build));
+        var error =
+                assertThrows(IOException.class, () -> NativeBuildCheck.verifyRocks(root, build));
         assertTrue(error.getMessage(), error.getMessage().contains("packaged source build"));
     }
 
-    @Test public void runtimeComesFromThePackagedSourceBuild() throws Exception {
+    @Test
+    public void runtimeComesFromThePackagedSourceBuild() throws Exception {
         Path output = root.resolve("loaded-libraries.txt");
-        var process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin/java").toString(),
-                "-Djava.library.path=" + build, "-cp", System.getProperty("java.class.path"),
-                getClass().getName()).redirectErrorStream(true).redirectOutput(output.toFile()).start();
+        var process =
+                new ProcessBuilder(
+                                Path.of(System.getProperty("java.home"), "bin/java").toString(),
+                                "-Djava.library.path=" + build,
+                                "-cp",
+                                System.getProperty("java.class.path"),
+                                getClass().getName())
+                        .redirectErrorStream(true)
+                        .redirectOutput(output.toFile())
+                        .start();
         assertTrue(process.waitFor(15, java.util.concurrent.TimeUnit.SECONDS));
         String maps = Files.readString(output);
         assertEquals(maps, 0, process.exitValue());
-        assertFalse("Ambient library path bypassed the packaged runtime: " + maps, maps.contains(build.toString()));
+        assertFalse(
+                "Ambient library path bypassed the packaged runtime: " + maps,
+                maps.contains(build.toString()));
         assertTrue(maps, maps.contains("librocksdbjni"));
     }
 

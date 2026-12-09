@@ -10,8 +10,7 @@ against Relive, RocksDB-Cloud and SlateDB through one gRPC protocol.
 | YCSB | RocksDB | Official A–F workloads, restored from one initial load. |
 | HyBench / Sysbench | PostgreSQL CDC → pixels-sink → Pixels | Committed updates from one selected workload; HyBench AP/IQ and Sysbench client SELECTs disabled. Exports Pixels primary-index calls. |
 
-Upstream clients own workload behavior. SIBench configures and observes them during generation;
-replay consumes the Trace. See [workload selection and client patches](docs/generate.md).
+See [workload selection and client patches](docs/generate.md).
 
 ## Build
 
@@ -26,7 +25,7 @@ java -jar build/sibench/sibench.jar --help
 
 Select entries in [config/sibench.yaml](config/sibench.yaml), configure fresh outputs, and enable
 `trace.generate`. No Trace artifacts are bundled. Public profiles use full-scale inputs; see
-[profile sizes and request targets](docs/generate.md#configure-and-run). Use a separate smaller
+[profile sizes and request targets](docs/generate.md#scale). Use a separate smaller
 configuration for short runs.
 
 ```bash
@@ -35,7 +34,7 @@ java -jar build/sibench/sibench.jar generate config/sibench.yaml
 ```
 
 See [Generate a Trace](docs/generate.md) for native capture and input transfer, or [Pixels
-experiments](docs/pixels-experiment.md) for CDC preparation and replay.
+experiments](docs/pixels-experiment.md) to prepare CDC inputs and run Pixels on them.
 
 ## Replay
 
@@ -56,7 +55,7 @@ guide](docs/index-service.md) defines storage, ACK semantics and fair comparison
 After building the prerequisites:
 
 ```bash
-mvn test
+mvn spotless:check test
 python3 -m unittest discover -s src/test/python -p 'test_*.py'
 ```
 

@@ -17,7 +17,7 @@ native:
   source_budget:
     margin_percent: 10 # Supply reserve; only exported operations establish that the target was reached.
     # Exported index operations per 1000 committed business changes. Recalibrate for the intended
-    # scale and deployment as in docs/validation.md#source-change-budget.
+    # scale and deployment as in docs/validation.md#calibrate-the-source-change-budget.
     operations_per_1000_changes:
       tp: 1353
       # Add XP only after calibration from an independent XP run.

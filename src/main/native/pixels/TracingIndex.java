@@ -20,9 +20,20 @@ final class TracingIndex implements SinglePointIndex {
         this.channel = channel;
     }
 
-    @Override public long getTableId() { return delegate.getTableId(); }
-    @Override public long getIndexId() { return delegate.getIndexId(); }
-    @Override public boolean isUnique() { return delegate.isUnique(); }
+    @Override
+    public long getTableId() {
+        return delegate.getTableId();
+    }
+
+    @Override
+    public long getIndexId() {
+        return delegate.getIndexId();
+    }
+
+    @Override
+    public boolean isUnique() {
+        return delegate.isUnique();
+    }
 
     @Override
     public long getUniqueRowId(IndexProto.IndexKey key) throws SinglePointIndexException {
@@ -32,28 +43,38 @@ final class TracingIndex implements SinglePointIndex {
     }
 
     @Override
-    public boolean putPrimaryEntries(List<IndexProto.PrimaryIndexEntry> entries) throws SinglePointIndexException {
+    public boolean putPrimaryEntries(List<IndexProto.PrimaryIndexEntry> entries)
+            throws SinglePointIndexException {
         boolean success = delegate.putPrimaryEntries(entries);
         if (!success) return false;
-        for (var entry : entries) record(IndexTraceChannel.PUT, entry.getIndexKey(), entry.getRowId(), entry);
+        for (var entry : entries)
+            record(IndexTraceChannel.PUT, entry.getIndexKey(), entry.getRowId(), entry);
         return true;
     }
 
     @Override
-    public List<Long> updatePrimaryEntries(List<IndexProto.PrimaryIndexEntry> entries) throws SinglePointIndexException {
+    public List<Long> updatePrimaryEntries(List<IndexProto.PrimaryIndexEntry> entries)
+            throws SinglePointIndexException {
         List<Long> previous = delegate.updatePrimaryEntries(entries);
         if (previous.size() != entries.size()) unsupported("updatePrimaryEntries with absent keys");
         for (int i = 0; i < entries.size(); i++)
-            record(IndexTraceChannel.UPDATE, entries.get(i).getIndexKey(), entries.get(i).getRowId(), entries.get(i));
+            record(
+                    IndexTraceChannel.UPDATE,
+                    entries.get(i).getIndexKey(),
+                    entries.get(i).getRowId(),
+                    entries.get(i));
         return previous;
     }
 
     @Override
-    public List<Long> deleteEntries(List<IndexProto.IndexKey> keys) throws SinglePointIndexException {
+    public List<Long> deleteEntries(List<IndexProto.IndexKey> keys)
+            throws SinglePointIndexException {
         List<Long> deleted = delegate.deleteEntries(keys);
-        // Retina deletes only keys it has just resolved; a size mismatch would lose the key/row pairing.
+        // Retina deletes only keys it has just resolved; a size mismatch would lose the key/row
+        // pairing.
         if (deleted.size() != keys.size()) unsupported("deleteEntries with absent keys");
-        for (int i = 0; i < keys.size(); i++) record(IndexTraceChannel.DELETE, keys.get(i), deleted.get(i), null);
+        for (int i = 0; i < keys.size(); i++)
+            record(IndexTraceChannel.DELETE, keys.get(i), deleted.get(i), null);
         return deleted;
     }
 
@@ -70,25 +91,29 @@ final class TracingIndex implements SinglePointIndex {
     }
 
     @Override
-    public boolean putSecondaryEntries(List<IndexProto.SecondaryIndexEntry> entries) throws SinglePointIndexException {
+    public boolean putSecondaryEntries(List<IndexProto.SecondaryIndexEntry> entries)
+            throws SinglePointIndexException {
         unsupported("putSecondaryEntries");
         return delegate.putSecondaryEntries(entries);
     }
 
     @Override
-    public long updatePrimaryEntry(IndexProto.IndexKey key, long rowId) throws SinglePointIndexException {
+    public long updatePrimaryEntry(IndexProto.IndexKey key, long rowId)
+            throws SinglePointIndexException {
         unsupported("updatePrimaryEntry");
         return delegate.updatePrimaryEntry(key, rowId);
     }
 
     @Override
-    public List<Long> updateSecondaryEntry(IndexProto.IndexKey key, long rowId) throws SinglePointIndexException {
+    public List<Long> updateSecondaryEntry(IndexProto.IndexKey key, long rowId)
+            throws SinglePointIndexException {
         unsupported("updateSecondaryEntry");
         return delegate.updateSecondaryEntry(key, rowId);
     }
 
     @Override
-    public List<Long> updateSecondaryEntries(List<IndexProto.SecondaryIndexEntry> entries) throws SinglePointIndexException {
+    public List<Long> updateSecondaryEntries(List<IndexProto.SecondaryIndexEntry> entries)
+            throws SinglePointIndexException {
         unsupported("updateSecondaryEntries");
         return delegate.updateSecondaryEntries(entries);
     }
@@ -106,24 +131,38 @@ final class TracingIndex implements SinglePointIndex {
     }
 
     @Override
-    public List<Long> purgeEntries(List<IndexProto.IndexKey> keys) throws SinglePointIndexException {
+    public List<Long> purgeEntries(List<IndexProto.IndexKey> keys)
+            throws SinglePointIndexException {
         unsupported("purgeEntries");
         return delegate.purgeEntries(keys);
     }
 
     @Override
     @Deprecated
-    public void close() throws IOException { delegate.close(); }
+    public void close() throws IOException {
+        delegate.close();
+    }
 
     @Override
-    public boolean closeAndRemove() throws SinglePointIndexException { return delegate.closeAndRemove(); }
+    public boolean closeAndRemove() throws SinglePointIndexException {
+        return delegate.closeAndRemove();
+    }
 
-    private void record(int kind, IndexProto.IndexKey key, long rowId, IndexProto.PrimaryIndexEntry entry)
+    private void record(
+            int kind, IndexProto.IndexKey key, long rowId, IndexProto.PrimaryIndexEntry entry)
             throws SinglePointIndexException {
         var location = entry == null ? null : entry.getRowLocation();
-        append(IndexTraceChannel.fact(kind, key.getTableId(), key.getIndexId(), key.getTimestamp(), key.getKey().toByteArray(),
-                rowId, location == null ? 0 : location.getFileId(), location == null ? 0 : location.getRgId(),
-                location == null ? 0 : location.getRgRowOffset()));
+        append(
+                IndexTraceChannel.fact(
+                        kind,
+                        key.getTableId(),
+                        key.getIndexId(),
+                        key.getTimestamp(),
+                        key.getKey().toByteArray(),
+                        rowId,
+                        location == null ? 0 : location.getFileId(),
+                        location == null ? 0 : location.getRgId(),
+                        location == null ? 0 : location.getRgRowOffset()));
     }
 
     private void unsupported(String method) throws SinglePointIndexException {

@@ -4,8 +4,8 @@ import java.io.IOException;
 import java.util.List;
 
 /**
- * The ordered byte store under {@link VersionedIndexBackend}. It only
- * stores bytes; the index layout, versions and visibility are {@link VersionedIndexBackend}'s.
+ * The ordered byte store under {@link VersionedIndexBackend}. It only stores bytes; the index
+ * layout, versions and visibility are {@link VersionedIndexBackend}'s.
  */
 interface OrderedStore extends AutoCloseable {
     /** Engine and version, recorded in deployment metadata. */
@@ -17,7 +17,10 @@ interface OrderedStore extends AutoCloseable {
     /** Write acknowledgment and internal persistence levels. */
     String durability();
 
-    /** Whether every write, single or batched, is also recorded in the engine's WAL; fixed when the store opens. */
+    /**
+     * Whether every write, single or batched, is also recorded in the engine's WAL; fixed when the
+     * store opens.
+     */
     boolean wal();
 
     /** Durability reached by a successful write, separate from query visibility. */
@@ -27,7 +30,10 @@ interface OrderedStore extends AutoCloseable {
 
     void put(byte[] key, byte[] value) throws IOException;
 
-    /** One native batch of ordinary writes; keys and values pair up, with the same WAL setting as individual writes. */
+    /**
+     * One native batch of ordinary writes; keys and values pair up, with the same WAL setting as
+     * individual writes.
+     */
     void putAll(List<byte[]> keys, List<byte[]> values) throws IOException;
 
     /** The value of the exact key, or null. */
@@ -48,7 +54,10 @@ interface OrderedStore extends AutoCloseable {
      */
     java.util.Map<String, long[]> objectRequests() throws IOException;
 
-    /** Scope and unavailable quantities for the object-request counters; no network work is performed. */
+    /**
+     * Scope and unavailable quantities for the object-request counters; no network work is
+     * performed.
+     */
     default java.util.Map<String, Object> objectRequestMeasurement() {
         return java.util.Map.of("scope", "N/A");
     }
@@ -60,12 +69,14 @@ interface OrderedStore extends AutoCloseable {
             if (line.isEmpty()) continue;
             String[] fields = line.split(" ");
             if (fields.length != 37)
-                throw new IOException("Unexpected request statistics format; rebuild the cloud JNI library for this jar");
+                throw new IOException(
+                        "Unexpected request statistics format; rebuild the cloud JNI library for this jar");
             long[] counts = new long[36];
             try {
                 for (int i = 0; i < counts.length; i++) {
                     counts[i] = Long.parseLong(fields[i + 1]);
-                    if (counts[i] < 0) throw new NumberFormatException("Negative request statistic");
+                    if (counts[i] < 0)
+                        throw new NumberFormatException("Negative request statistic");
                 }
             } catch (NumberFormatException invalid) {
                 throw new IOException("Invalid cloud request statistic", invalid);

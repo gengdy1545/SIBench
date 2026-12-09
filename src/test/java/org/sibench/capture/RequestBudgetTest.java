@@ -1,6 +1,7 @@
 package org.sibench.capture;
 
 import static org.junit.Assert.*;
+
 import java.io.IOException;
 import java.nio.file.Files;
 import java.time.Duration;
@@ -11,13 +12,16 @@ import org.junit.rules.TemporaryFolder;
 public class RequestBudgetTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
-    @Test public void drainedOvershootIsReportedAndTheRunMustReachItsTarget() throws Exception {
+    @Test
+    public void drainedOvershootIsReportedAndTheRunMustReachItsTarget() throws Exception {
         var budget = new RequestBudget(10, Duration.ofSeconds(10));
         budget.begin(null);
         budget.record(7);
         assertFalse(budget.reached());
         assertThrows(IOException.class, budget::end);
-        budget.record(1); budget.record(1); budget.record(2);
+        budget.record(1);
+        budget.record(1);
+        budget.record(2);
         assertTrue(budget.reached());
         budget.end();
         var result = budget.finish();
@@ -27,7 +31,8 @@ public class RequestBudgetTest {
         assertThrows(IOException.class, () -> budget.record(1));
     }
 
-    @Test public void rejectsNoProgressIncompleteSupplyAndRestarts() throws Exception {
+    @Test
+    public void rejectsNoProgressIncompleteSupplyAndRestarts() throws Exception {
         var budget = new RequestBudget(10, Duration.ofSeconds(10));
         assertThrows(IOException.class, budget::finish);
         assertThrows(IOException.class, () -> budget.record(1));
@@ -37,7 +42,8 @@ public class RequestBudgetTest {
         assertThrows(IOException.class, () -> budget.begin(null));
     }
 
-    @Test public void nativeSizedModeStillCountsWithoutStopping() throws Exception {
+    @Test
+    public void nativeSizedModeStillCountsWithoutStopping() throws Exception {
         var budget = new RequestBudget(0, Duration.ofSeconds(10));
         budget.begin(null);
         budget.record(1);
@@ -48,7 +54,8 @@ public class RequestBudgetTest {
         assertEquals(0L, budget.finish().get("overshoot_requests"));
     }
 
-    @Test public void reachingTheTargetCreatesTheStopFileOnceAndRefusesAStaleOne() throws Exception {
+    @Test
+    public void reachingTheTargetCreatesTheStopFileOnceAndRefusesAStaleOne() throws Exception {
         var stop = temporary.getRoot().toPath().resolve("budget.stop");
         var budget = new RequestBudget(3, Duration.ofSeconds(10));
         budget.begin(stop);
@@ -59,10 +66,15 @@ public class RequestBudgetTest {
         budget.record(1);
         budget.end();
         Files.writeString(temporary.getRoot().toPath().resolve("stale.stop"), "x");
-        assertThrows(IOException.class, () -> new RequestBudget(3, Duration.ofSeconds(10)).begin(temporary.getRoot().toPath().resolve("stale.stop")));
+        assertThrows(
+                IOException.class,
+                () ->
+                        new RequestBudget(3, Duration.ofSeconds(10))
+                                .begin(temporary.getRoot().toPath().resolve("stale.stop")));
     }
 
-    @Test public void countsCompleteGroupsAndRejectsInvalidCounts() throws Exception {
+    @Test
+    public void countsCompleteGroupsAndRejectsInvalidCounts() throws Exception {
         var budget = new RequestBudget(4, Duration.ofSeconds(10));
         budget.begin(null);
         assertThrows(IllegalArgumentException.class, () -> budget.record(0));

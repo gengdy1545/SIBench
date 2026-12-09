@@ -1,81 +1,75 @@
 # Validation
 
-Run local tests after [building the prerequisites](build.md). Keep deployment checks separate from
-generation and performance runs: unit tests do not establish full-input capacity, remote durability,
-recovery or equivalent resource costs.
+Tests check contracts locally; opt-in checks exercise real engines, services and storage. None of
+them establishes full-input capacity, remote durability, recovery or equal resource costs: those
+need explicit acceptance runs on the real deployment.
 
-## Local suites
+## Run the default suites
+
+After [building the prerequisites](build.md):
 
 ```bash
-mvn test
+mvn spotless:check test
 python3 -m unittest discover -s src/test/python -p 'test_*.py'
 ```
 
-Use JDK 17 and local socket access. During editing, select affected classes with
-`mvn -Dtest=CLASS test`; run the root suite after the related changes are complete.
-`-Dsibench.build.directory=ABSOLUTE_PATH` isolates Maven outputs; custom engine locations also need
-the properties in [Build](build.md). After deleting or renaming tests, use a fresh output directory
-or `mvn clean test` on the output directory owned by this check. Otherwise Maven can run obsolete
-compiled classes and leave reports for tests that no longer exist.
+`spotless:check` verifies the Java layout (google-java-format, AOSP style); `mvn spotless:apply`
+fixes it. Use JDK 17 and local socket access. While editing, run the affected classes with
+`mvn -Dtest=CLASS test`; run the full suite when the change is complete.
+`-Dsibench.build.directory=ABSOLUTE_PATH` isolates Maven outputs; custom engine locations need the
+properties listed in [Build](build.md). After deleting or renaming tests, use a fresh output
+directory or `mvn clean test`, or Maven may run stale compiled tests.
 
-JUnit `*Check` and `*IT` classes are opt-in through `mvn -Dtest=CLASS test` with their required
-build/storage properties. Diagnostic classes with a `main` entry point use the explicit Java
-commands below. Native component checks live in [src/test/native/](../src/test/native/).
+Plots have no test suite: run the affected scripts on bounded input and inspect the figures
+([Plotting](../graph/README.md#validate-a-plot-change)).
 
-Python tests cover build and installation workflows. Validate [plotting](../graph/README.md#style-and-validation)
-by running the scripts and inspecting their outputs; it has no separate test suite.
+## How tests are organized
 
-Tests follow the contract owner: configuration parsing under `config`, Trace encoding and
-transaction visibility under `capture`, key encoding under `trace`, scheduling under `replay`,
-service and backend behavior under `adapters`, and report semantics under `analysis` in
-[src/test/java/org/sibench/](../src/test/java/org/sibench/). Shared setup lives in fixture/support
-classes, including `BenchmarkFixtures`, `InputFixtures`, `VersionedOperations` and `IndexTestSupport`.
-Keep expected results independent of the production behavior being checked; a fixture builder is
-not a correctness oracle.
+A test lives in the package of the contract it checks, under
+[src/test/java/org/sibench/](../src/test/java/org/sibench/): configuration parsing in `config`, the
+Trace format and transaction visibility in `trace`, capture workflows in `capture` and the
+PostgreSQL fact projection in `capture.postgres`, scheduling and the replay client in `replay`,
+service and backend behavior in `adapters`, and analysis reports in `analysis`. Shared setup lives
+in support classes such as `BenchmarkFixtures`, `InputFixtures`, `VersionedOperations`,
+`IndexTestSupport` and `CdcCaptureFixture`.
 
-## Trace diagnostics
+## Opt-in checks
 
-An explicit workload-only diagnostic, after `mvn package`:
+`*Check` classes do not run in `mvn test`. Run a JUnit check with
+`mvn -Dtest=CLASS test` and the properties it needs. PostgreSQL checks use the instrumented runtime
+that Maven passes as `sibench.postgres.runtime` (set `-Dpostgres.build.directory` for a custom
+location). Capture checks create their working directories under `results/capture/`, which must
+exist. Diagnostics with a `main` method run on the test classpath:
 
-```bash
-java -cp build/sibench/test-classes:build/sibench/sibench.jar \
-  org.sibench.analysis.TraceProfileCheck TRACE_DIRECTORY FRESH_REPORT.json
+```sh
+mvn -DskipTests package dependency:build-classpath -Dmdep.outputFile=build/sibench/test-classpath.txt
+CHECK_CP="build/sibench/test-classes:build/sibench/sibench.jar:$(cat build/sibench/test-classpath.txt)"
 ```
 
-It decodes the whole workload with the canonical decoder and checksum checks, reports source, write
-and read timestamp ranges and private-context counts, and aggregates full encoded keys into 4,096
-hash bins. Bin collisions make this unusable as exact key hotness, unique-key counts or cache hit
-rates, and Scan bins describe start keys, not returned rows or I/O. It sends no service requests and
-does not replace preflight, baseline validation or source completeness evidence. Give it an explicit
-heap, time and storage budget.
-
-To calibrate the sender independently of an index backend, `DriverCapacityCheck` records complete
-responses for a transaction-complete prefix of an existing Trace, then serves that immutable fixture
-over the normal gRPC path. It loads the full baseline during recording; bound setup memory, disk and
-time as well as each replay. Run the server and client in separate processes:
-
-```bash
-java -Dsibench.driver.config=config/sibench.yaml -cp build/sibench/test-classes:build/sibench/sibench.jar \
-  org.sibench.adapters.DriverCapacityCheck record TRACE_DIRECTORY FRESH_FIXTURE 100000
-java -cp build/sibench/test-classes:build/sibench/sibench.jar \
-  org.sibench.adapters.DriverCapacityCheck serve FRESH_FIXTURE 50552
-java -Dsibench.driver.config=config/sibench.yaml -cp build/sibench/test-classes:build/sibench/sibench.jar \
-  org.sibench.adapters.DriverCapacityCheck run FRESH_FIXTURE 127.0.0.1:50552 64 FRESH_REPORT.json
-```
-
-The record limit counts semantic records including transaction boundaries and is rounded up to the
-next complete transaction. The optional runtime configuration supplies in-flight, batch and timeout
-settings; the fixture binds those settings while permitting different client counts. Reports count
-actual RPCs, including repeated identical requests, separately from primitive operations. The fixture
-checks whole WriteBatch requests and loads and hashes response files before serving; request handling
-does no fixture file I/O. This finite calibration still includes fixture service, transport, decoding,
-scheduling and response-count checks. It is neither sustained backend throughput nor a universal
-sender ceiling; value/order acceptance remains separate.
+| Check | Covers | Needs |
+| --- | --- | --- |
+| `PostgresCaptureCheck` | Fact delivery while sources run, back pressure and retained aborted actions | PostgreSQL runtime |
+| `PostgresHistoryCheck`, `PostgresVersionsCheck` | Loaded RowID keys after vacuum; commit-version lookups without a workload-long transaction ID | PostgreSQL runtime |
+| `PostgresAccessesCheck`, `PostgresProjectionCheck` | Index accesses against hand-checked rows; rollback, statement snapshots, bitmap groups and spill reclamation | PostgreSQL runtime |
+| `PostgresGenerationCheck` | Small end-to-end Sysbench and HyBench generation with independent replay | PostgreSQL runtime, `sibench.sysbench.build`, `sibench.hybench.build` |
+| `HybenchSamplingCheck` | The patched sampler draws only available IDs | `sibench.hybench.build` |
+| `RocksDbHistoryCheck`, `RocksYcsbCheck` | Timestamped RocksDB rows, RowIDs and the YCSB binding | `sibench.rocksdb.library` |
+| `RocksGenerationCheck` | Upstream YCSB generation with independent replay | `sibench.rocksdb.build`, `sibench.ycsb.build` |
+| `InputStoreCheck` | Round trip of a published input | `sibench.storage.config` (a runtime with the connection), a fresh `sibench.storage.uri` and its credential variables |
+| `CdcPreparationCheck` | Real PostgreSQL and sink capture: complete row changes, independently observed commits, terminated captures | `sibench.pixels.build` (HyBench cases also `sibench.hybench.build`) |
+| `SysbenchCdcCheck`, `SysbenchRecoveryCheck` | Sysbench CDC identities and zero-row UPDATEs; exact baseline recovery after an interrupted export | `sibench.pixels.build`, `sibench.sysbench.build` |
+| `PixelsSourceCheck` | The source key guard makes no calls for unchanged keys | PostgreSQL runtime |
+| `HybenchPixelsTypesCheck`, `PixelsLoadLeaseCheck`, `PixelsPreparationCheck`, `PixelsExperimentCheck` | [Pixels](#pixels) types, LOAD, preparation and experiments | See [Pixels](#pixels) |
+| `IndexServiceCheck`, `ServiceValueCheck` | [Service values](#service-values) on a configured endpoint | A running service |
+| `SlateDbStoreCheck` | Same-instance ACK, ranges, snapshots, flush and reopen on S3 | `sibench.slatedb.storage` (a runtime with `object_storage.aws`), a fresh `sibench.slatedb.uri`, `sibench.slatedb.library` |
+| `ReliveBackendCheck` | [Relive](#relive) history, binding, batches and the value oracle | CFS directory, DynamoDB |
+| `NfsBackendCheck` | [NFS deployment](#nfs-deployment) recovery and locking | An NFS or EFS mount |
+| `TraceProfileCheck`, `DriverCapacityCheck`, `BaselineCapacityCheck`, `DispatcherCapacityCheck`, `StreamingLatencyCheck`, `ReplayMatrixValidation`, `ProtoTraceBenchmark` | [Diagnostics](#diagnostics); not acceptance | A Trace, an endpoint or neither, per check |
 
 ## Service values
 
-All deployed backends share the [data protocol](../proto/index_service.proto), Trace requests and
-timestamp semantics. The run's service is the gRPC target in the runtime CONFIG:
+Every backend shares the [data protocol](../proto/index_service.proto) and Trace semantics, so one
+set of checks covers them. The service under test is the runtime's `target.service`:
 
 ```yaml
 target:
@@ -86,53 +80,36 @@ target:
     value: row_id
 ```
 
-`target.service` holds only `endpoint` and `value`. `endpoint` is a gRPC target, not a backend HTTP
-URL. Engine, storage and WAL settings stay in the server configuration. Keep each run's effective
-CONFIG and service description, and keep variants outside `config/`.
-
-These explicit checks sit outside normal generation and performance replay. Build the application
-and tests ([prerequisites](build.md)), then:
+`endpoint` is a gRPC target, not a backend URL; engine, storage and WAL settings stay in the server
+configuration. With a fresh service state and report path for each command:
 
 ```sh
-mvn dependency:build-classpath -Dmdep.outputFile=build/sibench/test-classpath.txt
-CHECK_CP="build/sibench/test-classes:build/sibench/sibench.jar:$(cat build/sibench/test-classpath.txt)"
 java -cp "$CHECK_CP" org.sibench.adapters.IndexServiceCheck CONFIG REPORT
 java -cp "$CHECK_CP" org.sibench.adapters.ServiceValueCheck CONFIG BENCHMARK FRESH_REFERENCE REPORT
 ```
 
-Use a fresh service state and report path for each command. Neither command resumes or overwrites.
-
 | Check | What it verifies |
 | --- | --- |
-| `IndexServiceCheck` | Hand-derived cases on one configured instance with several callers: historical values, out-of-order versions, delete/reinsert, empty keys and values, ordered and reversed scans, private overlays. Cross-instance visibility, compaction, recovery and maintenance APIs are separate deployment checks. The fixed cases have a 300-second RPC budget. |
-| `ServiceValueCheck` | Ordinary Trace replay (same reader, projection, `ts`/`read_ts`, ACK scheduling, value mode and binding; baseline/workload WriteBatch boundaries preserved) against the configured endpoint, with acknowledged writes mirrored into a fresh versioned RocksDB reference. Get compares exact values (absence differs from empty); Scan compares the count and an ordered, length-framed SHA-256 digest, keeping duplicates and empty values. Missing, extra, reordered or wrong values fail validation. A failure stops validation without retry. |
+| `IndexServiceCheck` | Hand-derived cases on one instance with several callers: historical values, out-of-order versions, delete and reinsert, empty keys and values, ordered and reversed scans, private writes. Each call to the service has `replay.request_timeout_seconds`. |
+| `ServiceValueCheck` | Ordinary replay of a Trace (same reader, schedule, timestamps, value encoding and batch boundaries) with every acknowledged write mirrored into a fresh versioned RocksDB reference. Get compares exact values, absent and empty kept distinct; Scan compares the count and an ordered, length-framed SHA-256 of the values, duplicates and empty values included. Missing, extra, reordered or wrong values fail at once, without retry. |
 
-Setup issues one empty-range Scan to bind the index and read the service description; it is outside
-the Trace operation counts. The validation bridge allocates `replay.client_count` read workers and
-write workers so independent clients can reach the configured backend concurrently; the backend
-retains its own execution limits. `ServiceValueCheck` writes the ordinary replay report with its
-baseline and index sidecars, plus `REPORT.values.json` (effective configuration, endpoint, binding,
-check counts, timing, failures). Acceptance needs both reports to pass with the expected input
-coverage; a failure can leave a completed baseline report without claiming the workload finished.
-Process termination can still prevent report publication.
+`ServiceValueCheck` writes the ordinary replay report and its sidecars plus `REPORT.values.json`
+(configuration, endpoint, binding, check counts, timing, failures); acceptance needs both reports to
+pass with the expected coverage. Setup sends one empty-range Scan to bind the index, outside the
+Trace counts. The check runs `replay.client_count` read and write workers against the service.
+Budget memory, disk and time for the reference and both services, including RocksDB's native library
+extraction into `java.io.tmpdir`; its `call_timing` describes validation cost, not backend speed.
+The reference shares request helpers with the client, which is why the hand-derived
+`IndexServiceCheck` remains necessary. `ServiceAcceptanceTest` and `ServiceValueCheckTest` cover the
+checks themselves with wrong, missing, reordered and partial results.
 
-Choose reference, temporary and report paths by the deployment's resource budget, and account
-separately for the RocksDB JNI extraction into `java.io.tmpdir`, reference memory and disk, both
-services, setup and shutdown. `call_timing` groups Put/Delete/WriteBatch as `write` and records
-Get/Scan calls for the actual and reference implementations; concurrent durations overlap and the
-actual Scan includes downstream delivery. These are validation costs, not backend throughput or
-client ACK latency. The reference shares request and private-write helpers with the client, so the
-hand-derived cases remain necessary, and a small run does not establish full-Trace capacity.
-
-`ServiceAcceptanceTest` runs both commands against configured gRPC services, including wrong and
-missing values; `ServiceValueCheckTest` keeps missing-value, wrong-version, tombstone, ordering,
-framing, partial-write and incomplete-stream counterexamples.
+Cross-instance visibility, compaction, recovery and maintenance need their own deployment checks.
 
 ## Relive
 
-`ReliveBackendCheck` covers history, deletion, reinsertion, binding, private writes, reopening,
-client rotation, split batches and failed parts, including the common gRPC value oracle. It requires
-a writable CFS directory, DynamoDB and the credential environment named by the client configuration:
+`ReliveBackendCheck` covers history, deletion and reinsertion, binding, private writes, reopening,
+client rotation, split batches and failed parts, and runs the gRPC value oracle. It needs a writable
+CFS directory, DynamoDB, and `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in the environment:
 
 ```bash
 mvn -Dtest=ReliveBackendCheck -Dsibench.relive.cfs=/mnt/cfs/DIR \
@@ -141,26 +118,25 @@ mvn -Dtest=ReliveBackendCheck -Dsibench.relive.cfs=/mnt/cfs/DIR \
 
 ## NFS deployment
 
-RocksDB-Cloud accepts EFS/NFS through its native filesystem path. The pinned cloud filesystem's
-locks are no-ops; deployments must exclude overlapping writers. The check below reports that
-limitation even if recovery passes. Run it on the actual mount: local NFS results do not certify
-EFS, cross-host visibility or fencing.
+RocksDB-Cloud's [file locks do nothing](index-service.md#backends). Run this check on the actual
+mount; a local NFS result says nothing about EFS, cross-host visibility or fencing.
 
-The explicit [NFS PoC orchestrator](../src/test/native/nfs_backend_poc.py) runs
-[`NfsBackendCheck`](../src/test/java/org/sibench/adapters/NfsBackendCheck.java) against
-RocksDB-Cloud. It seeds 1,024 versioned keys, flushes SSTs, performs 32 batches of updates/deletes
-and two single-key reinserts/updates with durable ACKs, kills the writer with `SIGKILL`, and checks
-exact Get and ordered Scan values after recovery and clean reopen. Directory-lock exclusion is
-checked separately afterwards, because a second opener can change database metadata. Rejection
-requires a failed locking syscall on the NFS `LOCK` file, not just an arbitrary open error. Failed
-exclusion remains a reported limitation even if recovery passed; the orchestrator exits 2 for this
-limited result, 1 for failure, and 0 only if every check passes. It records syscall traces and
-per-process resources. It uses the production Java backend and JNI directly, without gRPC or Trace
-replay. This checks process recovery on one host, not host loss, storage-server failure, cross-host
-visibility, fencing, sustained performance or full-input acceptance.
+The [orchestrator](../src/test/native/nfs_backend_poc.py) runs
+[`NfsBackendCheck`](../src/test/java/org/sibench/adapters/NfsBackendCheck.java) through the
+production Java backend and JNI, without gRPC or Trace replay. It seeds 1,024 versioned keys,
+flushes SSTs, applies 32 batches of updates and deletes and two single-key changes with durable
+ACKs, kills the writer with `SIGKILL`, and checks exact Get and ordered Scan values after recovery
+and after a clean reopen. It then tests directory locking separately, because a second opener can
+change metadata; exclusion counts only when a locking syscall on the NFS `LOCK` file fails. It exits
+0 if every check passes, 2 if recovery passed but exclusion failed, and 1 on failure, and records
+syscall traces and per-process resources. It covers one host's process recovery, not host loss,
+storage failure, cross-host visibility, fencing or performance.
 
-Prepare a fresh `RUN_DIRECTORY` containing a credential-free `runtime.yaml`, Maven's dependency
-`classpath.txt`, and `run.json` with these fields:
+Prepare a fresh `RUN_DIRECTORY` with a `runtime.yaml` whose `object_storage.aws` names the
+credential variables, Maven's `classpath.txt` (`dependency:build-classpath
+-Dmdep.outputFile=ABSOLUTE_RUN_DIRECTORY/classpath.txt` with the same build settings), an empty
+`rocksdb_cloud` subdirectory and this `run.json`, where `java_build` is the output directory of
+`mvn test-compile -Dsibench.build.directory=...`:
 
 ```json
 {
@@ -177,120 +153,143 @@ Prepare a fresh `RUN_DIRECTORY` containing a credential-free `runtime.yaml`, Mav
 }
 ```
 
-Replace each empty `engine_options` mapping with the complete `engine` mapping from the selected
-backend YAML. These per-run values are retained in generated service configurations; the
-orchestrator supplies no implicit engine defaults.
-
-Build the Java test classes with root Maven and generate `classpath.txt` with
-`dependency:build-classpath -Dmdep.outputFile=ABSOLUTE_RUN_DIRECTORY/classpath.txt` using the same
-build/dependency settings. Create an empty `rocksdb_cloud` subdirectory in the run directory. With
-JDK 17, `strace`, GNU `time`, `taskset`, and the runtime's credential environment:
+Fill `engine_options.rocksdb_cloud` with the complete `engine` mapping of the backend template; the
+orchestrator adds no defaults. Then, with JDK 17, `strace`, GNU `time`, `taskset` and the credential
+environment:
 
 ```sh
 python3 src/test/native/nfs_backend_poc.py RUN_DIRECTORY --java /path/to/jdk17/bin/java
 ```
 
-The NFS root and object prefixes must be fresh and dedicated to the check. Results and database
-state remain for inspection; the script never deletes them. Latencies include instrumentation and
-are diagnostic observations, not comparison throughput or latency claims.
+The NFS root and object prefixes must be fresh and used only by this check. The script never
+deletes its results or database state. Its latencies include instrumentation and are not comparable
+measurements.
 
 ## Pixels
 
-The bounded type check loads eight rows with SF1000 identifier values into real PostgreSQL; only
-`transfer.id` exceeds `Integer.MAX_VALUE`. It verifies JDBC types, sequence values and CDC
-before/after images, then compares local Pixels columnar files and 4-byte/8-byte primary keys
-against PostgreSQL observations. It needs a matching Pixels build, but no COS credentials or target
-deployment. It does not establish deployed LOAD/Retina or scale acceptance.
+The type check loads eight rows with SF1000 identifier values into real PostgreSQL, where only
+`transfer.id` exceeds `Integer.MAX_VALUE`. It checks JDBC types, sequence values and CDC before and
+after images, then compares local Pixels columnar files and 4-byte and 8-byte primary keys with
+PostgreSQL. It needs a matching Pixels build but no COS or deployment:
 
 ```bash
-mvn -Dsibench.pixels.build=build/services/pixels \
-  -Dtest=PixelsInputsTest,HybenchPixelsTypesCheck test
+mvn -Dsibench.pixels.build=build/services/pixels -Dtest=PixelsInputsTest,HybenchPixelsTypesCheck test
 ```
 
-After both Pixels build phases and the root Maven prerequisites, run the local LOAD checks
-explicitly:
+The LOAD checks need both Pixels build phases. One holds a four-row FIFO input open for 340 seconds,
+past the coordinator's 300-second lease, and requires a successful commit; the other requires LOAD
+to fail when visibility publication fails. Neither needs COS or Trino:
 
 ```bash
-mkdir -p results/capture
 mvn -Dsibench.pixels.build=build/services/pixels -Dtest=PixelsLoadLeaseCheck test
 ```
 
-The lease check holds a four-row FIFO input open for 340 seconds, beyond the coordinator's
-300-second lease, and requires a successful commit; a second case rejects failed visibility
-publication. Neither requires COS or Trino. Delete/reinsert RowID and Locator results of applied CDC
-are checked by `PixelsExperimentCheck`, using local files or COS.
+`PixelsExperimentCheck` prepares eight-row CSV, CDC and columnar inputs and checks full, prefix,
+static and Trace-export runs, delete and reinsert RowIDs and Locators, and a one-request target that
+stops at a complete prefix and refuses to publish from too short an input. It needs the Pixels build
+and a unique `sibench.storage.uri` (`file:///absolute/path` or `cos://BUCKET/PREFIX`); for COS, pass
+a runtime configuration whose `object_storage.cos` names the credential variables with
+`-Dsibench.storage.config=PATH`, and export them. Its two query tests also need
+`sibench.trino.deployment`, a [Trino deployment](pixels-experiment.md#trino-deployment) on the
+Pixels host. `PixelsPreparationCheck` additionally needs the HyBench build and
+`sibench.storage.config`, and publishes the baseline to its storage URI, so that URI must be
+`cos://`. These checks prove neither full-scale performance nor SQL correctness after updates.
 
-LOAD lease renewal comes from the pinned Pixels implementation. The bounded LOAD check exercises
-its public behavior without depending on private renewal methods.
-
-File replay checks additionally require a unique `sibench.storage.uri` (`file:///absolute/path` or
-`cos://BUCKET/PREFIX`). For COS, provide credentials and native connection properties via
-`-Dsibench.pixels.properties=/absolute/pixels.properties`; artifact publication profiles are not inherited. Run
-`PixelsExperimentCheck#finiteFilesApplyWithoutTraceAndExportOptionalTrace+completePrefixAndStaticModesDoNotConsumeExtraTransactions`
-with the same Pixels build. They prepare eight-row CSV/CDC and columnar inputs, then check full,
-prefix, static and Trace-export modes. They do not establish full-scale performance or SQL
-correctness after updates.
-
-`PixelsExperimentCheck#requestBudgetStopsAtACompletePrefixAndRejectsShortInput` uses the same
-eight-row fixture to check a one-request target with one in-flight transaction, independent Trace
-replay and refusal to publish when the source input is too short. Ordinary unit tests cover
-projection/coalescing counts, marker exclusion, ordered completion, pipe back pressure and
-sink-failure propagation without COS.
-
-### Source change budget
-
-`SourceChangeBudgetTest` covers the bound arithmetic, refusal of an uncalibrated workload, the stop
-file and failure of a bounded run that never reaches its bound. It needs no PostgreSQL. The rate
-itself comes from captures.
-
-Every HyBench `trace-acceptance.json` records `calibration` for the selected input. Its
-`operations_per_1000_changes` divides `workload_operations` by `exported_changes`, the business
-changes in the exported prefix, not by `captured_changes`. That denominator matches what the
-source budget counts, so the value can be configured directly.
-
-To set or check a rate, run bounded captures of the selected workload at the intended scale, client
-count and host, and read `calibration` from each acceptance. Configure the lowest observed value
-in `native.source_budget.operations_per_1000_changes` so the bound does not under-provision. A
-rate measured at one scale or client count does not establish another.
-
-Check the margin from the same runs. The CDC input's `manifest.json` records the bound at
-`source_evidence.stages.<workload>.source_budget.budget_changes`, and `counts.businessChanges`
-records what was captured; the difference is the in-flight tail. The margin alone sufficed when
-`exported_changes` does not exceed `budget_changes`. A run that reached its target only by
-consuming the tail had too small a margin for that scale. Before reducing `margin_percent`,
-recompute the bound with the smaller margin and confirm that `exported_changes` stays within it.
-
-### Capture checks
-
-These checks isolate source correctness and orchestration from deployed Pixels and Index Service
-acceptance. Use the required build properties with `mvn -Dtest=CLASS test`.
-
-| Check | Coverage | Prerequisites |
-| --- | --- | --- |
-| `CdcInputTest` | Four common counters, transaction order and complete prefixes; descriptor-only replay setup and content validation during consumption; rejects missing Sysbench business events replaced by empty transactions, mixed/repeated markers, false row counts and corrupt inputs | Root Maven prerequisites |
-| `CdcPreparationCheck#realPostgresPublishesPortableCompleteRowChangesWithoutPixels` | Real PostgreSQL/sink capture, independently observed commits and an unpublished-table commit retained as an empty transaction in source order | `sibench.pixels.build` |
-| `SysbenchCdcCheck` | 1,000-row baseline, 100 source transactions, zero client SELECTs, committed DELETE/reinsert identities and concurrent replacement causing a zero-row UPDATE | `sibench.pixels.build`, `sibench.sysbench.build` |
-| `NativeProcessTest`, `PixelsExperimentTest` | Finite source/application completion, failure propagation and cancellation; configured native-client timeout still enforced | Root Maven prerequisites |
-| `PixelsHostTest`, `PixelsExperimentConfigTest` | Per-operation host timeout, protocol limit rejection and separate Trino bound | Root Maven prerequisites |
-
-For example, the Sysbench source integration requires its built client and the Pixels build's source
-PostgreSQL, but no Pixels service or COS credentials:
-
-```bash
-mvn -Dtest=SysbenchCdcCheck -Dsibench.pixels.build=build/services/pixels \
-  -Dsibench.sysbench.build=build/benchmarks/sysbench test
-```
-
-Run the supervisor checks with:
+The default suite covers the rest without COS: CDC counters, ordering, prefixes and corrupt inputs
+(`CdcInputTest`); finite completion, failure propagation and cancellation (`NativeProcessTest`,
+`PixelsExperimentTest`); host timeouts and protocol limits (`PixelsHostTest`,
+`PixelsExperimentConfigTest`); and the capture supervisor:
 
 ```bash
 python3 -m unittest discover -s src/test/python -p test_capture_pixels.py
 ```
 
-They use isolated process groups to verify early leader exit, signal handling, resource guards,
-publication isolation and source cleanup ownership. Advancing the controller clock must not stop
-an active stage. These checks do not run a capture or contact object storage. Java owns CDC
-classification and source-event validation; Python tests verify preparation versus retained-input
-checks, strict operation budgets, source-event budget binding, command dispatch and rejection of
-replay checks for another Trace. Final index correctness and full-scale acceptance require the
-separate Pixels and index replay workflows.
+The supervisor tests use isolated process groups to check budget validation, early leader exit,
+signal handling, resource guards, publication isolation, source cleanup, strict operation budgets
+and rejection of a replay check for another Trace. They run no capture and contact no storage.
+
+### Sink probes
+
+The probes in [src/test/native/pixels/](../src/test/native/pixels/) check the patched pixels-sink
+without PostgreSQL, Pixels services or COS. Compile them against the matching build's sink:
+
+```bash
+SINK=build/services/pixels/jars/pixels-sink.jar
+javac --release 17 -cp "$SINK" -d PROBE_CLASSES src/test/native/pixels/{DecoderChainProbe,SourceTransactionsProbe,StreamFailureProbe,ProtoWriterProbe,SourceFailureProbe}.java
+java -cp "PROBE_CLASSES:$SINK" org.sibench.pixels.DecoderChainProbe
+```
+
+| Probe (main class) | Checks |
+| --- | --- |
+| `org.sibench.pixels.DecoderChainProbe` | FIFO completion of 8,192 same-stream events through the ordered decoder |
+| `org.sibench.pixels.SourceTransactionsProbe` | Hand-built BEGIN, ROW and END envelopes: transaction identity, global and table order, exact totals, malformed controls |
+| `org.sibench.pixels.StreamFailureProbe` | A Retina update stream that the server fails fails its pending and later requests instead of hanging |
+| `io.pixelsdb.pixels.sink.writer.proto.ProtoWriterProbe` | File writer ordering, framing, exact counts, failure propagation and close |
+| `org.sibench.pixels.SourceFailureProbe SINK_PROPERTIES [row-failure\|row-null\|transaction-failure\|transaction-null]` | A malformed event or injected decoder failure reports failure and halts before its ACK; needs `-Dsibench.report.endpoint` and `-Dsibench.report.token` pointing at a report listener |
+
+The first four exit 0 only if every case passes.
+
+### Calibrate the source change budget
+
+The HyBench [source change budget](pixels-experiment.md#source-change-budget) converts an operation
+target into a number of captured business changes, using
+`native.source_budget.operations_per_1000_changes`. Every HyBench `trace-acceptance.json` reports a
+`calibration` with
+`operations_per_1000_changes = round(1000 × workload_operations / exported_changes)`, where
+`exported_changes` counts the business changes in the exported prefix, which is what the budget
+counts. A Trace without exported changes reports `not_measured`.
+
+To set the rate, run bounded captures of the workload at the intended scale, client count and host,
+and configure the lowest `calibration` value seen; a rate from one scale or client count does not
+carry over to another. Check the margin in the same runs: the CDC input's `manifest.json` records
+the bound at `source_evidence.stages.<workload>.source_budget.budget_changes` and the captured
+changes at `counts.businessChanges`. The margin is large enough when `exported_changes` stays within
+`budget_changes`. Before lowering `margin_percent`, recompute the bound with the smaller margin and
+confirm that `exported_changes` still fits. `SourceChangeBudgetTest` covers the arithmetic, refusal
+of an uncalibrated workload, the stop file and a run that never reaches its bound.
+
+## Diagnostics
+
+Diagnostics describe a Trace or the sender; they are not acceptance and need explicit heap, time
+and storage budgets.
+
+`TraceProfileCheck` decodes a whole workload with the canonical decoder and checksums and reports
+source, write and read timestamp ranges, private-context counts and full encoded keys in 4,096 hash
+bins. Collisions make the bins unusable as exact hotness, unique-key counts or cache hit rates, and
+Scan bins describe start keys, not returned rows. It sends no requests:
+
+```bash
+java -cp "$CHECK_CP" org.sibench.analysis.TraceProfileCheck TRACE_DIRECTORY FRESH_REPORT.json
+```
+
+`DriverCapacityCheck` measures the sender without a real backend. It records complete responses for
+a transaction-complete prefix of a Trace (loading the full baseline), then serves that fixture over
+the normal gRPC path; run server and client in separate processes:
+
+```bash
+java -Dsibench.driver.config=config/sibench.yaml -cp "$CHECK_CP" \
+  org.sibench.replay.DriverCapacityCheck record TRACE_DIRECTORY FRESH_FIXTURE 100000
+java -cp "$CHECK_CP" org.sibench.replay.DriverCapacityCheck serve FRESH_FIXTURE 50552
+java -Dsibench.driver.config=config/sibench.yaml -cp "$CHECK_CP" \
+  org.sibench.replay.DriverCapacityCheck run FRESH_FIXTURE 127.0.0.1:50552 64 FRESH_REPORT.json
+```
+
+The record limit counts records including transaction boundaries and rounds up to a complete
+transaction. The Trace and the recorded prefix must have enough sending units for 128 clients. The
+optional runtime configuration supplies in-flight, batch and timeout settings, which the fixture
+binds while allowing other client counts. The fixture verifies whole WriteBatch requests and loads
+its responses before serving, so serving reads no input files. The result includes fixture service,
+transport, decoding and scheduling; it is neither backend throughput nor a sender ceiling.
+`BaselineCapacityCheck` measures baseline loading the same way, against a receiver without storage.
+
+The other diagnostics also run with `java -cp "$CHECK_CP" CLASS ARGUMENTS`:
+
+| Main class and arguments | Does |
+| --- | --- |
+| `org.sibench.replay.BaselineCapacityCheck serve PORT RECEIVER_REPORT` | Receives baseline writes without storing them |
+| `org.sibench.replay.BaselineCapacityCheck run TRACE ENDPOINT CLIENTS RECEIVER_REPORT REPORT WINDOW_SECONDS` | Sends a Trace's baseline to that receiver |
+| `org.sibench.replay.DispatcherCapacityCheck COUNT REPORT` | Measures sender cost on COUNT generated operations, without RPCs |
+| `org.sibench.replay.StreamingLatencyCheck ENDPOINT REPORT` | Times a short update and read cycle against a running service |
+| `org.sibench.replay.ReplayMatrixValidation TRACE OUTPUT` | Compares replay variants of a Trace offline |
+| `org.sibench.trace.ProtoTraceBenchmark create DIRECTORY ROWS TRANSACTIONS` | Writes a synthetic Trace |
+| `org.sibench.trace.ProtoTraceBenchmark read-trace TRACE PASSES REPORT` | Times decoding a Trace over 1 to 10 passes |

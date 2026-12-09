@@ -64,11 +64,14 @@ esac
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.source), *args], text=True).strip()
 
-    def run_build(self, benchmark, exit_code=0):
+    def run_build(self, benchmark, exit_code=0, jobs=None):
+        environment = {**os.environ, "JAVA_HOME": str(self.jdk), "PATH": f"{self.jdk}/bin:{os.environ['PATH']}",
+                       "SIBENCH_FIXTURE_ROOT": str(self.root), "SIBENCH_FIXTURE_BENCHMARK": benchmark,
+                       "SIBENCH_FIXTURE_EXIT": str(exit_code)}
+        if jobs is not None:
+            environment["JOBS"] = jobs
         return subprocess.run(["bash", str(self.root / "scripts" / SCRIPT.name), "fixture.yaml"],
-            env={**os.environ, "JAVA_HOME": str(self.jdk), "PATH": f"{self.jdk}/bin:{os.environ['PATH']}",
-                 "SIBENCH_FIXTURE_ROOT": str(self.root), "SIBENCH_FIXTURE_BENCHMARK": benchmark,
-                 "SIBENCH_FIXTURE_EXIT": str(exit_code)}, capture_output=True, text=True, timeout=10)
+            env=environment, capture_output=True, text=True, timeout=10)
 
     def test_builds_each_client_in_a_copy_and_records_only_success(self):
         build = self.root / "build/benchmarks/client"
@@ -93,6 +96,14 @@ esac
         result = self.run_build("ycsb")
         self.assertEqual(76, result.returncode, result.stderr)
         self.assertFalse((self.root / "build").exists())
+
+    def test_parallel_jobs_must_be_a_positive_integer(self):
+        for jobs in ("0", "-1", "two"):
+            with self.subTest(jobs=jobs):
+                result = self.run_build("sysbench", jobs=jobs)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn("JOBS must be a positive integer", result.stderr)
+                self.assertFalse((self.root / "build").exists())
 
     def test_existing_build_is_never_overwritten(self):
         build = self.root / "build/benchmarks/client"

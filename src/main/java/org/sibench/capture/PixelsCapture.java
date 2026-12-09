@@ -18,21 +18,33 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Receives Retina tracer facts and the file sink's transaction reports and runs the projection on one
- * thread. A barrier is sent to the tracer after reported commits; its acknowledgement follows every
- * fact appended before the sink's commit, so those transactions are then complete. The bounded
- * queue applies back pressure to Retina instead of buffering an unbounded backlog.
+ * Receives Retina tracer facts and the file sink's transaction reports and runs the projection on
+ * one thread. A barrier is sent to the tracer after reported commits; its acknowledgement follows
+ * every fact appended before the sink's commit, so those transactions are then complete. The
+ * bounded queue applies back pressure to Retina instead of buffering an unbounded backlog.
  */
 final class PixelsCapture implements AutoCloseable {
     private static final int TRACE_MAGIC = 0x53495854, BARRIER = 10;
+
     private sealed interface Event permits FactEvent, Begin, Commit, Ack, Failed, Call {}
+
     private record FactEvent(PixelsTrace.Fact fact) implements Event {}
+
     private record Begin(long timestamp) implements Event {}
+
     private record Commit(long timestamp) implements Event {}
+
     private record Ack(long barrier) implements Event {}
+
     private record Failed(String message, Throwable cause) implements Event {}
-    private record Call(Step step, CompletableFuture<Void> done, boolean barrier) implements Event {}
-    interface Step { void run() throws Exception; }
+
+    private record Call(Step step, CompletableFuture<Void> done, boolean barrier)
+            implements Event {}
+
+    interface Step {
+        void run() throws Exception;
+    }
+
     private record Barrier(long id, Set<Long> commits, List<CompletableFuture<Void>> waiters) {}
 
     private final PixelsTrace trace;
@@ -59,35 +71,50 @@ final class PixelsCapture implements AutoCloseable {
 
     /**
      * Accepts the Retina tracer in the background: it connects when Retina first opens a primary
-     * index, which is during baseline import. Barriers wait for the connection; a missing one fails the run.
+     * index, which is during baseline import. Barriers wait for the connection; a missing one fails
+     * the run.
      */
     void acceptTracer(Duration timeout) {
-        reader("sibench-pixels-facts", () -> {
-            traceListener.setSoTimeout((int) timeout.toMillis());
-            var socket = traceListener.accept();
-            var input = new DataInputStream(new java.io.BufferedInputStream(socket.getInputStream(), 1 << 20));
-            if (input.readInt() != TRACE_MAGIC || !same(input.readUTF(), traceToken)) throw new IOException("Unauthenticated Pixels tracer");
-            tracer = socket;
-            barriers = new DataOutputStream(socket.getOutputStream());
-            while (true) {
-                int kind;
-                try {
-                    kind = input.readByte();
-                } catch (EOFException end) {
-                    if (!closing) put(new Failed("Pixels tracer connection closed", null));
-                    return;
-                }
-                long table = input.readLong(), index = input.readLong(), timestamp = input.readLong();
-                int length = input.readInt();
-                if (length < 0 || length > 32 * 1024 * 1024) throw new IOException("Invalid Pixels tracer key size");
-                byte[] key = new byte[length];
-                input.readFully(key);
-                long rowId = input.readLong(), fileId = input.readLong();
-                int rgId = input.readInt(), offset = input.readInt();
-                put(kind == BARRIER ? new Ack(rowId)
-                        : new FactEvent(new PixelsTrace.Fact(kind, table, index, timestamp, key, rowId, fileId, rgId, offset)));
-            }
-        });
+        reader(
+                "sibench-pixels-facts",
+                () -> {
+                    traceListener.setSoTimeout((int) timeout.toMillis());
+                    var socket = traceListener.accept();
+                    var input =
+                            new DataInputStream(
+                                    new java.io.BufferedInputStream(
+                                            socket.getInputStream(), 1 << 20));
+                    if (input.readInt() != TRACE_MAGIC || !same(input.readUTF(), traceToken))
+                        throw new IOException("Unauthenticated Pixels tracer");
+                    tracer = socket;
+                    barriers = new DataOutputStream(socket.getOutputStream());
+                    while (true) {
+                        int kind;
+                        try {
+                            kind = input.readByte();
+                        } catch (EOFException end) {
+                            if (!closing) put(new Failed("Pixels tracer connection closed", null));
+                            return;
+                        }
+                        long table = input.readLong(),
+                                index = input.readLong(),
+                                timestamp = input.readLong();
+                        int length = input.readInt();
+                        if (length < 0 || length > 32 * 1024 * 1024)
+                            throw new IOException("Invalid Pixels tracer key size");
+                        byte[] key = new byte[length];
+                        input.readFully(key);
+                        long rowId = input.readLong(), fileId = input.readLong();
+                        int rgId = input.readInt(), offset = input.readInt();
+                        put(
+                                kind == BARRIER
+                                        ? new Ack(rowId)
+                                        : new FactEvent(
+                                                new PixelsTrace.Fact(
+                                                        kind, table, index, timestamp, key, rowId,
+                                                        fileId, rgId, offset)));
+                    }
+                });
     }
 
     /** Runs a projection step after every fact appended before now has arrived. */
@@ -95,8 +122,13 @@ final class PixelsCapture implements AutoCloseable {
         call(step, true, timeout);
     }
 
-    void begin(long timestamp) throws Exception { put(new Begin(timestamp)); }
-    void commit(long timestamp) throws Exception { put(new Commit(timestamp)); }
+    void begin(long timestamp) throws Exception {
+        put(new Begin(timestamp));
+    }
+
+    void commit(long timestamp) throws Exception {
+        put(new Commit(timestamp));
+    }
 
     void check() throws IOException {
         if (failure != null) throw new IOException("Pixels capture failed", failure);
@@ -118,7 +150,8 @@ final class PixelsCapture implements AutoCloseable {
             } catch (java.util.concurrent.TimeoutException pending) {
                 // A failed projection never runs the step; report its cause instead of waiting.
                 check();
-                if (System.nanoTime() > deadline) throw new IOException("Pixels projection step timed out", pending);
+                if (System.nanoTime() > deadline)
+                    throw new IOException("Pixels projection step timed out", pending);
             }
         }
     }
@@ -130,26 +163,35 @@ final class PixelsCapture implements AutoCloseable {
                 if (event instanceof FactEvent fact) trace.fact(fact.fact());
                 else if (event instanceof Begin begin) trace.begin(begin.timestamp());
                 else if (event instanceof Commit commit) trace.commit(commit.timestamp());
-                else if (event instanceof Failed failed) throw new IOException(failed.message(), failed.cause());
+                else if (event instanceof Failed failed)
+                    throw new IOException(failed.message(), failed.cause());
                 else if (event instanceof Call call) {
                     if (call.barrier()) {
                         // The step runs when a barrier sent after this call is acknowledged.
                         var covered = new CompletableFuture<Void>();
-                        covered.whenComplete((ignored, error) -> {
-                            if (error == null) run(call);
-                            else call.done().completeExceptionally(error);
-                        });
+                        covered.whenComplete(
+                                (ignored, error) -> {
+                                    if (error == null) run(call);
+                                    else call.done().completeExceptionally(error);
+                                });
                         syncWaiters.add(covered);
                     } else run(call);
                 } else if (event instanceof Ack ack) {
-                    if (outstanding == null || ack.barrier() != outstanding.id()) throw new IOException("Unexpected tracer barrier");
+                    if (outstanding == null || ack.barrier() != outstanding.id())
+                        throw new IOException("Unexpected tracer barrier");
                     trace.covered(outstanding.commits());
                     var waiters = outstanding.waiters();
                     outstanding = null;
                     waiters.forEach(waiter -> waiter.complete(null));
                 }
-                if (outstanding == null && barriers != null && (trace.hasUncoveredCommits() || !syncWaiters.isEmpty())) {
-                    outstanding = new Barrier(++barrierId, trace.committedSnapshot(), List.copyOf(syncWaiters));
+                if (outstanding == null
+                        && barriers != null
+                        && (trace.hasUncoveredCommits() || !syncWaiters.isEmpty())) {
+                    outstanding =
+                            new Barrier(
+                                    ++barrierId,
+                                    trace.committedSnapshot(),
+                                    List.copyOf(syncWaiters));
                     syncWaiters.clear();
                     barriers.writeLong(outstanding.id());
                     barriers.flush();
@@ -159,7 +201,8 @@ final class PixelsCapture implements AutoCloseable {
             // Interruption by close() ends the projection; it is not a failure.
             if (failure == null && !closing) failure = error;
             syncWaiters.forEach(waiter -> waiter.completeExceptionally(error));
-            if (outstanding != null) outstanding.waiters().forEach(waiter -> waiter.completeExceptionally(error));
+            if (outstanding != null)
+                outstanding.waiters().forEach(waiter -> waiter.completeExceptionally(error));
             for (Event left; (left = events.poll()) != null; )
                 if (left instanceof Call call) call.done().completeExceptionally(error);
         }
@@ -175,30 +218,33 @@ final class PixelsCapture implements AutoCloseable {
     }
 
     private void put(Event event) throws InterruptedException {
-        while (!events.offer(event, 100, TimeUnit.MILLISECONDS))
-            if (failure != null) return;
+        while (!events.offer(event, 100, TimeUnit.MILLISECONDS)) if (failure != null) return;
     }
 
     private void reader(String name, Step body) {
-        var thread = new Thread(() -> {
-            try {
-                body.run();
-            } catch (Throwable error) {
-                if (!closing) {
-                    try {
-                        put(new Failed(name + " failed", error));
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                    }
-                }
-            }
-        }, name);
+        var thread =
+                new Thread(
+                        () -> {
+                            try {
+                                body.run();
+                            } catch (Throwable error) {
+                                if (!closing) {
+                                    try {
+                                        put(new Failed(name + " failed", error));
+                                    } catch (InterruptedException interrupted) {
+                                        Thread.currentThread().interrupt();
+                                    }
+                                }
+                            }
+                        },
+                        name);
         thread.setDaemon(true);
         thread.start();
     }
 
     private static boolean same(String actual, String expected) {
-        return MessageDigest.isEqual(actual.getBytes(StandardCharsets.UTF_8), expected.getBytes(StandardCharsets.UTF_8));
+        return MessageDigest.isEqual(
+                actual.getBytes(StandardCharsets.UTF_8), expected.getBytes(StandardCharsets.UTF_8));
     }
 
     /** Stops accepting events; facts after this point are not expected. */

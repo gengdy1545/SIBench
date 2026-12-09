@@ -1,303 +1,311 @@
 # Index Service
 
-Relive, RocksDB-Cloud and SlateDB implement the same
-[index_service.proto](../proto/index_service.proto) requests and timestamp semantics. Backend
-adaptation stays below the common service contract.
+Relive, RocksDB-Cloud and SlateDB serve the same gRPC [index service](../proto/index_service.proto)
+with the same timestamp semantics. Replay sends one Trace to any of them under identical rules, so
+their results compare. Backend specifics stay below this common contract.
 
 ## Run a service
 
-Build the selected [binding](build.md), configure [storage
-connections](generate.md#selection-and-storage) and a [service template](../config/index/), then
-start the service and replay from separate terminals:
+Build the backend's [binding](build.md), configure [storage
+connections](generate.md#move-inputs-between-hosts) and a [service template](../config/index/), then
+start the service and replay in separate terminals:
 
 ```bash
 java -jar build/sibench/sibench.jar index-server config/sibench.yaml config/index/rocksdb_cloud.yaml
 java -jar build/sibench/sibench.jar replay-service config/sibench.yaml hybench-tp results/service.json
 ```
 
-The runtime's `target.service` holds the gRPC `endpoint` and `value` (`row_id` or `locator`);
-`target.secondary_indexes.enabled` selects index coverage. Backend, storage, WAL and worker settings
-belong to the service configuration. State, object prefixes, reports and statistics paths must be
-fresh unless explicitly reopening.
+The runtime's `target.service` holds only the gRPC `endpoint` and the `value` encoding (`row_id` or
+`locator`); `target.secondary_indexes.enabled` selects index coverage. Backend, WAL and worker
+settings and the `service.storage` location belong to the service template; that location's endpoint
+and credentials come from the runtime's [object-storage
+connections](generate.md#move-inputs-between-hosts). State, object prefixes, reports and statistics
+paths must be fresh unless you reopen an index on purpose, and a report's directory must exist.
 
-## Data interfaces
+## Data API
 
-Keys and values are opaque bytes; empty values and prefix-related keys are valid. SIBench owns
-business-key and RowID/Locator encoding. Client, service and persisted index must use the same
-representation.
+Keys and values are opaque bytes; empty values and keys that prefix one another are valid. SIBench
+owns the key and value encoding ([Trace](trace.md#keys-and-values)); client, service and stored
+index must agree on it.
 
 | RPC | Contract |
 | --- | --- |
-| Get | Exact key at `read_ts`; absent and present-empty are distinct. |
-| Put | Key, caller-assigned `ts` and value. ACK follows visible application. |
-| Delete | Key and `ts`; a selected tombstone hides older values while preserving historical reads. |
-| Scan | Unsigned byte range `[start_key,end_key)` at `read_ts`; omitted endpoints are unbounded. Ascending unless reversed; `limit=0` is unlimited. Returns values in key order, preserving duplicates. |
-| WriteBatch | Nonempty Put/Delete batch, validated before application. ACK follows every member. Failure may be partial; visibility and rollback are not atomic. |
+| Get | Value of an exact key at `read_ts`; absent and present-but-empty differ. |
+| Put | Key, caller-assigned `ts` and value. |
+| Delete | Key and `ts`; the tombstone hides older values for later reads and keeps history for earlier ones. |
+| Scan | Unsigned byte range `[start_key, end_key)` at `read_ts`, open where an end is omitted. Ascending unless reversed; `limit` 0 means unlimited; values return in key order, duplicates kept. Streams its results. |
+| WriteBatch | A nonempty list of Puts and Deletes, all validated before any is applied ([Relive](#relive) checks its size limits per part). |
 
-Scan is server-streaming; other RPCs are unary. Timestamps and limits must fit a nonnegative int64.
-Timestamp zero uses the ordinary ACK policy. The service allocates no revisions and exposes no
-transaction, Describe or Flush RPC.
+Timestamps and limits are nonnegative int64s. The service assigns no versions and has no
+transaction, describe or flush RPC. A write is acknowledged by successful gRPC completion, which
+follows visible application; a WriteBatch acknowledges after every member and may fail part-way,
+without atomic visibility or rollback. Errors use gRPC status: unknown fields and invalid input give
+INVALID_ARGUMENT. Cancellation, deadlines and UNAVAILABLE can leave a write's outcome unknown, and
+replay never retries one. Two writes to the same key and timestamp are unsupported.
 
-Put, Delete and WriteBatch return empty response messages. Successful gRPC completion is the write
-ACK; failures use gRPC status and description. Get returns an optional value; Scan streams values.
+### Reads
 
-### Read visibility
+A read returns the newest version at or below `read_ts`. It sees every write the same service
+instance acknowledged before the read was sent; concurrent writes may or may not be visible, so
+callers wait for the acknowledgements their read point needs.
 
-Reads select the newest version at or below `read_ts`. They see all writes acknowledged by that
-service instance before the read was issued; concurrent writes need not be visible. Callers wait for
-the ACKs required by their read point.
+A read may carry `local_writes`: Puts and Deletes at timestamp zero, private to the request, in
+strictly ascending unsigned key order (also for reversed Scans) and inside the read's key or range.
+Private Puts replace snapshot values and private Deletes hide them; Scan merges them inside its
+range before applying direction and limit. They are never stored. One request holds at most
+1,000,000 private entries and 32 MiB. The common Java layer provides this behavior; a backend's
+native snapshots or batches alone do not.
 
-Reads may include ordered, unique-key `local_writes` with timestamp zero. Private Puts replace
-snapshot values and Deletes hide them. Scan merges private entries inside its bounds before
-direction and limit. Contexts are request-scoped, never persisted, and limited to 1,000,000 entries
-and 32 MiB. The common Java layer supplies this visibility; native snapshots or batches alone do not
-establish it. [Trace semantics](trace.md#operations-and-index-expansion) define source commits.
-
-Unknown protobuf fields and invalid inputs fail with INVALID_ARGUMENT. Conflicting writes at one
-key/timestamp are unsupported. Cancellation, deadlines and UNAVAILABLE can leave write outcomes
-unknown; replay never retries them. ACK guarantees same-instance visibility; durability depends on
-the backend and WAL policy.
+ACK means same-instance visibility. Durability depends on the backend and its WAL setting, and
+cross-instance visibility needs separate evidence.
 
 ## Binding and description
 
-Replay sends `sibench-index-binding` (baseline/workload identities and index selection) and
-`sibench-value-kind` metadata. A fresh index binds on first access and persists that identity and
-value kind; mismatches fail. Ordinary callers may omit these headers. They are guards, not
-authentication.
+Replay sends two metadata headers: `sibench-index-binding` (baseline and workload identities and the
+index selection) and `sibench-value-kind`. The value encoding is fixed when the index is created. A
+call carrying the headers must name that encoding, and its binding is stored on first use and must
+match afterwards; otherwise the call fails with FAILED_PRECONDITION. Other callers may omit the
+headers; if the index is still unbound, Relive then binds it to `ordinary-callers`, so a later Trace
+binding fails. These are guards, not authentication.
 
-Every response, including an empty Scan, carries the exact same JSON IndexDescription in binary
-`sibench-service-bin` metadata: backend, value mode, ACK level, WAL, durability and storage
-location. Replay validates it and binds input, build, configuration and location in its reports.
-`last_source_version` describes consumed input, not durability.
+Every response, including an empty Scan, carries the same JSON description in the binary
+`sibench-service-bin` header: backend, value encoding, ACK level, WAL, durability and storage
+location. Replay checks it on every response and records it with the input, build and configuration
+in its reports.
 
-## Replay and measurement
+## Replay
 
-One global sender preserves Trace order across all clients. A sending unit is a complete write batch,
-ordinary read, or ReadGroup. Units route round-robin; a transaction can span clients and each client
-can hold multiple RPCs in flight. Work-unit IDs retain provenance and do not select clients. Local
-transport acceptance precedes the next send; service arrival, execution and completion may reorder.
-Logical clients share persistent gRPC channels, assigned by client ID modulo the JVM's available
-processor count. Channels are opened lazily and retained across baseline and workload; closing one
-logical client cancels only its calls. The session owns channel shutdown. Client count still controls
-logical routing and coverage, independently of the smaller transport pool.
+### Preflight
 
-Replay decodes ahead on one reader thread while the sender waits for ACKs. The handoff holds at
-most two queued chunks, plus the chunks being produced and consumed. Each chunk targets at most
-256 records/semantic members (including private writes) and 1 MiB of encoded bytes plus a per-member
-allowance. An indivisible larger record travels alone under the Trace's existing bounds; these
-targets are not a JVM heap limit. Decoding retains integrity checks and transaction/group boundaries.
-Input errors reach the sender in order; cancellation joins the reader before replay exits. Elapsed
-throughput includes reader startup and shutdown.
+```bash
+java -jar build/sibench/sibench.jar check-replay config/sibench.yaml hybench-tp
+```
 
-Ordinary unary response callbacks validate/count results and release dependencies directly on the
-gRPC callback thread. Scan delivery and ReadGroup processing use a shared executor sized to the JVM's
-available processors, keeping potentially large result processing off transport threads. Every
-response still checks the deployment description. Client shutdown cancels calls and drains channels
-before retiring this executor.
+`check-replay` validates a whole Trace without contacting a service: identities and digests,
+catalog, counts, version coverage, final-write uniqueness, provenance, snapshots, private contexts,
+routing, declared value encodings and supply. Its report names the validated `trace_directory` as
+an absolute, resolved path. `replay-service` runs the same workload checks before it connects,
+validates the baseline while it loads, and also requires `target.service.value` to be among the
+Trace's value encodings. A baseline may contain only timestamp-zero Puts.
 
-The same rules apply to every backend:
+`replay.trace_budget` optionally requires a minimum supply. With `duration_seconds`,
+`planned_operations_per_second`, `warmup_operations` and `reserve_percent` set, the workload must
+hold at least this many requests after index selection (baseline, markers and private entries
+excluded), or replay fails before sending:
 
-- The sender batches consecutive Put/Delete operations within one transaction, bounded by
-  `write_batch_operations` and `write_batch_bytes`. Reads, transaction ends and warmup boundaries
-  end a batch. Baseline writes use the same limits. The byte bound includes protobuf envelopes and
-  reserves the larger supported value encoding (16-byte Locator); an oversized single write fails.
-  A single write uses Put/Delete; two or more use WriteBatch. Clients never hold partial batches.
-- All baseline ACKs drain before workload dispatch. A later write to the same physical key waits for
-  the preceding write ACK, including across clients. A snapshot read waits for all earlier writes
-  at or below `read_ts`. While the head waits, no later request may overtake it.
-- All requests of one transaction are sent before the next transaction starts sending. Transaction
-  boundaries do not drain responses: independent transactions can overlap. SIBench tracks write
-  completion across every batch/client before admitting dependent reads; this supplies no server-side
-  transaction or atomic rollback. A failed or uncertain write stops replay without retry.
-- `max_in_flight` counts primitive operations, including every write-batch and ReadGroup member.
-  `write_batch_operations` must fit this limit. Each complete ReadGroup must also fit; its members
-  use individual RPCs and combine [as Trace defines](trace.md#operations-and-index-expansion).
-  Group result storage may be proportional to the returned data.
+```text
+warmup_operations + ceil(duration_seconds × planned_operations_per_second × (1 + reserve_percent / 100))
+```
 
-Read/write latency is per RPC, from client API entry to final response, including serialization.
-One WriteBatch contributes one sample, never one sample per member or a divided batch latency.
-Dependency, admission and batch-assembly waits count in elapsed throughput time, outside RPC latency.
-Scan ends at normal stream completion; partial results followed by failure are unsuccessful. Warmup
-counts Trace operations in input order; warmup and failed requests have no successful latency samples.
-Transaction latency runs from its first client API call until every response validates, including
-intervening replay waits; empty transactions and transactions touching warmup have no latency sample.
-Source markers have no RPC or latency. Mean/max retain nanoseconds; p50/p95/p99 are nearest-rank
-upper bounds, exact below 2048 ns and within 1/1024 relative quantization error above.
+Independently, a Trace must have enough sending units to reach every configured client. The budget
+neither paces nor time-limits replay: the input is consumed once, warmup covers the first operations
+in input order, and there is no resume.
 
-## Results and failure handling
+### Sending rules
 
-Replay checks integrity, full consumption, binding/value mode, completion and native expected
-counts. **Matching counts do not certify values or order.** Run [independent
-acceptance](validation.md#service-values) for those properties.
+All backends get the same schedule:
+
+- **One sender, Trace order.** A single sender walks the Trace and hands out sending units: a write
+  batch, an ordinary read or a whole ReadGroup. Units go to clients round-robin, so one transaction
+  may span clients and each client may have several RPCs in flight. The next unit is sent once the
+  previous one is accepted locally; the service may still execute and complete them in any order.
+- **Batching.** Consecutive Puts and Deletes of one transaction form a batch, bounded by
+  `write_batch_operations` and `write_batch_bytes`; reads, transaction ends and the warmup boundary
+  close it. The byte bound counts protobuf envelopes and assumes the larger value encoding (a
+  16-byte Locator), and a single write larger than it fails. One write is sent as Put or Delete, two
+  or more as WriteBatch. The baseline uses the same limits.
+- **Dependencies.** Every baseline acknowledgement arrives before the workload starts. A write waits
+  for the previous write to the same key, across clients; a snapshot read waits for every earlier
+  write at or below its `read_ts`. While the head waits, nothing overtakes it.
+- **Transactions.** A transaction is sent completely before the next starts, but responses are not
+  drained at its end, so independent transactions overlap. Before releasing a transaction's buffered
+  writes, replay checks its group membership and versions. This tracks completion; it is not a
+  server-side transaction. A failed or uncertain write stops replay without retry.
+- **Admission.** `max_in_flight` counts primitive operations, including every batch and group
+  member; `write_batch_operations` and each whole ReadGroup must fit it. Group members are separate
+  RPCs whose results combine [as the Trace defines](trace.md#transactions-and-index-maintenance).
+
+Work-unit IDs keep provenance only and do not choose clients. `replay.client_count` sets the logical
+clients. They share persistent gRPC channels, one per available processor (client ID modulo the
+processor count), opened lazily and kept from baseline to workload; closing one client cancels only
+its calls.
+
+A reader thread decodes ahead of the sender. It queues at most two chunks of about 256 records and
+1 MiB each (a larger single record travels alone), keeps every integrity check and boundary, reports
+input errors in order and is joined before replay exits; its startup and shutdown count toward
+elapsed time. Unary responses are checked on the gRPC callback thread; Scan results and ReadGroups
+are processed on a shared pool sized to the available processors.
+
+### Measurements
+
+Read and write latency is per RPC, from the client call to the final response, serialization
+included; a WriteBatch is one sample. Waiting for dependencies, admission and batch assembly counts
+in elapsed time but not in RPC latency. A Scan ends at normal stream completion; partial results
+followed by a failure are a failure. Warmup and failed requests have no latency samples. Transaction
+latency runs from a transaction's first call until every response is checked, including replay
+waits; empty transactions and those touching warmup have none. Means and maxima keep nanoseconds;
+p50, p95 and p99 are nearest-rank upper bounds, exact below 2048 ns and within 1/1024 relative error
+above.
+
+### Results
+
+Replay checks integrity, complete consumption, binding and value encoding, completion and each
+read's expected result count. **Matching counts do not prove values or order**; run [independent
+acceptance](validation.md#service-values) for that.
 
 | Output | Meaning |
 | --- | --- |
-| `REPORT` | Workload status, measurements and input/build/configuration binding. |
-| `REPORT.baseline.json` | Published after baseline validation and ACK drain; survives a later workload failure. |
-| `REPORT.index-manifest.json` | Index/input identity and service settings used for comparison. |
+| `REPORT` | Workload status, preflight summary, measurements and replay configuration |
+| `REPORT.baseline.json` | Written after the baseline is validated and acknowledged; survives a later workload failure |
+| `REPORT.index-manifest.json` | Index binding, Trace digests, coverage, service description, build and replay configuration, for comparing services |
 
-Use fresh paths. No report authorizes resuming a replay. A baseline report certifies neither stored
-values, workload completion nor maintenance drain.
+Use fresh report paths; a report never authorizes resuming a replay. A baseline report proves
+neither stored values nor workload completion.
 
-| Report field | Unit or scope |
+| Report field | Meaning |
 | --- | --- |
-| `basic_operations`, `completed_operations` | Primitive index operations, including every batch member. |
-| `target_calls`, `completed_responses` | Sent and successfully completed data RPCs. |
-| `sending_units` | Round-robin routing units; a ReadGroup may contain several RPCs. |
-| `rpc_requests`, `rpc_by_kind` | Actual transport calls, including one RPC per WriteBatch. |
-| `write_batching` | Write RPC/batch counts, batched operation count and largest batch. |
-| `transactions` | Sent transactions, write/all-response completion counts, completed write prefix and latency. Version gaps are preserved. |
-| `request_bytes` | Serialized requests, including batch envelopes and private contexts; excludes transport overhead. |
-| `result_bytes` | Received value bytes before group deduplication; excludes response envelopes. |
-| `checked_result_items` | Ordinary or combined-group result counts checked. |
-| `private_context_reads`, `private_context_entries` | Read members carrying private contexts, and their entries. |
-| `dependency_wait_seconds` | Waiting for write ACKs required by snapshot reads or later writes to the same key. |
-| `search_latency_including_replay_waits` | Dispatcher arrival to response, including dependencies and admission waits. `search_latency` excludes these waits. |
-| `transport` | Phase-level opened channel count, channel/response-worker limits and callback execution policy. |
+| `basic_operations`, `completed_operations` | Primitive index operations, every batch member included |
+| `target_calls`, `completed_responses` | Data RPCs sent and completed successfully |
+| `sending_units` | Round-robin units; a ReadGroup may span several RPCs |
+| `rpc_requests`, `rpc_by_kind` | Actual transport calls; one per WriteBatch |
+| `write_batching` | Write RPCs, batched operations and the largest batch |
+| `transactions` | Sent transactions, their completion counts, completed write prefix and latency |
+| `request_bytes` | Serialized requests with batch envelopes and private writes, without transport overhead |
+| `result_bytes` | Received value bytes before group deduplication |
+| `checked_result_items` | Result counts checked, per read or per combined group |
+| `private_context_reads`, `private_context_entries` | Reads carrying private writes, and those entries |
+| `dependency_wait_seconds` | Time waiting for acknowledgements a read or same-key write needed |
+| `search_latency`, `search_latency_including_replay_waits` | Read latency without, and with, dependency and admission waits |
+| `transport` | Opened channels, channel and response-worker limits and callback policy |
 
-Scan flow control emits chunks of at most 16,384 values or about 1 MiB. A larger value may travel
-alone within the 32 MiB message bound; oversized payloads fail.
+A Scan streams chunks of at most 16,384 values or about 1 MiB; a larger single value travels alone
+within the 32 MiB message limit.
 
 ## Service execution and statistics
 
-Every service configuration requires `execution.read_threads`, `write_threads` and a fresh
-`statistics` JSONL path. The templates use 16 read and 32 write workers. These are common service
-workers, independent of engine workers and replay clients. Synchronous calls occupy a worker until
-completion; asynchronous writes release it after submission and ACK only after the future succeeds.
-Submission threads do not bound outstanding asynchronous work; replay's `max_in_flight` bounds its
-own requests. There is no service-wide admission limit for unrelated clients.
+Every service template sets `execution.read_threads`, `execution.write_threads` (16 and 32 in the
+templates) and a fresh `statistics` JSONL path. These workers are separate from engine threads and
+replay clients. A synchronous call holds a worker until it completes; an asynchronous write releases
+it after submission and acknowledges when its future succeeds. Replay's `max_in_flight` bounds its
+own requests; the service has no admission limit for other clients.
 
-Samples approximately every five seconds and at drained shutdown contain `time_millis`, `backend`,
-`execution`, `service`, `engine` and measurement-health `statistics`. Sampling never flushes the
-engine. Use the final drained sample for complete counters; concurrent samples are approximate.
+About every five seconds, and once more after a drained shutdown, the service appends a sample with
+`time_millis`, `backend`, `execution`, `service`, `engine` and `statistics`. Sampling never flushes
+the engine; use the final drained sample for complete counters.
 
-| Common timing | Scope |
+| Timing | Scope |
 | --- | --- |
-| `read_queue`, `write_queue` | Submission to worker start. |
-| `read_execute`, `write_execute` | Worker start to backend completion, including adapter/network waits. |
-| `private_get_execute` | Valid Get resolved entirely from its private context. |
-| `engine_get_execute` | Valid Get requiring engine lookup. |
-| `scan_execute` | Valid Scan, including any private/engine merge. |
-| `flush_call` | Explicit shutdown persistence, including failures; engine-triggered flushes are separate. |
+| `read_queue`, `write_queue` | Submission to worker start |
+| `read_execute`, `write_execute` | Worker start to backend completion, including adapter and network waits |
+| `private_get_execute` | A valid Get answered entirely by its private writes |
+| `engine_get_execute` | A valid Get that reached the engine |
+| `scan_execute` | A valid Scan, including the private and engine merge |
+| `flush_call` | Explicit persistence at shutdown, failures included |
 
-Timings contain counts, failures, cumulative microseconds and percentile upper bounds; `bytes` is
-unused. Parallel durations overlap and are neither wall time nor CPU time. Invalid requests do not
-enter the three read-path histograms.
+Timings hold counts, failures, cumulative microseconds and percentile upper bounds. Parallel
+durations overlap, so they are neither wall time nor CPU time. Invalid requests count only in the
+queue and execute timings.
 
-Engine measurements may be absent (N/A). RocksDB-Cloud exposes engine properties and SDK callback
-scopes. SlateDB exposes native metrics and completed logical `object_store` operations. Neither
-measures HTTP request counts or HTTP-only latency; SDK retries are not separately counted. Do not
-equate the two counters with physical I/O.
+Engine measurements may be N/A. RocksDB-Cloud reports engine properties and SDK callback scopes;
+SlateDB reports native metrics and completed logical `object_store` operations. Neither counts HTTP
+requests or retries, and neither equals physical I/O. A SlateDB GET includes consuming, failing or
+abandoning its body; a LIST or DELETE counts one stream from first poll to exhaustion or drop; a
+partial error or early drop counts as incomplete; a HEAD that finds nothing counts as a failure.
 
-SlateDB GET timing includes body consumption, failure or abandonment; bytes count actual delivered
-data. LIST/DELETE count one consumed stream from first poll to exhaustion/drop, regardless of pages
-or objects; unpolled streams are uncounted. Partial errors and early abandonment count as
-incomplete, including their latency. Successful write bytes are payload size; HEAD NotFound counts
-as failure. These counters are distinct from business-request failures.
-
-Measurement errors do not change business responses. Engine sampling errors retain common timings,
-log the first error and retry later; cumulative `statistics.complete: false`, `failures` and
-`first_error` retain the failure. JSONL output failure stops appending. Controlled shutdown still
-persists dirty writes, then reports measurement failure. Persistence errors take priority. Require
-successful shutdown and a final `statistics.complete: true` alongside the replay report for complete
-measurements.
+Measurement failures never change business responses. An engine sampling error keeps the common
+timings, logs the first error and retries; the cumulative `statistics.complete: false`, `failures`
+and `first_error` record it. A JSONL write failure stops sampling. Shutdown still persists dirty
+writes before reporting a measurement failure, and persistence errors take priority. Complete
+measurements need a successful shutdown and a final `statistics.complete: true`.
 
 ## Persistence and reopening
 
-Runtime flushes follow the engine's capacity, pressure and WAL policies. Without WAL, writes may
-remain volatile until an engine-triggered flush or controlled shutdown; there is no service-imposed
-persistence deadline. RocksDB-Cloud uploads SSTs as it flushes, without a service time bound.
+Flushes follow the engine's own capacity, pressure and WAL policies; the service adds no
+persistence deadline. Without a WAL, writes may stay volatile until an engine flush or a controlled
+shutdown.
 
-Controlled shutdown waits up to 30 seconds each for transport and execution, including asynchronous
-calls, then persists dirty writes and records final statistics. Failed writes may have partially
-applied and still require persistence. Timeouts never free handles used by active calls. The owner
-closes the backend only after workers and storage calls exit, preserving persistence and cleanup
-errors. Engine-close I/O after the final sample lies outside that sample's scope.
+A controlled shutdown cancels open gRPC calls, waits up to 30 seconds for the transport to stop and
+up to 30 more for accepted backend work, including asynchronous calls, then persists dirty writes
+and writes the final statistics. A timeout never releases handles that active calls still use: the
+backend closes only after every worker and storage call has exited.
 
-`service.reopen: true` validates the persisted binding and value kind. `verify-service CONFIG
-BENCHMARK REPORT` rechecks original snapshot queries and rejects query-free Traces. It does not
-force persistence: complete controlled shutdown before a clean-reopen check. Clean reopening does
-not establish crash recovery or cross-instance visibility. Physical version GC and unknown-outcome
-retry are unsupported.
+`service.reopen: true` reopens a RocksDB-Cloud or SlateDB index and checks its stored value
+encoding; the stored binding is checked when a call supplies one. Relive rejects the option.
+`verify-service CONFIG BENCHMARK REPORT` then re-runs the Trace's snapshot reads and rejects Traces
+without any. It does not force persistence, so finish a controlled shutdown before a clean-reopen
+check. A clean reopen proves neither crash recovery nor cross-instance visibility.
 
 ## Backends
 
-Local RocksDB serves generation, analysis and validation; the selectable services are Relive,
-RocksDB-Cloud and SlateDB. Native options live in [backend YAML](../config/index/); listed engine
-keys are required and unknown keys fail before opening storage. Java and JNI builds must match.
-Unexposed settings retain pinned upstream defaults.
+Native engine options live in the [backend templates](../config/index/). Every listed engine key is
+required, unknown keys fail before storage opens, and settings not exposed keep their pinned
+upstream defaults. Java and JNI builds must match. Local RocksDB serves generation, analysis and
+validation only.
 
 | Backend | Storage | Durable write ACK |
 | --- | --- | --- |
-| RocksDB-Cloud | `service.path` on local disk or EFS/NFS; SSTs/MANIFEST in S3. `keep_local_sst_files` controls local SST retention (default false). | Synchronized WAL at `service.path`; bucket-only recovery cannot recover unuploaded WAL writes. |
-| SlateDB | Native AWS S3 WAL, SSTs and manifests; memory caches, no database path or disk mirror. `service.path` is rejected. | Object-store WAL persistence. |
-| Relive | Native CFS/EFS segments, S3 lower levels and DynamoDB metadata. | Forced segment append on CFS (`cfs_segment_append_fsync`). |
+| RocksDB-Cloud | `service.path` on local disk or EFS/NFS; SSTs and MANIFEST in S3. `keep_local_sst_files` controls local SST copies. | Synchronized WAL at `service.path`; recovery from the bucket alone loses writes still in the WAL. |
+| SlateDB | WAL, SSTs and manifests in S3, with memory caches; no `service.path`. | Object-store WAL. |
+| Relive | Segments on CFS/EFS, lower levels in S3, metadata in DynamoDB. | Forced segment append on CFS (`cfs_segment_append_fsync`). |
 
-Both cloud services require `service.wal`; true declares `ACK_WAL`, false declares memory-visible
-`ACK_MEMORY`. It applies to baseline and workload writes. Clean persistence flushes RocksDB-Cloud
-SSTs/MANIFEST or SlateDB L0 SSTs. Buckets must exist. Storage layouts and shared ACK labels do not
-establish equivalent durability.
+RocksDB-Cloud and SlateDB require `service.wal`: `true` acknowledges after the WAL (`ACK_WAL`),
+`false` after the memory write (`ACK_MEMORY`), for baseline and workload alike. Buckets must exist.
+The same ACK label on different storage layouts does not mean equal durability.
 
-RocksDB-Cloud uses EFS as an ordinary mounted path; SIBench adds no EFS implementation or engine
-patch. **Its pinned filesystem's LockFile/UnlockFile are no-ops.** Run exactly one process per
-directory and object prefix and exclude overlapping writers externally. A successful open proves
-neither ownership nor fencing; use the [NFS deployment check](validation.md#nfs-deployment) to
-assess the actual mount.
+**RocksDB-Cloud's pinned filesystem has no-op file locks.** It uses EFS as an ordinary mount; run
+one process per directory and object prefix and keep other writers out yourself, because a
+successful open proves neither ownership nor fencing. The [NFS deployment
+check](validation.md#nfs-deployment) assesses a real mount.
 
-SlateDB uses the upstream S3 client and native conditional create/update for publication and
-fencing. SIBench forwards conditions without extra HEAD requests, lock emulation or another storage
-layer. Only `s3://` is supported. An isolated startup probe checks conflicting creates, stale
-updates and retained values, then deletes its object; failure rejects startup. It needs
-PUT/GET/DELETE and counts toward startup measurements. The probe does not certify cross-process
-fencing or remote durability.
+SlateDB uses the upstream S3 client and its conditional creates and updates for publication and
+fencing; SIBench adds no locking or storage layer of its own, and only `s3://` is supported. At
+startup an isolated probe checks conflicting creates, stale updates and retained values, then
+deletes its object; a failure stops startup. The probe needs PUT, GET and DELETE and does not prove
+cross-process fencing or remote durability.
 
-Cache settings are not total RSS limits. Memtables, runtimes, metadata and clients also consume
-memory. RocksDB background flush/compaction `-1` means automatic; explicit limits override
-`max_background_jobs`. SlateDB's compaction setting controls both coordinator and worker limits; its
-async runtime has no threads of its own, so `runtime_worker_threads` sets the Tokio workers that run its WAL,
-flush, compaction and scan reads (`-1` = all cores visible to the process). Its `object_store_max_retries` is an outer operation retry
-count, separate from native HTTP retries and unrelated to unknown-outcome business RPC retries.
-Version lookups use bounded cursors; point-lookup Bloom benefits cannot be assumed.
+Cache settings do not bound total memory: memtables, runtimes, metadata and clients use memory too.
+RocksDB background flush and compaction settings of `-1` mean automatic, and explicit values
+override `max_background_jobs`. SlateDB's compaction setting limits both coordinator and workers;
+`runtime_worker_threads` sets the Tokio workers that run its WAL, flush, compaction and scan reads
+(`-1` uses every visible core); `object_store_max_retries` retries whole storage operations,
+separate from native HTTP retries and unrelated to business RPCs. Version lookups use bounded
+cursors, so point-lookup Bloom filter gains cannot be assumed.
 
 ### Relive
 
-The [Relive client](../index/relive/README.md) runs embedded in the service. The [client
-YAML](../config/index/relive-client.yaml) owns storage and metadata settings. `service.clients`
-opens independent clients sharing one bounded read cache; requests rotate among them and use one
-shard. Initial writes wait for segment eligibility; spares prepare in the background. See the
-upstream [read architecture](../index/relive/docs/architecture.md#read).
+The [Relive client](../index/relive/README.md) runs embedded in the service, configured by its
+[client YAML](../config/index/relive-client.yaml). `service.clients` opens independent clients that
+share one bounded read cache; requests rotate among them and use one shard. See Relive's
+[read architecture](../index/relive/docs/architecture.md#read).
 
-Keys encode as hex of `00 ++ key` to preserve unsigned order and empty keys. Limits are 65,535 key
-bytes and 65,536 value bytes. Batches split at 10,000 rows or about seven eighths of
-`max_record_bytes` (7 MiB by default). Each part is atomic; later failure may leave earlier parts
-written. The adapter does not retry. Private writes remain request-scoped. Callers without binding
-reserve `ordinary-callers` and their value mode on first access; a different Trace then fails.
+Keys are stored as the hex of `00 ++ key`, which keeps unsigned order and empty keys; keys hold at
+most 65,535 bytes and values 65,536. Batches split at 10,000 rows or about seven eighths of
+`max_record_bytes` (7 MiB by default); each part is atomic, so a later failure can leave earlier
+parts written. Relive acknowledges after a durable append (`ACK_WAL`), so flush does nothing.
+Statistics aggregate all clients. Run Relive [maintenance](../index/relive/README.md#maintenance)
+separately with the same client configuration; moving data to L1 needs `object_store`. Because that
+job reads only the client YAML, the YAML, not the runtime, holds Relive's object-storage and
+DynamoDB connections, with credential variable names as everywhere else. See [Relive
+validation](validation.md#relive).
 
-Relive reports `ACK_WAL`; `flush` is a no-op because writes wait for durable append. Statistics
-aggregate clients and process-wide cache/I/O measurements. Run upstream
-[maintenance](../index/relive/README.md#maintenance) separately with the same client configuration;
-lowering to L1 needs `object_store`. See [Relive validation](validation.md#relive).
+## Compare services fairly
 
-## Comparison requirements
+Use one Trace, value encoding, index selection, replay configuration and outer CPU and memory budget
+for every service. The templates use one AWS region: RocksDB-Cloud on EFS and S3, SlateDB on S3,
+Relive on EFS, S3 and DynamoDB. RocksDB-Cloud on local disk is a different deployment, and equal
+worker or cache settings alone do not make resources equal.
 
-Use one immutable Trace, value mode, index selection, replay settings and external CPU and memory
-budget across services. Templates select one AWS region: RocksDB-Cloud with EFS/S3, SlateDB with S3,
-Relive with EFS/S3/DynamoDB. RocksDB-Cloud on local disk is a separate deployment. Equal worker
-counts or caches alone do not establish resource parity.
+- Keep source, build and input identities, effective configurations, mount options, region,
+  instance shape and same-run resource samples with every result.
+- Apply CPU and memory limits to the whole process group or container: JVM, native memory, page
+  cache and Relive maintenance.
+- Include sealing, rotation, flush, compaction, backlog, drain, S3 traffic and DynamoDB capacity and
+  throttling in sustained measurements; label foreground-only runs.
+- Align cache conditions and repeat independent runs. Measure ACK latency, remote durability and
+  cross-instance visibility separately, even when every service reports `ACK_WAL`.
+- Run the [value and order oracle](validation.md#service-values) on every actual configuration, and
+  include PostgreSQL or YCSB Traces: Pixels Traces contain no Scans.
 
-- Keep source/build/input identities, effective configs, mount options, region,
-  instance shape and same-run resource samples with each result.
-- Apply CPU/memory limits to the complete process group or container, including JVM,
-  native allocations, page cache and Relive maintenance.
-- Include sealing, rotation, flush/compaction, backlog, drain, S3 traffic and DynamoDB
-  calls/capacity/throttling in sustained measurements. Label maintenance-disabled
-  foreground-only runs separately.
-- Align cache conditions and repeat independent runs. Compare memory and durable ACKs
-  separately; measure ACK latency, remote persistence and cross-instance visibility
-  separately even when every service reports `ACK_WAL`.
-- Run the [value/order oracle](validation.md#service-values) on each actual configuration.
-  Include PG/YCSB Scan and Delete workloads: Pixels Get/Put alone does not cover them.
-
-[Replay plots](../graph/README.md#replay-performance) reject mismatched Trace identities, value
-modes, source-version coverage, replay settings and ACK/WAL policies. Deployment resource parity and
-recovery still require independent evidence.
+[Replay plots](../graph/README.md) reject reports with mismatched Trace identities, value encodings,
+version coverage, replay settings or ACK and WAL policies. Resource parity and recovery still need
+their own evidence.

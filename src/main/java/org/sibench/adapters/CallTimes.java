@@ -3,8 +3,8 @@ package org.sibench.adapters;
 import java.util.concurrent.atomic.AtomicLongArray;
 
 /**
- * Cumulative call durations in the object-request statistics layout (count, failed, bytes, microseconds,
- * then 32 power-of-two microsecond buckets), so {@link #describe} renders it.
+ * Cumulative call durations in the object-request statistics layout (count, failed, bytes,
+ * microseconds, then 32 power-of-two microsecond buckets), so {@link #describe} renders it.
  */
 final class CallTimes {
     private final AtomicLongArray counts = new AtomicLongArray(36);
@@ -14,7 +14,8 @@ final class CallTimes {
         counts.incrementAndGet(0);
         if (!ok) counts.incrementAndGet(1);
         counts.addAndGet(3, micros);
-        counts.incrementAndGet(4 + Math.min(31, micros == 0 ? 0 : 64 - Long.numberOfLeadingZeros(micros - 1)));
+        counts.incrementAndGet(
+                4 + Math.min(31, micros == 0 ? 0 : 64 - Long.numberOfLeadingZeros(micros - 1)));
     }
 
     long[] snapshot() {
@@ -30,13 +31,30 @@ final class CallTimes {
         upperBounds[31] = Long.MAX_VALUE;
         long samples = java.util.Arrays.stream(buckets).sum();
         return java.util.Map.of(
-                "requests", counts[0], "failed", counts[1], "bytes", counts[2], "micros", counts[3],
-                "latency_micros", java.util.Map.of(
-                        "samples", samples, "bucket_counts", buckets,
-                        "bucket_upper_bounds", upperBounds, "overflow_after", 1L << 30,
-                        "p50_upper_bound", latencyBound(buckets, samples, 50),
-                        "p95_upper_bound", latencyBound(buckets, samples, 95),
-                        "p99_upper_bound", latencyBound(buckets, samples, 99)));
+                "requests",
+                counts[0],
+                "failed",
+                counts[1],
+                "bytes",
+                counts[2],
+                "micros",
+                counts[3],
+                "latency_micros",
+                java.util.Map.of(
+                        "samples",
+                        samples,
+                        "bucket_counts",
+                        buckets,
+                        "bucket_upper_bounds",
+                        upperBounds,
+                        "overflow_after",
+                        1L << 30,
+                        "p50_upper_bound",
+                        latencyBound(buckets, samples, 50),
+                        "p95_upper_bound",
+                        latencyBound(buckets, samples, 95),
+                        "p99_upper_bound",
+                        latencyBound(buckets, samples, 99)));
     }
 
     private static long latencyBound(long[] buckets, long samples, int percentile) {

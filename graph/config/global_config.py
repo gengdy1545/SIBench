@@ -1,21 +1,24 @@
-"""Shared data locations, analysis settings and appearance for SIBench figures."""
+"""Shared paths, access-table processing settings and style for SIBench figures."""
 
 SIBENCH_JAR = "build/sibench/sibench.jar"
 RUNTIME_CONFIG = "config/sibench.yaml"
 ANALYSIS_DIRECTORY = "results/analysis/trace"
 PLOT_DIRECTORY = "results/plots/trace"
-REPLAY_PLOT_DIRECTORY = "results/plots/replay"
 
-# Shared selection and display order for analysis preparation and comparison plots.
-# Names resolve through RUNTIME_CONFIG; replay reports use the same names.
-TRACES = [
-    {"name": "hybench-xp", "label": "HyBench-XP (AT)"},
-    {"name": "sysbench-read-write", "label": "Sysbench RW"},
-    {"name": "sysbench-no-selects", "label": "Sysbench no SELECTs"},
-    *[{"name": "ycsb-" + c, "label": "YCSB-" + c.upper()} for c in "abcdef"],
-]
+# Insertion order gives display precedence to entries present in the runtime.
+TRACE_LABELS = {
+    "hybench-tp": "HyBench-TP",
+    "hybench-xp": "HyBench-XP (AT)",
+    "sysbench-read-write": "Sysbench RW",
+    "sysbench-no-selects": "Sysbench no SELECTs",
+    **{f"ycsb-{letter}": f"YCSB-{letter.upper()}" for letter in "abcdef"},
+}
 
-# Figure widths in inches, following retina-graph's layout constants.
+ACCESS_CHUNK_ROWS = 1_000_000
+SORT_MEMORY = "512M"
+SORT_PARALLELISM = 4
+
+# Figure widths in inches.
 SINGLE_COLUMN_WIDTH = 3.3374
 DOUBLE_COLUMN_WIDTH = 2 * SINGLE_COLUMN_WIDTH
 # Outer layout padding around labels and legends, in millimeters.
@@ -40,6 +43,9 @@ BACKGROUND_COLOR = "white"
 MUTED_TEXT_COLOR = "0.4"
 LINE_WIDTH = 1.8
 HEATMAP_COLOR_MAP = "magma"
+CURVE_COLOR_MAP = "tab10"
+CURVE_LINE_STYLES = ("-", "--", "-.", ":")
+FRACTION_LIMITS = (0, 1)
 OUTPUT_FORMATS = ("pdf", "png")
 SAVE_PARAMS = {"dpi": 300, "facecolor": BACKGROUND_COLOR}
 
@@ -47,6 +53,7 @@ SAVE_PARAMS = {"dpi": 300, "facecolor": BACKGROUND_COLOR}
 def apply_style():
     import matplotlib as mpl
 
+    mpl.use("Agg")
     mpl.rcParams.update({
         "font.family": FONT_FAMILY,
         "font.size": BASE_FONT_SIZE,

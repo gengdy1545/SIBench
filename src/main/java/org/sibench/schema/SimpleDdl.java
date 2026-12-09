@@ -1,9 +1,8 @@
 package org.sibench.schema;
 
-import org.sibench.schema.SourceSchema.*;
-
 import java.io.IOException;
 import java.util.*;
+import org.sibench.schema.SourceSchema.*;
 
 /** Tokenized grammar limited to the pinned HyBench table/index/sequence declarations. */
 final class SimpleDdl {

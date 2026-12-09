@@ -18,8 +18,8 @@ import java.util.PriorityQueue;
 /**
  * Sorts (key, value) records by the unsigned bytes of the key in memory bounded by a byte budget:
  * records collect in memory, a full buffer is written out as a sorted run, and {@link #sorted}
- * merges the runs and the remaining buffer. Records with equal keys come out in insertion order,
- * so the result depends only on the records and never on how they were spilled.
+ * merges the runs and the remaining buffer. Records with equal keys come out in insertion order, so
+ * the result depends only on the records and never on how they were spilled.
  */
 public final class ExternalSort implements AutoCloseable {
     /** Per-record bookkeeping charged to the budget on top of the key and value bytes. */
@@ -122,10 +122,14 @@ public final class ExternalSort implements AutoCloseable {
                 current = null;
                 return false;
             }
-            int keyLength = first << 24 | in.readUnsignedByte() << 16
-                    | in.readUnsignedByte() << 8 | in.readUnsignedByte();
+            int keyLength =
+                    first << 24
+                            | in.readUnsignedByte() << 16
+                            | in.readUnsignedByte() << 8
+                            | in.readUnsignedByte();
             int valueLength = in.readInt();
-            if (keyLength < 0 || valueLength < 0) throw new IOException("Negative sort record length");
+            if (keyLength < 0 || valueLength < 0)
+                throw new IOException("Negative sort record length");
             long order = in.readLong();
             byte[] key = new byte[keyLength], value = new byte[valueLength];
             in.readFully(key);
@@ -227,7 +231,8 @@ public final class ExternalSort implements AutoCloseable {
         private void choose() throws IOException {
             if (fromRuns == null && fromMemory == null) {
                 head = null;
-            } else if (fromMemory == null || fromRuns != null && ORDER.compare(fromRuns, fromMemory) <= 0) {
+            } else if (fromMemory == null
+                    || fromRuns != null && ORDER.compare(fromRuns, fromMemory) <= 0) {
                 head = fromRuns;
                 fromRuns = runs.next();
             } else {

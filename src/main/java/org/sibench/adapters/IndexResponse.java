@@ -4,7 +4,8 @@ import com.google.protobuf.ByteString;
 import java.util.List;
 
 /** Internal execution completion; data RPCs use their own response messages. */
-public record IndexResponse(IndexStatus status, String message, List<ByteString> values, boolean more) {
+public record IndexResponse(
+        IndexStatus status, String message, List<ByteString> values, boolean more) {
     public IndexResponse {
         values = List.copyOf(values);
     }

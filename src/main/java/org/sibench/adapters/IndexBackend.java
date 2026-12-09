@@ -1,19 +1,18 @@
 package org.sibench.adapters;
 
 import com.google.protobuf.ByteString;
-import org.sibench.adapters.proto.GetRequest;
-import org.sibench.adapters.proto.ScanRequest;
-import org.sibench.adapters.proto.Mutation;
-
 import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import org.sibench.adapters.proto.GetRequest;
+import org.sibench.adapters.proto.Mutation;
+import org.sibench.adapters.proto.ScanRequest;
 
 /**
- * A KV index service implementation behind the SIBench index protocol (proto). It owns
- * its physical layout; the semantics are docs/index-service.md. Implementations may be
- * called concurrently and must be thread-safe; replay waits for the relevant write ACKs
- * before dispatching a read. Requests arrive validated by {@link IndexExecution}.
+ * A KV index service implementation behind the SIBench index protocol (proto). It owns its physical
+ * layout; the semantics are docs/index-service.md. Implementations may be called concurrently and
+ * must be thread-safe; replay waits for the relevant write ACKs before dispatching a read. Requests
+ * arrive validated by {@link IndexExecution}.
  */
 public interface IndexBackend extends AutoCloseable {
     IndexDescription describe();
@@ -24,9 +23,10 @@ public interface IndexBackend extends AutoCloseable {
     }
 
     /**
-     * Success acknowledges every write at the declared durability, without an atomicity promise.
-     * A synchronous binding may perform the work before returning a completed future; a remote binding
-     * may return while transport is pending. Only successful completion establishes visibility.
+     * Success acknowledges every write at the declared durability, without an atomicity promise. A
+     * synchronous binding may perform the work before returning a completed future; a remote
+     * binding may return while transport is pending. Only successful completion establishes
+     * visibility.
      */
     CompletableFuture<Void> writeBatchAsync(List<Mutation> writes) throws IOException;
 
@@ -42,15 +42,23 @@ public interface IndexBackend extends AutoCloseable {
     /** The visible entries of a half-open byte range, at most its limit. */
     void scan(ScanRequest scan, ValueSink sink) throws IOException;
 
-    /** Persists completed writes; the caller must drain outstanding write futures before final persistence. */
+    /**
+     * Persists completed writes; the caller must drain outstanding write futures before final
+     * persistence.
+     */
     void flush() throws IOException;
 
-    /** Optional engine measurements. The service owns call timings and statistics output for every backend. */
-    default java.util.Map<String, Object> statistics() throws IOException { return java.util.Map.of(); }
+    /**
+     * Optional engine measurements. The service owns call timings and statistics output for every
+     * backend.
+     */
+    default java.util.Map<String, Object> statistics() throws IOException {
+        return java.util.Map.of();
+    }
 
     /**
-     * Binds the index to the trace it holds: recorded on first use, durable after the next
-     * {@link #flush()}; any other binding is refused.
+     * Binds the index to the trace it holds: recorded on first use, durable after the next {@link
+     * #flush()}; any other binding is refused.
      */
     void bind(String binding) throws IOException;
 

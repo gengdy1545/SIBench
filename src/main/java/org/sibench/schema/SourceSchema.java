@@ -2,7 +2,6 @@ package org.sibench.schema;
 
 import static org.sibench.config.ConfigValues.*;
 
-
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -47,7 +46,8 @@ public final class SourceSchema {
             Path source,
             List<Table> tables,
             Map<String, String> fingerprints,
-            Map<String, Object> nativeConfig) throws IOException {
+            Map<String, Object> nativeConfig)
+            throws IOException {
         this(
                 benchmark,
                 source,
@@ -66,16 +66,28 @@ public final class SourceSchema {
             List<Table> tables,
             Map<String, String> fingerprints,
             List<Index> secondaryOrder,
-            Map<String, Object> nativeConfig) throws IOException {
+            Map<String, Object> nativeConfig)
+            throws IOException {
         this(benchmark, source, tables, fingerprints, secondaryOrder, nativeConfig, null);
     }
 
-    private SourceSchema(String benchmark, Path source, List<Table> tables, Map<String, String> fingerprints,
-            List<Index> secondaryOrder, Map<String, Object> nativeConfig, String capturedCommit) throws IOException {
+    private SourceSchema(
+            String benchmark,
+            Path source,
+            List<Table> tables,
+            Map<String, String> fingerprints,
+            List<Index> secondaryOrder,
+            Map<String, Object> nativeConfig,
+            String capturedCommit)
+            throws IOException {
         this.benchmark = benchmark;
         try {
-            this.sourceCommit = capturedCommit != null ? capturedCommit : Files.exists(source.resolve(".git"))
-                    ? git(source, "rev-parse", "HEAD") : "unverified";
+            this.sourceCommit =
+                    capturedCommit != null
+                            ? capturedCommit
+                            : Files.exists(source.resolve(".git"))
+                                    ? git(source, "rev-parse", "HEAD")
+                                    : "unverified";
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new IOException("Interrupted reading source identity", interrupted);
@@ -91,16 +103,31 @@ public final class SourceSchema {
                         : Collections.unmodifiableMap(new LinkedHashMap<>(nativeConfig));
     }
 
-    /** Layout and provenance bound by a published CDC artifact, independent of a source checkout. */
-    public static SourceSchema captured(Path ddl, String sourceCommit, String expectedDigest, String benchmark) throws IOException {
-        require(Set.of("hybench", "sysbench").contains(benchmark), "Unsupported captured benchmark");
+    /**
+     * Layout and provenance bound by a published CDC artifact, independent of a source checkout.
+     */
+    public static SourceSchema captured(
+            Path ddl, String sourceCommit, String expectedDigest, String benchmark)
+            throws IOException {
+        require(
+                Set.of("hybench", "sysbench").contains(benchmark),
+                "Unsupported captured benchmark");
         byte[] bytes;
-        try (var input = Files.newInputStream(ddl)) { bytes = input.readNBytes((16 << 20) + 1); }
+        try (var input = Files.newInputStream(ddl)) {
+            bytes = input.readNBytes((16 << 20) + 1);
+        }
         String digest = HexFormat.of().formatHex(org.sibench.config.Digests.digest().digest(bytes));
-        if (bytes.length > 16 << 20 || !digest.equals(expectedDigest)) throw new IOException("Captured source DDL changed");
+        if (bytes.length > 16 << 20 || !digest.equals(expectedDigest))
+            throw new IOException("Captured source DDL changed");
         var layout = SimpleDdl.read(new String(bytes, StandardCharsets.UTF_8), "");
-        return new SourceSchema(benchmark, ddl.getParent(), layout.tables(),
-                Map.of("schema.sql", digest), List.of(), null, sourceCommit);
+        return new SourceSchema(
+                benchmark,
+                ddl.getParent(),
+                layout.tables(),
+                Map.of("schema.sql", digest),
+                List.of(),
+                null,
+                sourceCommit);
     }
 
     public static SourceSchema read(Path root, Map<String, Object> config)
@@ -213,7 +240,11 @@ public final class SourceSchema {
                                     new Index("k_" + i, "k", false))));
         }
         return new SourceSchema(
-                "sysbench", source, tables, hashes(source, "src/lua/oltp_common.lua"), nativeConfig);
+                "sysbench",
+                source,
+                tables,
+                hashes(source, "src/lua/oltp_common.lua"),
+                nativeConfig);
     }
 
     private static String git(Path source, String... args)
@@ -241,12 +272,16 @@ public final class SourceSchema {
         } catch (ExecutionException unreadable) {
             throw new IOException("Cannot verify source: exit " + status, unreadable.getCause());
         }
-        throw new IOException("Cannot verify source: exit " + status + (diagnostic.isEmpty() ? "" : ": " + diagnostic));
+        throw new IOException(
+                "Cannot verify source: exit "
+                        + status
+                        + (diagnostic.isEmpty() ? "" : ": " + diagnostic));
     }
 
     private static Map<String, String> hashes(Path source, String... paths) throws IOException {
         var result = new LinkedHashMap<String, String>();
-        for (String path : paths) result.put(path, org.sibench.config.Digests.sha256(source.resolve(path)));
+        for (String path : paths)
+            result.put(path, org.sibench.config.Digests.sha256(source.resolve(path)));
         return result;
     }
 

@@ -2,15 +2,12 @@ package org.sibench.trace;
 
 import static org.junit.Assert.*;
 
+import java.sql.*;
+import java.util.*;
 import org.junit.Test;
 import org.sibench.generation.PostgresFixture;
 
-import java.sql.*;
-import java.util.*;
-
-/**
- * Differential check against PostgreSQL SQL ordering, independent of the Trace projection.
- */
+/** Differential check against PostgreSQL SQL ordering, independent of the Trace projection. */
 public class IndexKeyOrderTest extends PostgresFixture {
     @Test
     public void encodedOrderMatchesPostgresOrder() throws Exception {
@@ -42,7 +39,9 @@ public class IndexKeyOrderTest extends PostgresFixture {
                                                     random.nextInt(24),
                                                     random.nextInt(60),
                                                     random.nextInt(60),
-                                                    random.nextInt(3) == 0 ? 0 : random.nextInt(1_000_000)));
+                                                    random.nextInt(3) == 0
+                                                            ? 0
+                                                            : random.nextInt(1_000_000)));
                     var text = new StringBuilder();
                     for (int k = random.nextInt(6); k > 0; k--)
                         text.append(alphabet.charAt(random.nextInt(alphabet.length())));
@@ -77,9 +76,7 @@ public class IndexKeyOrderTest extends PostgresFixture {
                         Map.Entry.<IndexKey, Integer>comparingByKey()
                                 .thenComparing(Map.Entry.comparingByValue()));
                 assertEquals(
-                        column[0],
-                        expected,
-                        encoded.stream().map(Map.Entry::getValue).toList());
+                        column[0], expected, encoded.stream().map(Map.Entry::getValue).toList());
             }
         }
     }

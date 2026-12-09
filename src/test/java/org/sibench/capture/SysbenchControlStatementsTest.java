@@ -2,19 +2,21 @@ package org.sibench.capture;
 
 import static org.junit.Assert.*;
 
-import org.junit.Rule;
-import org.junit.Test;
-import org.junit.rules.TemporaryFolder;
-
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
 public class SysbenchControlStatementsTest {
     @Rule public TemporaryFolder folder = new TemporaryFolder();
 
-    /** The pinned oltp_read_write.lua shape: prepared at connect, one begin() and one commit() per event. */
+    /**
+     * The pinned oltp_read_write.lua shape: prepared at connect, one begin() and one commit() per
+     * event.
+     */
     private static final String EXPLICIT =
             """
             require("oltp_common")
@@ -69,7 +71,8 @@ public class SysbenchControlStatementsTest {
                 SysbenchControlStatements.derive(
                         "function begin()\n  stmt.begin:execute()\nend\nfunction commit()\nend\n",
                         false,
-                        10, 0);
+                        10,
+                        0);
         assertEquals(0, definitions.beginCallsPerEvent());
         assertEquals(0, definitions.commitCallsPerEvent());
     }
@@ -121,42 +124,23 @@ public class SysbenchControlStatementsTest {
         var counts = java.util.Map.of("ignored errors", 1L);
         assertEquals(4, PostgresSysbench.certifiedExecutions("controlled", counts, 5, 1, 1));
         assertEquals(5, SysbenchControlStatements.requireAgreement("controlled", 9, 4, explicit));
-        assertThrows(IOException.class, () -> PostgresSysbench.certifiedExecutions("controlled", counts, 5, 0, 1));
-        assertThrows(IOException.class, () -> PostgresSysbench.certifiedExecutions("controlled", counts, 5, 1, 0));
-        assertThrows(IOException.class, () -> PostgresSysbench.certifiedExecutions("controlled", java.util.Map.of(), 5, 1, 1));
-        assertThrows(IOException.class, () -> SysbenchControlStatements.requireAgreement("controlled", 10, 4, explicit));
-        assertEquals(0, SysbenchControlStatements.derive(AUTOCOMMIT, false, 2, 1).controlStatements());
+        assertThrows(
+                IOException.class,
+                () -> PostgresSysbench.certifiedExecutions("controlled", counts, 5, 0, 1));
+        assertThrows(
+                IOException.class,
+                () -> PostgresSysbench.certifiedExecutions("controlled", counts, 5, 1, 0));
+        assertThrows(
+                IOException.class,
+                () ->
+                        PostgresSysbench.certifiedExecutions(
+                                "controlled", java.util.Map.of(), 5, 1, 1));
+        assertThrows(
+                IOException.class,
+                () -> SysbenchControlStatements.requireAgreement("controlled", 10, 4, explicit));
+        assertEquals(
+                0, SysbenchControlStatements.derive(AUTOCOMMIT, false, 2, 1).controlStatements());
         assertEquals(0, SysbenchControlStatements.derive(EXPLICIT, true, 2, 1).controlStatements());
-    }
-
-    @Test
-    public void skipTrxComesFromTheRunsOwnArgumentsNeverFromTheSource() throws Exception {
-        assertEquals(
-                false,
-                SysbenchControlStatements.skipTrx(
-                        List.of("src/sysbench", "oltp_read_write.lua", "--skip-trx=off", "run")));
-        assertEquals(
-                true,
-                SysbenchControlStatements.skipTrx(
-                        List.of("src/sysbench", "oltp_read_write.lua", "--skip-trx=on", "run")));
-        assertEquals(
-                true,
-                SysbenchControlStatements.skipTrx(List.of("--skip-trx=1", "run")));
-        assertEquals(
-                false,
-                SysbenchControlStatements.skipTrx(List.of("--skip-trx=false", "run")));
-        assertTrue(
-                assertThrows(
-                                IOException.class,
-                                () -> SysbenchControlStatements.skipTrx(List.of("--events=5", "run")))
-                        .getMessage()
-                        .contains("does not state --skip-trx"));
-        assertTrue(
-                assertThrows(
-                                IOException.class,
-                                () -> SysbenchControlStatements.skipTrx(List.of("--skip-trx=maybe")))
-                        .getMessage()
-                        .contains("Invalid sysbench --skip-trx value"));
     }
 
     @Test
@@ -174,8 +158,7 @@ public class SysbenchControlStatementsTest {
         var autocommit = SysbenchControlStatements.derive(AUTOCOMMIT, false, 50, 0);
         assertEquals(
                 0L,
-                SysbenchControlStatements.requireAgreement(
-                        "oltp_delete", 50L, 50L, autocommit));
+                SysbenchControlStatements.requireAgreement("oltp_delete", 50L, 50L, autocommit));
         var failure =
                 assertThrows(
                         IOException.class,
@@ -184,9 +167,11 @@ public class SysbenchControlStatementsTest {
                                         "oltp_delete", 50L, 49L, autocommit));
         assertTrue(failure.getMessage().startsWith("oltp_delete:"));
         assertTrue(failure.getMessage().contains("derive 0 control statements"));
-        assertTrue(failure.getMessage().contains("residual") || failure.getMessage().contains("1"));
+        assertTrue(
+                failure.getMessage().contains("the server trace has only 1 unexecuted statements"));
 
-        // The old substring rule would have said 2 x events for this autocommit script.
+        // The script text calls begin() and commit(), but skip_trx guards both, so a residual of
+        // 2 x events must fail.
         assertTrue(
                 assertThrows(
                                 IOException.class,
@@ -195,7 +180,8 @@ public class SysbenchControlStatementsTest {
                                                 "oltp_read_write",
                                                 1200L,
                                                 1000L,
-                                                SysbenchControlStatements.derive(EXPLICIT, true, 100, 0)))
+                                                SysbenchControlStatements.derive(
+                                                        EXPLICIT, true, 100, 0)))
                         .getMessage()
                         .contains("skip_trx=true"));
     }

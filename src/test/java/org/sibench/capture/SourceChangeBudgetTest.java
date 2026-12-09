@@ -29,30 +29,48 @@ public class SourceChangeBudgetTest {
         return temporary.newFolder().toPath().resolve("budget.stop");
     }
 
-    @Test public void targetAndMarginRoundUpToWholeChanges() throws Exception {
+    @Test
+    public void targetAndMarginRoundUpToWholeChanges() throws Exception {
         var native_ = config(10, Map.of("tp", 1354));
         // 1,000,000 operations at 1.354 per change, plus a 10% supply margin.
         assertEquals(812408, SourceChangeBudget.of(native_, "tp", 1_000_000, stop()).bound());
-        assertEquals(1000, SourceChangeBudget.of(config(0, Map.of("tp", 1000)), "tp", 1000, stop()).bound());
+        assertEquals(
+                1000,
+                SourceChangeBudget.of(config(0, Map.of("tp", 1000)), "tp", 1000, stop()).bound());
         var disabled = SourceChangeBudget.of(native_, "tp", 0, stop());
         assertFalse(disabled.enabled());
         assertEquals(0, disabled.bound());
         assertNull(disabled.stop());
     }
 
-    @Test public void anUncalibratedWorkloadIsRefusedRatherThanEstimated() throws Exception {
+    @Test
+    public void anUncalibratedWorkloadIsRefusedRatherThanEstimated() throws Exception {
         var native_ = config(10, Map.of("tp", 1354));
         Path stop = stop();
-        var failure = assertThrows(IllegalArgumentException.class, () -> SourceChangeBudget.of(native_, "xp", 1_000_000, stop));
-        assertTrue(failure.getMessage(), failure.getMessage().contains("operations_per_1000_changes.xp"));
-        assertThrows(IllegalArgumentException.class, () -> SourceChangeBudget.validate(config(10, Map.of("at", 10))));
-        assertThrows(IllegalArgumentException.class, () -> SourceChangeBudget.validate(config(-1, Map.of("tp", 1354))));
-        assertThrows(IllegalArgumentException.class, () -> SourceChangeBudget.validate(config(10, Map.of("tp", 0))));
-        assertThrows(IllegalArgumentException.class, () -> SourceChangeBudget.validate(config(10, Map.of())));
+        var failure =
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> SourceChangeBudget.of(native_, "xp", 1_000_000, stop));
+        assertTrue(
+                failure.getMessage(),
+                failure.getMessage().contains("operations_per_1000_changes.xp"));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> SourceChangeBudget.validate(config(10, Map.of("at", 10))));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> SourceChangeBudget.validate(config(-1, Map.of("tp", 1354))));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> SourceChangeBudget.validate(config(10, Map.of("tp", 0))));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> SourceChangeBudget.validate(config(10, Map.of())));
         SourceChangeBudget.validate(config(10, Map.of("tp", 1354, "xp", 1721)));
     }
 
-    @Test public void theStopFileAppearsOnceTheCapturedChangesReachTheBound() throws Exception {
+    @Test
+    public void theStopFileAppearsOnceTheCapturedChangesReachTheBound() throws Exception {
         Path stop = stop();
         // 1000 operations at 1.0 per change without margin: a 1000-change bound.
         var budget = SourceChangeBudget.of(config(0, Map.of("tp", 1000)), "tp", 1000, stop);
@@ -68,10 +86,12 @@ public class SourceChangeBudgetTest {
         assertEquals(true, report.get("stopped_on_budget"));
     }
 
-    @Test public void aBoundedRunMustReachItsStopCondition() throws Exception {
+    @Test
+    public void aBoundedRunMustReachItsStopCondition() throws Exception {
         var budget = SourceChangeBudget.of(config(0, Map.of("tp", 1000)), "tp", 1000, stop());
         budget.observe(changes(400));
-        var failure = assertThrows(IllegalArgumentException.class, () -> budget.accounting(changes(400)));
+        var failure =
+                assertThrows(IllegalArgumentException.class, () -> budget.accounting(changes(400)));
         assertTrue(failure.getMessage(), failure.getMessage().contains("400 / 1000"));
         // A duration-controlled run has no change budget to satisfy.
         var unbounded = SourceChangeBudget.of(config(0, Map.of("tp", 1000)), "tp", 0, stop());

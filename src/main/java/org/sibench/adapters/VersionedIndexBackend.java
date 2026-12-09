@@ -1,12 +1,6 @@
 package org.sibench.adapters;
 
-import org.sibench.config.ObjectStore;
-
 import com.google.protobuf.ByteString;
-
-import org.sibench.adapters.proto.*;
-import org.sibench.state.ByteKeys;
-
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -15,8 +9,14 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import org.sibench.adapters.proto.*;
+import org.sibench.config.ObjectStore;
+import org.sibench.state.ByteKeys;
 
-/** Versioned opaque KV over an ordered store. Escaped keys delimit histories, including key prefixes. */
+/**
+ * Versioned opaque KV over an ordered store. Escaped keys delimit histories, including key
+ * prefixes.
+ */
 public final class VersionedIndexBackend implements IndexBackend {
     private static final int VERSION = 8;
     private static final byte[] VALUE_KIND = metadata("value_kind"),
@@ -37,7 +37,11 @@ public final class VersionedIndexBackend implements IndexBackend {
     }
 
     /** A new, empty rocksdb-cloud index: local files in {@code path}, objects in the store. */
-    static VersionedIndexBackend cloud(Path path, ValueKind valueKind, ObjectStore objects, boolean wal,
+    static VersionedIndexBackend cloud(
+            Path path,
+            ValueKind valueKind,
+            ObjectStore objects,
+            boolean wal,
             CloudEngineOptions.RocksDbCloud options)
             throws IOException {
         prepare(path, valueKind);
@@ -54,18 +58,28 @@ public final class VersionedIndexBackend implements IndexBackend {
      * A rocksdb-cloud index reopened from its local files, or, when {@code path} does not exist,
      * from the bucket alone (a cold start).
      */
-    static VersionedIndexBackend openCloud(Path path, ValueKind valueKind, ObjectStore objects, boolean wal,
+    static VersionedIndexBackend openCloud(
+            Path path,
+            ValueKind valueKind,
+            ObjectStore objects,
+            boolean wal,
             CloudEngineOptions.RocksDbCloud options)
             throws IOException {
         Files.createDirectories(path.getParent());
         return reopened(CloudRocksStore.open(path, objects, wal, options), valueKind);
     }
 
-    static VersionedIndexBackend slate(ValueKind valueKind, ObjectStore objects,
-            boolean reopen, boolean wal, CloudEngineOptions.SlateDb options) throws IOException {
+    static VersionedIndexBackend slate(
+            ValueKind valueKind,
+            ObjectStore objects,
+            boolean reopen,
+            boolean wal,
+            CloudEngineOptions.SlateDb options)
+            throws IOException {
         if (valueKind != ValueKind.LOCATOR && valueKind != ValueKind.ROW_ID)
             throw new IOException("Unknown value kind");
-        return reopen ? reopened(SlateDbStore.open(objects, wal, options), valueKind)
+        return reopen
+                ? reopened(SlateDbStore.open(objects, wal, options), valueKind)
                 : created(SlateDbStore.create(objects, wal, options), valueKind);
     }
 
@@ -81,7 +95,11 @@ public final class VersionedIndexBackend implements IndexBackend {
         try {
             store.put(VALUE_KIND, new byte[] {valueKindByte(valueKind)});
         } catch (IOException | RuntimeException error) {
-            try { store.close(); } catch (IOException | RuntimeException cleanup) { error.addSuppressed(cleanup); }
+            try {
+                store.close();
+            } catch (IOException | RuntimeException cleanup) {
+                error.addSuppressed(cleanup);
+            }
             throw error;
         }
         return new VersionedIndexBackend(store, valueKind);
@@ -97,20 +115,28 @@ public final class VersionedIndexBackend implements IndexBackend {
             try (var entries = store.cursor(prefix, ByteKeys.successor(prefix))) {
                 entries.seek(prefix);
                 while (entries.valid()) {
-                    if (!Arrays.equals(entries.key(), VALUE_KIND) && !Arrays.equals(entries.key(), TRACE_BINDING))
+                    if (!Arrays.equals(entries.key(), VALUE_KIND)
+                            && !Arrays.equals(entries.key(), TRACE_BINDING))
                         throw new IOException("Unsupported index metadata");
                     entries.next();
                 }
             }
             return new VersionedIndexBackend(store, valueKind);
         } catch (IOException | RuntimeException error) {
-            try { store.close(); } catch (IOException | RuntimeException cleanup) { error.addSuppressed(cleanup); }
+            try {
+                store.close();
+            } catch (IOException | RuntimeException cleanup) {
+                error.addSuppressed(cleanup);
+            }
             throw error;
         }
     }
 
     private static byte valueKindByte(ValueKind kind) {
-        return switch (kind) { case LOCATOR -> 1; case ROW_ID -> 2; };
+        return switch (kind) {
+            case LOCATOR -> 1;
+            case ROW_ID -> 2;
+        };
     }
 
     private static byte[] metadata(String name) {
@@ -120,7 +146,13 @@ public final class VersionedIndexBackend implements IndexBackend {
 
     @Override
     public IndexDescription describe() {
-        return new IndexDescription(store.name(), valueKind, store.writeAck(), store.wal(), store.durability(), store.location());
+        return new IndexDescription(
+                store.name(),
+                valueKind,
+                store.writeAck(),
+                store.wal(),
+                store.durability(),
+                store.location());
     }
 
     @Override
@@ -143,8 +175,10 @@ public final class VersionedIndexBackend implements IndexBackend {
         var values = new ArrayList<byte[]>(mutations.size());
         for (var mutation : mutations) {
             boolean put = mutation.hasPut();
-            keys.add(versioned(entry(put ? mutation.getPut().getKey() : mutation.getDelete().getKey()),
-                    put ? mutation.getPut().getTs() : mutation.getDelete().getTs()));
+            keys.add(
+                    versioned(
+                            entry(put ? mutation.getPut().getKey() : mutation.getDelete().getKey()),
+                            put ? mutation.getPut().getTs() : mutation.getDelete().getTs()));
             values.add(value(put, mutation.getPut().getValue()));
         }
         store.putAll(keys, values);
@@ -162,7 +196,12 @@ public final class VersionedIndexBackend implements IndexBackend {
     @Override
     public void scan(ScanRequest scan, ValueSink sink) throws IOException {
         if (scan.getLocalWritesCount() == 0) {
-            scanEntries(scan, (key, value) -> { sink.accept(value); return true; });
+            scanEntries(
+                    scan,
+                    (key, value) -> {
+                        sink.accept(value);
+                        return true;
+                    });
             return;
         }
         var merge = new PrivateScan(scan, sink, VersionedIndexBackend::entry);
@@ -171,7 +210,9 @@ public final class VersionedIndexBackend implements IndexBackend {
     }
 
     @FunctionalInterface
-    private interface EntrySink { boolean accept(byte[] key, ByteString value) throws IOException; }
+    private interface EntrySink {
+        boolean accept(byte[] key, ByteString value) throws IOException;
+    }
 
     private void scanEntries(ScanRequest scan, EntrySink sink) throws IOException {
         byte[] start = scan.hasStartKey() ? entry(scan.getStartKey()) : new byte[] {1};
@@ -186,7 +227,10 @@ public final class VersionedIndexBackend implements IndexBackend {
                     long ts = ~ByteBuffer.wrap(key, entry.length, VERSION).getLong();
                     if (ts > scan.getReadTs()) cursor.seek(versioned(entry, scan.getReadTs()));
                     ByteString result = visibleAt(cursor, entry);
-                    if (result != null) { if (!sink.accept(entry, result)) return; found++; }
+                    if (result != null) {
+                        if (!sink.accept(entry, result)) return;
+                        found++;
+                    }
                     if (cursor.valid() && sameEntry(cursor.key(), entry)) {
                         cursor.next();
                         if (cursor.valid() && sameEntry(cursor.key(), entry)) {
@@ -197,18 +241,25 @@ public final class VersionedIndexBackend implements IndexBackend {
                 }
             } else {
                 cursor.seekForPrev(end);
-                while (cursor.valid() && Arrays.compareUnsigned(cursor.key(), end) >= 0) cursor.prev();
+                while (cursor.valid() && Arrays.compareUnsigned(cursor.key(), end) >= 0)
+                    cursor.prev();
                 while (cursor.valid() && (limit == 0 || found < limit)) {
                     byte[] entry = logical(cursor.key());
                     ByteString result = visible(entry, scan.getReadTs());
-                    if (result != null) { if (!sink.accept(entry, result)) return; found++; }
+                    if (result != null) {
+                        if (!sink.accept(entry, result)) return;
+                        found++;
+                    }
                     cursor.seekForPrev(entry);
                 }
             }
         }
     }
 
-    /** Bounded to the entry's own versions: an open-ended cursor makes range-scan engines (SlateDB) read every overlapping SST. */
+    /**
+     * Bounded to the entry's own versions: an open-ended cursor makes range-scan engines (SlateDB)
+     * read every overlapping SST.
+     */
     private ByteString visible(byte[] entry, long readTs) throws IOException {
         byte[] start = versioned(entry, readTs);
         try (var cursor = store.cursor(start, ByteKeys.successor(entry))) {
@@ -219,13 +270,16 @@ public final class VersionedIndexBackend implements IndexBackend {
 
     /** A stored value's bytes, or null for a deletion. */
     private static ByteString stored(byte[] value) throws IOException {
-        if (value.length == 0 || (value[0] != 0 && value[0] != 1) || value[0] == 0 && value.length != 1)
+        if (value.length == 0
+                || (value[0] != 0 && value[0] != 1)
+                || value[0] == 0 && value.length != 1)
             throw new IOException("Invalid stored KV value");
         return value[0] == 0 ? null : ByteString.copyFrom(value, 1, value.length - 1);
     }
 
     private static boolean sameEntry(byte[] key, byte[] entry) {
-        return key.length == entry.length + VERSION && Arrays.equals(key, 0, entry.length, entry, 0, entry.length);
+        return key.length == entry.length + VERSION
+                && Arrays.equals(key, 0, entry.length, entry, 0, entry.length);
     }
 
     private ByteString visibleAt(OrderedStore.Cursor cursor, byte[] entry) throws IOException {
@@ -241,13 +295,17 @@ public final class VersionedIndexBackend implements IndexBackend {
     private static byte[] entry(ByteString key) {
         return ByteKeys.concat(new byte[] {1}, ByteKeys.encode(key.toByteArray()));
     }
+
     private static byte[] versioned(byte[] entry, long ts) {
         return ByteBuffer.allocate(entry.length + VERSION).put(entry).putLong(~ts).array();
     }
+
     private static byte[] logical(byte[] key) throws IOException {
-        if (key.length < 3 + VERSION || key[0] != 1) throw new IOException("Invalid stored versioned key");
+        if (key.length < 3 + VERSION || key[0] != 1)
+            throw new IOException("Invalid stored versioned key");
         return Arrays.copyOf(key, key.length - VERSION);
     }
+
     private static byte[] value(boolean present, ByteString value) {
         return present ? ByteKeys.concat(new byte[] {1}, value.toByteArray()) : new byte[] {0};
     }
@@ -267,9 +325,7 @@ public final class VersionedIndexBackend implements IndexBackend {
         if (requests == null) line.put("object_requests", "N/A");
         else {
             var byType = new java.util.LinkedHashMap<String, Object>();
-            requests.forEach(
-                    (type, counts) ->
-                            byType.put(type, CallTimes.describe(counts)));
+            requests.forEach((type, counts) -> byType.put(type, CallTimes.describe(counts)));
             line.put("object_requests", byType);
         }
         return line;
@@ -277,7 +333,8 @@ public final class VersionedIndexBackend implements IndexBackend {
 
     @Override
     public void bind(String binding) throws IOException {
-        // Every harness call names its Trace; once accepted, the stored binding cannot change for this instance.
+        // Every harness call names its Trace; once accepted, the stored binding cannot change for
+        // this instance.
         if (binding != null && binding.equals(bound)) return;
         synchronized (this) {
             if (binding == null || binding.isEmpty())

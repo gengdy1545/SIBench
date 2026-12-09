@@ -1,10 +1,10 @@
 package org.sibench.trace;
 
 import com.google.protobuf.ByteString;
-import org.sibench.state.ByteKeys;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import org.sibench.state.ByteKeys;
 
 /** SIBench's key/value encoding; the index service treats these bytes as opaque. */
 public record IndexEntry(int table, int index, IndexKey indexedValue, IndexKey primaryKey) {
@@ -42,7 +42,8 @@ public record IndexEntry(int table, int index, IndexKey indexedValue, IndexKey p
 
     public static ByteString bound(int table, int index, IndexKey component, boolean after) {
         byte[] prefix = prefix(table, index);
-        if (component == null) return ByteString.copyFrom(after ? ByteKeys.successor(prefix) : prefix);
+        if (component == null)
+            return ByteString.copyFrom(after ? ByteKeys.successor(prefix) : prefix);
         byte[] value = ByteKeys.concat(prefix, ByteKeys.encode(component.bytes()));
         return ByteString.copyFrom(after ? ByteKeys.successor(value) : value);
     }
@@ -50,9 +51,11 @@ public record IndexEntry(int table, int index, IndexKey indexedValue, IndexKey p
     public record Boundary(IndexKey key, boolean after) {}
 
     /** Reconstructs source bounds from the canonical half-open namespace range. */
-    public static Boundary boundary(ByteString bytes, int table, int index, boolean upper) throws IOException {
+    public static Boundary boundary(ByteString bytes, int table, int index, boolean upper)
+            throws IOException {
         byte[] raw = bytes.toByteArray(), prefix = prefix(table, index);
-        if (Arrays.equals(raw, upper ? ByteKeys.successor(prefix) : prefix)) return new Boundary(null, false);
+        if (Arrays.equals(raw, upper ? ByteKeys.successor(prefix) : prefix))
+            return new Boundary(null, false);
         if (raw.length <= 8 || !Arrays.equals(raw, 0, 8, prefix, 0, 8))
             throw new IOException("Scan crosses its index namespace");
         boolean after = raw[raw.length - 1] == 1;
@@ -66,6 +69,7 @@ public record IndexEntry(int table, int index, IndexKey indexedValue, IndexKey p
     public static ByteString rowId(long rowId) {
         return ByteString.copyFrom(ByteBuffer.allocate(8).putLong(rowId).array());
     }
+
     public static ByteString locator(long file, long position) {
         return ByteString.copyFrom(ByteBuffer.allocate(16).putLong(file).putLong(position).array());
     }

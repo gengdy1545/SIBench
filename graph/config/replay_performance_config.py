@@ -4,6 +4,7 @@ from graph.config.global_config import DOUBLE_COLUMN_WIDTH, MUTED_TEXT_COLOR
 
 # One sweep directory holding <trace>/<deployment>/report.json for every selected pair.
 RESULTS_DIRECTORY = "results/replay"
+PLOT_DIRECTORY = "results/plots/replay"
 
 # Colors follow list order through COLOR_PALETTE; the hatch is the non-color identity cue.
 BACKENDS = [

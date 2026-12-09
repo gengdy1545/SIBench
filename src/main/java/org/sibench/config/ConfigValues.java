@@ -1,12 +1,11 @@
 package org.sibench.config;
 
-import org.yaml.snakeyaml.LoaderOptions;
-import org.yaml.snakeyaml.Yaml;
-import org.yaml.snakeyaml.constructor.SafeConstructor;
-
 import java.math.BigInteger;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import org.yaml.snakeyaml.LoaderOptions;
+import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
 
 public final class ConfigValues {
     private ConfigValues() {}
@@ -54,6 +53,23 @@ public final class ConfigValues {
     public static boolean bool(Map<String, Object> map, String key) {
         require(map.get(key) instanceof Boolean, key + " must be boolean");
         return (Boolean) map.get(key);
+    }
+
+    /** A section with exactly these keys: none unknown, none missing. */
+    public static void requireKeys(
+            Map<String, Object> map, java.util.Set<String> keys, String section) {
+        allowKeys(map, keys, section);
+        for (String key : keys)
+            require(map.containsKey(key), "Missing " + section + " option: " + key);
+    }
+
+    /**
+     * A section whose keys all come from {@code allowed}; absent keys are left to their readers.
+     */
+    public static void allowKeys(
+            Map<String, Object> map, java.util.Set<String> allowed, String section) {
+        for (String key : map.keySet())
+            require(allowed.contains(key), "Unknown " + section + " option: " + key);
     }
 
     public static void require(boolean condition, String message) {

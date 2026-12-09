@@ -18,7 +18,8 @@ public final class ProtoWriterProbe {
         boolean complete, closed, failAppend, failClose;
         final IOException failure = new IOException("injected append failure");
 
-        public void append(ByteBuffer value, SinkProto.TransactionMetadata transaction) throws IOException {
+        public void append(ByteBuffer value, SinkProto.TransactionMetadata transaction)
+                throws IOException {
             if (failAppend) throw failure;
             byte[] data = new byte[value.remaining()];
             value.get(data);
@@ -39,7 +40,8 @@ public final class ProtoWriterProbe {
         incompleteClose();
         invalidRows();
         invalidMetadata();
-        System.out.println("PASS ProtoWriter ordering, framing, exact counts, failure propagation and close");
+        System.out.println(
+                "PASS ProtoWriter ordering, framing, exact counts, failure propagation and close");
     }
 
     private static void orderedTransactions() throws Exception {
@@ -71,15 +73,24 @@ public final class ProtoWriterProbe {
             } else {
                 require(key == 0, "Table ID changed");
                 var row = SinkProto.RowRecord.parseFrom(bytes);
-                actual.add(row.getTransaction().getId() + ":" + row.getTransaction().getTotalOrder());
+                actual.add(
+                        row.getTransaction().getId() + ":" + row.getTransaction().getTotalOrder());
                 require(row.getSource().getSchema().equals("public"), "Source schema changed");
                 if (row.getOp() != SinkProto.OperationType.INSERT)
-                    require(row.getBefore().getValues(0).getValue().toStringUtf8().equals("before"), "Before image changed");
+                    require(
+                            row.getBefore().getValues(0).getValue().toStringUtf8().equals("before"),
+                            "Before image changed");
                 if (row.getOp() != SinkProto.OperationType.DELETE)
-                    require(row.getAfter().getValues(0).getValue().toStringUtf8().equals("after"), "After image changed");
+                    require(
+                            row.getAfter().getValues(0).getValue().toStringUtf8().equals("after"),
+                            "After image changed");
             }
         }
-        require(actual.equals(List.of("a:BEGIN", "a:1", "a:2", "a:3", "a:END", "b:BEGIN", "b:1", "b:END")),
+        require(
+                actual.equals(
+                        List.of(
+                                "a:BEGIN", "a:1", "a:2", "a:3", "a:END", "b:BEGIN", "b:1",
+                                "b:END")),
                 "Incorrect source/row order: " + actual);
     }
 
@@ -102,15 +113,20 @@ public final class ProtoWriterProbe {
         var writer = new ProtoWriter(output);
         writer.writeTrans(begin("a"));
         writer.writeTrans(end("a", 1, 0));
-        var first = reject(() -> writer.writeRow(row("a", "a", 1, 1, SinkProto.OperationType.INSERT)));
+        var first =
+                reject(() -> writer.writeRow(row("a", "a", 1, 1, SinkProto.OperationType.INSERT)));
         require(first.getCause() == output.failure, "The append failure was hidden");
-        require(reject(() -> writer.writeTrans(begin("b"))).getCause() == output.failure, "The first failure was replaced");
+        require(
+                reject(() -> writer.writeTrans(begin("b"))).getCause() == output.failure,
+                "The first failure was replaced");
         output.failClose = true;
         try {
             writer.close();
             throw new AssertionError("Close accepted a failed write");
         } catch (IOException failure) {
-            require(failure == output.failure && failure.getSuppressed().length == 1, "Close hid the first failure");
+            require(
+                    failure == output.failure && failure.getSuppressed().length == 1,
+                    "Close hid the first failure");
         }
         require(output.closed && !output.complete, "A failed file was marked complete");
     }
@@ -126,7 +142,9 @@ public final class ProtoWriterProbe {
                 writer.close();
                 throw new AssertionError("Incomplete close succeeded: " + mode);
             } catch (IOException expected) {
-                require(output.closed && !output.complete, "Incomplete file completion was published");
+                require(
+                        output.closed && !output.complete,
+                        "Incomplete file completion was published");
             }
         }
     }
@@ -140,11 +158,21 @@ public final class ProtoWriterProbe {
             writer.writeTrans(end("a", 2, 0));
             writer.writeRow(row("a", "a", 1, 1, SinkProto.OperationType.INSERT));
             int current = mode;
-            reject(() -> writer.writeRow(row("a", current == 2 ? "b" : "a",
-                    current == 0 ? 3 : current == 3 ? 1 : 2,
-                    current == 1 ? 3 : 2, SinkProto.OperationType.INSERT)));
-            try { writer.close(); throw new AssertionError("Bad row accepted at close"); }
-            catch (IOException expected) { require(!output.complete && output.bytes.size() == 0, "Bad rows were published"); }
+            reject(
+                    () ->
+                            writer.writeRow(
+                                    row(
+                                            "a",
+                                            current == 2 ? "b" : "a",
+                                            current == 0 ? 3 : current == 3 ? 1 : 2,
+                                            current == 1 ? 3 : 2,
+                                            SinkProto.OperationType.INSERT)));
+            try {
+                writer.close();
+                throw new AssertionError("Bad row accepted at close");
+            } catch (IOException expected) {
+                require(!output.complete && output.bytes.size() == 0, "Bad rows were published");
+            }
         }
     }
 
@@ -153,39 +181,79 @@ public final class ProtoWriterProbe {
         var writer = new ProtoWriter(output);
         writer.writeTrans(begin("a"));
         reject(() -> writer.writeTrans(end("a", 1, 0).toBuilder().setEventCount(2).build()));
-        try { writer.close(); throw new AssertionError("Bad metadata accepted at close"); }
-        catch (IOException expected) { require(!output.complete, "Bad metadata was published"); }
+        try {
+            writer.close();
+            throw new AssertionError("Bad metadata accepted at close");
+        } catch (IOException expected) {
+            require(!output.complete, "Bad metadata was published");
+        }
     }
 
     private static SinkProto.TransactionMetadata begin(String id) {
-        return SinkProto.TransactionMetadata.newBuilder().setId(id).setStatus(SinkProto.TransactionStatus.BEGIN).build();
+        return SinkProto.TransactionMetadata.newBuilder()
+                .setId(id)
+                .setStatus(SinkProto.TransactionStatus.BEGIN)
+                .build();
     }
 
     private static SinkProto.TransactionMetadata end(String id, long a, long b) {
-        var builder = SinkProto.TransactionMetadata.newBuilder().setId(id).setStatus(SinkProto.TransactionStatus.END).setEventCount(a + b);
-        if (a != 0) builder.addDataCollections(SinkProto.DataCollection.newBuilder().setDataCollection("public.a").setEventCount(a));
-        if (b != 0) builder.addDataCollections(SinkProto.DataCollection.newBuilder().setDataCollection("public.b").setEventCount(b));
+        var builder =
+                SinkProto.TransactionMetadata.newBuilder()
+                        .setId(id)
+                        .setStatus(SinkProto.TransactionStatus.END)
+                        .setEventCount(a + b);
+        if (a != 0)
+            builder.addDataCollections(
+                    SinkProto.DataCollection.newBuilder()
+                            .setDataCollection("public.a")
+                            .setEventCount(a));
+        if (b != 0)
+            builder.addDataCollections(
+                    SinkProto.DataCollection.newBuilder()
+                            .setDataCollection("public.b")
+                            .setEventCount(b));
         return builder.build();
     }
 
-    private static RowChangeEvent row(String id, String table, long order, long tableOrder, SinkProto.OperationType op) throws Exception {
-        var builder = SinkProto.RowRecord.newBuilder().setOp(op)
-                .setSource(SinkProto.SourceInfo.newBuilder().setDb("postgres").setSchema("public").setTable(table))
-                .setTransaction(SinkProto.TransactionInfo.newBuilder().setId(id).setTotalOrder(order).setDataCollectionOrder(tableOrder));
+    private static RowChangeEvent row(
+            String id, String table, long order, long tableOrder, SinkProto.OperationType op)
+            throws Exception {
+        var builder =
+                SinkProto.RowRecord.newBuilder()
+                        .setOp(op)
+                        .setSource(
+                                SinkProto.SourceInfo.newBuilder()
+                                        .setDb("postgres")
+                                        .setSchema("public")
+                                        .setTable(table))
+                        .setTransaction(
+                                SinkProto.TransactionInfo.newBuilder()
+                                        .setId(id)
+                                        .setTotalOrder(order)
+                                        .setDataCollectionOrder(tableOrder));
         if (op != SinkProto.OperationType.INSERT) builder.setBefore(value("before"));
         if (op != SinkProto.OperationType.DELETE) builder.setAfter(value("after"));
-        return new RowChangeEvent(builder.build(), TypeDescription.fromString("struct<id:string>"), null);
+        return new RowChangeEvent(
+                builder.build(), TypeDescription.fromString("struct<id:string>"), null);
     }
 
     private static SinkProto.RowValue value(String value) {
-        return SinkProto.RowValue.newBuilder().addValues(SinkProto.ColumnValue.newBuilder().setValue(ByteString.copyFromUtf8(value))).build();
+        return SinkProto.RowValue.newBuilder()
+                .addValues(
+                        SinkProto.ColumnValue.newBuilder().setValue(ByteString.copyFromUtf8(value)))
+                .build();
     }
 
-    private interface Action { void run() throws Exception; }
+    private interface Action {
+        void run() throws Exception;
+    }
 
     private static UncheckedIOException reject(Action action) throws Exception {
-        try { action.run(); }
-        catch (UncheckedIOException expected) { return expected; }
+        try {
+            action.run();
+        } catch (UncheckedIOException expected) {
+            return expected;
+        }
         throw new AssertionError("Invalid input/write was accepted");
     }
 

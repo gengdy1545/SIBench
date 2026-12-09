@@ -1,35 +1,42 @@
 package org.sibench.replay;
 
-import org.sibench.adapters.proto.TraceOperation;
-import org.sibench.adapters.proto.TraceRecord;
-
-import org.sibench.capture.IndexOperationTrace;
-import org.sibench.capture.IndexOperationTrace.Operation;
-
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.sibench.adapters.proto.TraceOperation;
+import org.sibench.adapters.proto.TraceRecord;
+import org.sibench.trace.IndexOperationTrace;
+import org.sibench.trace.IndexOperationTrace.Operation;
 
 /** Validates committed Trace writes and snapshot searches, preserving source send order. */
 public final class ReplayProjection implements IndexOperationTrace.Consumer, AutoCloseable {
     private final boolean secondaryIndexes, sourceTransactions, snapshotOnly;
     private final ReplayDispatcher dispatcher;
+
     private record Pending(Operation operation, TraceOperation request) {}
+
     private final List<Pending> pending = new ArrayList<>();
     private TraceOperation storedRequest;
     private final Map<String, Long> kinds = new LinkedHashMap<>();
-    private long source, dispatched, effectiveRequests, primary, secondary, filtered, transactions;
+    private long source, effectiveRequests, primary, secondary, filtered, transactions;
     private long searchGroups;
     private long peakPending, peakSearchGroup;
     private long activeTransaction, activeVersion, lastVersion, lastTransactionId;
     private long lastSourceEvent;
-    private record WriteIdentity(int table, int index, org.sibench.trace.IndexKey key,
+
+    private record WriteIdentity(
+            int table,
+            int index,
+            org.sibench.trace.IndexKey key,
             org.sibench.trace.IndexKey indexedValue) {}
+
     private final java.util.Set<WriteIdentity> writes = new java.util.HashSet<>();
+
     /** The members of the open search group, sent or filtered together once complete. */
     private final List<Operation> searchGroup = new ArrayList<>();
+
     private Thread owner;
     private boolean failed;
     private long skippedWrites;
@@ -46,7 +53,8 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
     }
 
     /** Sends snapshot searches to an index that already holds the complete Trace. */
-    public static ReplayProjection snapshotSearches(ReplayConfig config, ReplayTarget.Factory target) {
+    public static ReplayProjection snapshotSearches(
+            ReplayConfig config, ReplayTarget.Factory target) {
         return new ReplayProjection(config, true, target, true);
     }
 
@@ -55,13 +63,17 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
         this(config, sourceTransactions, target, false);
     }
 
-    private ReplayProjection(ReplayConfig config, boolean sourceTransactions,
-            ReplayTarget.Factory target, boolean snapshotOnly) {
+    private ReplayProjection(
+            ReplayConfig config,
+            boolean sourceTransactions,
+            ReplayTarget.Factory target,
+            boolean snapshotOnly) {
         this.snapshotOnly = snapshotOnly;
         this.secondaryIndexes = config.secondaryIndexes();
         this.sourceTransactions = sourceTransactions;
-        this.dispatcher = new ReplayDispatcher(config, target,
-                sourceTransactions ? config.warmupOperations() : 0);
+        this.dispatcher =
+                new ReplayDispatcher(
+                        config, target, sourceTransactions ? config.warmupOperations() : 0);
     }
 
     public boolean includes(Operation operation) {
@@ -144,8 +156,9 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
             return;
         }
         // Trace contains only committed transactions; prefix reads can be dispatched immediately.
-        if (activeTransaction != 0 && (!pending.isEmpty() || operation.kind() != IndexOperationTrace.SEARCH)) {
-            if (pending.size() >= org.sibench.capture.ProtoTrace.MAX_TRANSACTION_OPERATIONS)
+        if (activeTransaction != 0
+                && (!pending.isEmpty() || operation.kind() != IndexOperationTrace.SEARCH)) {
+            if (pending.size() >= org.sibench.trace.ProtoTrace.MAX_TRANSACTION_OPERATIONS)
                 throw new IOException("Source transaction exceeds operation buffer limit");
             pending.add(new Pending(operation, storedRequest));
             peakPending = Math.max(peakPending, pending.size());
@@ -153,9 +166,9 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
     }
 
     /**
-     * A group is one source access, decoded whole from one Trace record (ProtoTrace rejects
-     * members of different tables or read points). It is sent whole or, when a member's index is
-     * filtered, not at all, so a filtered secondary never leaves a partial intersection behind.
+     * A group is one source access, decoded whole from one Trace record (ProtoTrace rejects members
+     * of different tables or read points). It is sent whole or, when a member's index is filtered,
+     * not at all, so a filtered secondary never leaves a partial intersection behind.
      */
     private void groupMember(Operation o) throws IOException {
         searchGroup.add(o);
@@ -170,20 +183,22 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
         searchGroup.clear();
     }
 
+    /**
+     * Operation shape is checked where the Trace is decoded; replay adds its own scope and read
+     * points.
+     */
     private void validateSearch(Operation o) throws IOException {
-        if (o.readTimestamp() < 0 || o.version() != 0
-                || (o.flags() & ~IndexOperationTrace.SEARCH_FLAGS) != 0
-                || (o.flags() & IndexOperationTrace.TRANSACTION_LOCAL_SEARCH) != 0
-                || o.expectedCount() < 0)
+        if ((o.flags() & IndexOperationTrace.TRANSACTION_LOCAL_SEARCH) != 0)
             throw new IOException("Only snapshot searches are supported in Trace replay");
         if (activeTransaction != 0) {
             if (o.transactionId() != activeTransaction || o.mutationOrdinal() < 0)
                 throw new IOException("Search source transaction identity mismatch");
         } else if (o.transactionId() != 0 || o.mutationOrdinal() != 0)
             throw new IOException("Search provenance outside source boundary");
-        if (sourceTransactions && (o.readTimestamp() > lastVersion
-                || o.readTimestamp() != lastVersion
-                    && (o.flags() & IndexOperationTrace.SNAPSHOT_SEARCH) == 0))
+        if (sourceTransactions
+                && (o.readTimestamp() > lastVersion
+                        || o.readTimestamp() != lastVersion
+                                && (o.flags() & IndexOperationTrace.SNAPSHOT_SEARCH) == 0))
             throw new IOException("Search requires an available read point");
     }
 
@@ -197,7 +212,6 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
             privateReads++;
             privateWriteEntries += operation.localWrites().size();
         }
-        dispatched++;
         effectiveRequests++;
         if (!operation.grouped() || operation.expansionPosition() == 0) {
             if (operation.grouped()) searchGroups++;
@@ -206,8 +220,10 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
     }
 
     private void validateMutation(Operation o) throws IOException {
-        if (activeTransaction == 0 || o.transactionId() != activeTransaction
-                || o.version() != activeVersion || o.mutationOrdinal() < 1)
+        if (activeTransaction == 0
+                || o.transactionId() != activeTransaction
+                || o.version() != activeVersion
+                || o.mutationOrdinal() < 1)
             throw new IOException("Mutation missing matching source boundary/version");
         if (o.expansionSize() != 1 || o.expansionPosition() != 0)
             throw new IOException("Committed Trace writes must be singleton final entries");
@@ -234,7 +250,8 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
             lastSourceEvent = 0;
             dispatcher.beginTransaction(activeVersion);
         } else {
-            if (o.kind() != IndexOperationTrace.TRANSACTION_COMMIT || activeTransaction == 0
+            if (o.kind() != IndexOperationTrace.TRANSACTION_COMMIT
+                    || activeTransaction == 0
                     || o.transactionId() != activeTransaction
                     || o.version() != activeVersion)
                 throw new IOException("Invalid committed source boundary");
@@ -269,10 +286,6 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
         dispatcher.close();
     }
 
-    public long dispatched() {
-        return dispatched;
-    }
-
     public long effectiveRequests() {
         return effectiveRequests;
     }
@@ -282,7 +295,6 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
         report.put("source_operations", source);
         report.put("source_primary_operations", primary);
         report.put("source_secondary_operations", secondary);
-        report.put("dispatched_operations", dispatched);
         report.put("effective_requests", effectiveRequests);
         report.put("search_groups", searchGroups);
         report.put("filtered_secondary_operations", filtered);

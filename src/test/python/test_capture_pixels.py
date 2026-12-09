@@ -68,6 +68,8 @@ class CaptureSupervisorTest(unittest.TestCase):
             budget = {'benchmark': 'sysbench', 'controller_heap': '1g', 'cpu_affinity_count': 1,
                       'workload': 'oltp_read_write_no_selects', 'workload_requests': 0,
                       'working_directory': 'results/capture/source', 'poll_seconds': 0.02,
+                      'cdc_directory': 'results/capture/sysbench-cdc', 'baseline_directory': 'results/inputs/sysbench-pixels',
+                      'experiment_directory': 'results/pixels/sysbench',
                       'minimum_free_disk_bytes': 0, 'maximum_process_rss_bytes': 1 << 40}
             budget.update(overrides)
             (directory / 'budget.json').write_text(json.dumps(budget))
@@ -194,6 +196,19 @@ class CaptureSupervisorTest(unittest.TestCase):
                 self.assertEqual({}, status['active'])
                 self.assertFalse((directory / 'capture-acceptance.json').exists())
                 self.assertFalse((directory / 'stages/baseline').exists())
+
+    def test_cleanup_runs_even_when_the_failure_report_cannot_be_written(self):
+        with self.fixture() as (directory, work, fake_bin), patch.object(Supervisor, 'STOP_GRACE_SECONDS', 0.2), \
+                patch.object(os, 'sched_setaffinity'):
+            supervisor = Supervisor(directory)
+            supervisor.java = [str(fake_bin / 'java')]
+            (directory / 'failure.txt').mkdir()
+            with patch.dict(os.environ, CAPTURE_TEST_MODE='failure'), self.assertRaisesRegex(RuntimeError, 'exit 7'):
+                supervisor.run()
+            self.assert_stopped(self.wait_children(work))
+            status = json.loads((directory / 'status.json').read_text())
+            self.assertEqual('failed', status['status'])
+            self.assertTrue(any(error.startswith('failure.txt:') for error in status['cleanup_errors']))
 
     def test_publication_failure_cleans_only_its_group(self):
         with self.fixture() as (directory, work, fake_bin), patch.object(Supervisor, 'STOP_GRACE_SECONDS', 0.2):
@@ -353,7 +368,7 @@ class CaptureSupervisorTest(unittest.TestCase):
     def test_reuse_keeps_validation_and_never_prepares_source_or_baseline(self):
         for options, rejected, expected in [
                 ({'reuse_cdc': True, 'reuse_baseline': True}, 'check-cdc', ['check-csv', 'check-cdc']),
-                ({'benchmark': 'hybench'}, 'check-csv', ['check-csv'])]:
+                ({'benchmark': 'hybench', 'csv_directory': 'results/capture/hybench-csv'}, 'check-csv', ['check-csv'])]:
             with self.subTest(rejected=rejected), self.fixture(source_events=1, **options) as (directory, work, fake_bin):
                 supervisor = Supervisor(directory)
                 csv = work / supervisor.csv / 'manifest.json'
@@ -377,13 +392,55 @@ class CaptureSupervisorTest(unittest.TestCase):
             with self.subTest(target=target), self.fixture(workload_requests=target) as (directory, _, _):
                 with self.assertRaisesRegex(ValueError, 'workload_requests'):
                     Supervisor(directory)
-        with self.fixture() as (directory, _, _):
-            path = directory / 'budget.json'
-            budget = json.loads(path.read_text())
-            del budget['workload_requests']
-            path.write_text(json.dumps(budget))
-            with self.assertRaisesRegex(KeyError, 'workload_requests'):
+
+    def test_required_budget_fields_are_named_when_missing(self):
+        for field, overrides in [('workload_requests', {}), ('cdc_directory', {}), ('baseline_directory', {}),
+                                 ('experiment_directory', {}), ('working_directory', {}),
+                                 ('csv_directory', {'benchmark': 'hybench', 'workload': 'tp'})]:
+            with self.subTest(field=field), self.fixture(**overrides) as (directory, _, _):
+                path = directory / 'budget.json'
+                budget = json.loads(path.read_text())
+                budget.pop(field, None)
+                path.write_text(json.dumps(budget))
+                with self.assertRaisesRegex(ValueError, 'missing required field: ' + field):
+                    Supervisor(directory)
+
+    def test_resource_limits_are_validated_before_any_process_starts(self):
+        cases = [('cpu_affinity_count', 0, 'positive integer'),
+                 ('cpu_affinity_count', 1.0, 'positive integer'),
+                 ('controller_heap', 8, 'JVM heap'),
+                 ('controller_heap', '8g extra', 'JVM heap'),
+                 ('controller_heap', '1.5g', 'JVM heap'),
+                 ('poll_seconds', 0, 'positive number'),
+                 ('poll_seconds', float('nan'), 'positive number'),
+                 ('minimum_free_disk_bytes', -1, 'nonnegative integer'),
+                 ('maximum_process_rss_bytes', True, 'nonnegative integer'),
+                 ('maximum_input_bytes', '1', 'nonnegative integer'),
+                 ('space_guards', {'/tmp': -1}, r'space_guards\[/tmp\]')]
+        for field, value, error in cases:
+            with self.subTest(field=field, value=value), self.fixture(**{field: value}) as (directory, _, _):
+                with self.assertRaisesRegex(ValueError, error):
+                    Supervisor(directory)
+                self.assertFalse((directory / 'started.json').exists())
+
+    def test_controller_affinity_cannot_exceed_the_cpus_this_process_may_use(self):
+        allowed = len(os.sched_getaffinity(0))
+        with self.fixture(cpu_affinity_count=allowed + 1) as (directory, _, _):
+            with self.assertRaisesRegex(ValueError, 'exceeds the {} CPUs'.format(allowed)):
                 Supervisor(directory)
+
+    def test_input_size_measurement_failure_stops_the_run(self):
+        with self.fixture(maximum_input_bytes=1 << 20) as (directory, work, fake_bin), \
+                patch.object(Supervisor, 'STOP_GRACE_SECONDS', 0.2):
+            supervisor = Supervisor(directory)
+            supervisor.java = [str(fake_bin / 'java')]
+            (work / supervisor.cdc).mkdir(parents=True)
+            try:
+                with patch('subprocess.run', side_effect=FileNotFoundError('du')):
+                    with self.assertRaisesRegex(RuntimeError, 'Cannot account for input size'):
+                        supervisor.tick()
+            finally:
+                self.assertEqual([], supervisor.halt())
 
     def test_newly_prepared_source_must_match_the_independent_run_budget(self):
         cases = [(events, ['oltp_read_write_no_selects'], 'source events differ') for events in (2, 1.0, True)]

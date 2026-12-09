@@ -24,9 +24,12 @@ public record ReplayConfig(
         require(
                 requestTimeoutSeconds > 0 && requestTimeoutSeconds <= 86400,
                 "Request timeout must be between 1 and 86400 seconds");
-        require(writeBatchOperations > 0 && writeBatchOperations <= maxInFlight,
+        require(
+                writeBatchOperations > 0 && writeBatchOperations <= maxInFlight,
                 "write_batch_operations must be positive and at most max_in_flight");
-        require(writeBatchBytes > 0 && writeBatchBytes <= org.sibench.adapters.IndexExecution.MAX_MESSAGE_BYTES,
+        require(
+                writeBatchBytes > 0
+                        && writeBatchBytes <= org.sibench.adapters.IndexExecution.MAX_MESSAGE_BYTES,
                 "write_batch_bytes must be positive and fit the service message limit");
         require(durationSeconds >= 0 && plannedOperationsPerSecond >= 0, "Invalid trace budget");
         require(
@@ -38,33 +41,39 @@ public record ReplayConfig(
                 durationSeconds, plannedOperationsPerSecond, warmupOperations, reservePercent);
     }
 
+    /**
+     * {@code document} comes from {@link SibenchConfig#read} or {@link SibenchConfig#of}, which
+     * validated its top level.
+     */
     public static ReplayConfig from(Map<String, Object> document) {
-        SibenchConfig.validate(document);
         var target = object(document, "target");
-        keys(target, Set.of("secondary_indexes", "service"));
+        allowKeys(target, Set.of("secondary_indexes", "service"), "replay");
         var secondary = object(target, "secondary_indexes");
-        keys(secondary, Set.of("enabled"));
+        allowKeys(secondary, Set.of("enabled"), "replay");
         var replay = object(document, "replay");
-        keys(
+        allowKeys(
                 replay,
                 Set.of(
                         "client_count",
                         "max_in_flight",
                         "request_timeout_seconds",
-                        "write_batch_operations", "write_batch_bytes",
-                        "trace_budget"));
+                        "write_batch_operations",
+                        "write_batch_bytes",
+                        "trace_budget"),
+                "replay");
         // Typed accessors below require every dispatch setting; none has a hidden default.
         long seconds = 0, rate = 0, warmup = 0;
         int reserve = 0;
         if (replay.containsKey("trace_budget")) {
             var budget = object(replay, "trace_budget");
-            keys(
+            allowKeys(
                     budget,
                     Set.of(
                             "duration_seconds",
                             "planned_operations_per_second",
                             "warmup_operations",
-                            "reserve_percent"));
+                            "reserve_percent"),
+                    "replay");
             seconds = positive(budget, "duration_seconds");
             rate = positive(budget, "planned_operations_per_second");
             warmup = integer(budget, "warmup_operations");
@@ -111,10 +120,5 @@ public record ReplayConfig(
         report.put("reserve_percent", reservePercent);
         report.put("required_effective_workload_operations", requiredOperations());
         return report;
-    }
-
-    private static void keys(Map<String, Object> map, Set<String> allowed) {
-        for (String key : map.keySet())
-            require(allowed.contains(key), "Unsupported replay option: " + key);
     }
 }
