@@ -1,140 +1,191 @@
-# Trace contract
+# Trace format
 
-The `api`, `capture` and `cdc` modes publish this single format from one explicitly selected native engine. The engine owns rows, transactions and snapshots. Exported Trace contains committed updates and committed-snapshot queries; aborted writes and transaction-local searches are excluded. Source support and user commands are listed in [README](../README.md).
+A Trace is an immutable baseline plus a workload of index operations, published once and replayed
+against any index service. Native [generation](generate.md) and Trace-enabled
+[Pixels experiments](pixels-experiment.md) write the same format. A Trace keeps the source's
+supported accesses and visibility; it does not promise a deterministic order for concurrent source
+execution. How replay consumes it is described in [Index Service](index-service.md#replay).
 
-## Native publication
+## Files
 
-A complete artifact contains:
-
-| Path | Contents |
+| File | Contents |
 | --- | --- |
-| `baseline.pb.zst` | Initial exported index entries at version 0. |
-| `workload.pb.zst` | Committed index operations with source transaction boundaries/outcomes. |
-| `work-units.jsonl.zst` | Operation origins (`work_unit_id`, first `source_event`) for coverage checks and client routing. |
-| `manifest.json` | Catalog, source/configuration/build identities, file inventories, statistics and version coverage. |
+| `baseline.pb.zst` | Initial index entries, all at version 0 |
+| `workload.pb.zst` | Committed transactions with their writes and successful snapshot reads, plus reads kept from aborted transactions |
+| `work-units.jsonl.zst` | Work-unit IDs, contiguous from 1, with their first source events |
+| `manifest.json` | Index catalog, file inventory, counts, version coverage, and source, build and configuration identities |
 
-Generation keeps `INCOMPLETE` until the engine closes normally and the manifest is atomically published. Consumers reject incomplete or altered artifacts. Failure, including a failed publication, retains diagnostics and the closed native database, stops later benchmarks and cannot resume; crash recovery and reusable initial-state databases are unsupported.
+A Trace directory carries an `INCOMPLETE` marker until its manifest is published atomically, after
+a normal engine shutdown and validation. Consumers reject incomplete or altered Traces. Native rows
+and raw capture histories are not kept.
 
-The native database is a working state of generation, not part of the artifact. Each engine keeps only what export needs: RowID identities (a baseline mapping and one identity per inserted row), commit-to-version mapping and the transient capture facts of the current window. The SQL engines retain no earlier row versions; RocksDB keeps timestamped row versions for its native snapshots until close. No engine retains read points or raw capture logs, and the data directory is deleted only after the Trace is published. In `cdc` mode the source PostgreSQL database and the Pixels run directory (etcd, metadata, Retina files and index) are such working state. A cleanup failure after publication leaves a valid Trace and reports the remaining directory. A Trace therefore supports index replay, not reading native row contents.
+The manifest's catalog binds every source index definition, the schema, the benchmark and its source
+commit, also for primary-only exports, so consumers need no source checkout. Every catalog table has
+baseline entries unless `empty_baseline_tables` lists it, in which case it has none. Source evidence
+binds expected per-table counts and completeness checks; it cannot vouch for an untrusted producer.
 
-`source_evidence` binds effective configuration, client/engine identities, expected per-table baseline counts and source-completeness evidence. Source facts are checked while they are projected and then discarded; YCSB exports API operations directly. These identities do not independently certify an untrusted producer's completeness.
+## Records
 
-`catalog_sha256` binds the complete table/index definitions, benchmark, source commit, schema digests and source schema configuration, even for primary-only export. Consumers validate the embedded catalog without opening the source checkout. The source directory is informational. `value_kinds` declares the value kinds a Trace carries: SQL and RocksDB generation declare `row_id`; Pixels CDC declares `row_id` and `locator`. A Pixels Locator is the row version's location when Retina wrote it: `file` is the Pixels file id and `position` is `(rgId << 32) | rgRowOffset`. Storage GC, which would move rows, is disabled during generation, so no `RELOCATE` is exported. Replay rejects a value kind the Trace does not declare before creating/opening a backend.
+[index_trace.proto](../proto/index_trace.proto) defines `TraceRecord`, which is either a
+`transaction` header or an `operation`:
 
-A RowID is a non-negative int64 identity scoped to its table. SQL and RocksDB generation allocate from 1 and preserve the identity across updates. Pixels allocates from 0 per table and assigns a new RowID to each replacement row on update. Deleting and reinserting a key also assigns a new RowID. Consumers must use the selected index version's value, not assume a RowID is stable across updates in every engine.
+- A **header** carries a positive `commit_version` and the exact `request_count` of the committed
+  requests that follow. Counts are taken after write coalescing and secondary-index filtering, so a
+  header with count zero keeps an empty or fully filtered transaction and its version.
+- An **operation** is a [service request](../proto/index_service.proto) (Get, Put, Delete, Scan) or
+  a `ReadGroup`, with its source metadata. Each group member counts as one request, and a group
+  never crosses a transaction end.
 
-## Protobuf format
+There are no Begin or Commit records, and WriteBatch is formed during replay, not stored. Baseline
+requests and reads kept from aborted transactions have no header. Validation fails on negative or
+out-of-range counts, commit versions that are not positive and strictly increasing, a header before
+the previous count is complete, and truncated groups. Producer and consumer must use the same
+format.
 
-Stored operations and source positions use [index_trace.proto](../proto/index_trace.proto), with shared types from [index_types.proto](../proto/index_types.proto). Their field layout is independent of the [data RPCs](../proto/index_service.proto). SearchGroup is one source access with one position per member; TraceBegin and TraceEnd are source metadata, not RPCs. The `request_types` counts describe serialized requests/groups; `effective_requests` counts their basic operations. Replay assigns internal dispatch IDs and routing, maps stored operations to data RPCs, and recomputes selected counts after filtering/batching. IDs are not data RPC fields.
+A read's `local_writes` is an ordered, unique-key list of private Put and Delete entries at
+timestamp zero. Private Puts carry RowIDs; the aligned `local_locators` carry Locators, empty for a
+Delete or for a Put without one. Malformed encodings, missing requests or metadata, unknown fields
+and empty operations fail validation.
+
+### Stream encoding
 
 | Element | Encoding |
 | --- | --- |
-| File prefix | Big-endian int32 magic `0x53495042`. |
-| Block header | Four big-endian int32 fields: message count, compressed bytes, uncompressed bytes, CRC32C of uncompressed bytes. |
-| Block payload | Independent Zstd frame at level 3 containing length-delimited TraceRecord messages. |
-| Limits | Target 1 MiB/block, at most 4096 messages; one request including its delimiter is at most 32 MiB. |
-| Terminator | Four zero int32 fields; missing termination or trailing bytes are errors. |
+| Prefix | Big-endian int32 magic `0x53495042` |
+| Block header | Four big-endian int32s: message count, compressed size, uncompressed size, CRC32C of the uncompressed bytes |
+| Block payload | One level-3 Zstd frame of length-delimited `TraceRecord` messages |
+| Block bounds | About 1 MiB and at most 4096 messages per block; one delimited message at most 32 MiB |
+| Terminator | Four zero int32s; a missing terminator or trailing bytes fail |
 
-Each `proto_files.baseline` / `proto_files.workload` entry records `path`, physical `sha256`, `logical_sha256` of the length-delimited uncompressed messages, semantic operation count, compressed `bytes` and the statistics below. Semantic operations count group members and source boundary markers separately. Baseline/workload identity hashes the canonical file's 32-byte logical digest followed by its big-endian int64 operation count.
+A transaction may span blocks. `proto_files.baseline` and `proto_files.workload` describe each
+stream: physical SHA-256, logical SHA-256 of the uncompressed delimited messages, bytes, operation
+count and statistics. A stream's identity hashes its 32-byte logical digest followed by its
+big-endian int64 request count.
 
-| Statistic | Unit |
-| --- | --- |
-| `index_entries` | Writes and search members, excluding transaction markers. |
-| `effective_requests` | Each write and each SearchGroup member (or standalone Search) once, excluding markers. |
-| `primary_entries`, `secondary_entries` | Exported entries by index scope, including search members. |
-| `request_types` | `insert`, `upsert`, `logical_delete`, `relocate`, `point_search`, `range_search`, `union_search`, `intersection_search`; absent kinds count as zero. |
-| `transaction_markers` | Source Begin, Commit and Abort outcomes separately; none is sent to the service. |
-| `source_projection` | Excluded aborted writes/local search members, coalesced writes and peak buffered source operations. Write counts cover exported index entries; buffered operations exclude transaction-local searches, which are validated and dropped on arrival. |
-| `write_origins` | Write entries with business-insert/update flags, not distinct rows. |
-| `uncompressed_message_bytes` | Length-delimited protobuf bytes, excluding headers. |
+### Counts
 
-Only exported operations count. A committed-snapshot search is retained even when its source transaction later aborts; its original read point remains valid. Native manifest transaction, local-search and logical-row-change totals describe source activity and may exceed exported totals. These units differ from returned rows and transport batches. Producer statistics do not replace consumer validation of file/logical identities, record counts, positions, transaction accounting and source-member coverage.
+`baseline_operations`, `workload_operations`, each stream's `operations` and
+`statistics.effective_requests` all count actual Get, Put, Delete and Scan requests, with every
+group member and without transaction headers. `statistics.committed_transactions` counts headers,
+and `statistics.file_records` counts physical messages (headers included, a group counted once).
+Further statistics split primary and secondary entries, request types, source projection, business
+write origins and uncompressed bytes. Source counts can exceed exported counts. Statistics never
+replace a consumer's own validation of digests, counts, positions and coverage.
 
-## Identity and versions
+## Keys and values
 
 ```text
-PrimaryKey   = (Table, IndexID=0, PK, VersionDescending)
-SecondaryKey = (Table, IndexID, IndexedValue, PK, VersionDescending)
-LogicalValue = RowID or Locator(file, position), as declared by value_kinds
+PrimaryKey    = Table(u32 BE) ++ IndexID=0(u32 BE) ++ escaped(PK)
+SecondaryKey  = Table(u32 BE) ++ IndexID(u32 BE) ++ escaped(IndexedValue) ++ escaped(PK)
+RowID value   = row_id(i64 BE)
+Locator value = file(i64 BE) ++ position(i64 BE)
 ```
 
-TableIDs start at 1 in source-schema order; secondary IndexIDs follow each table's source index order. Nonunique secondary predicates search all matching primary keys.
+`escaped` maps byte zero to `00 ff` and ends a component with `00 00`, which preserves unsigned byte
+order. Table IDs start at 1 in schema order; secondary index IDs follow source index order. Equality
+on a nonunique secondary index is a prefix Scan; a complete secondary key is a Get.
 
-`IndexKey` components are self-delimiting and preserve unsigned byte order. NULL is `0x02`; non-NULL values start with `0x01`. Signed integers use sign-bit-flipped big-endian int64; timestamps use microseconds from 1970 with supported infinities at the extremes. Text uses UTF-8 terminated by `0x00`; embedded NUL is unsupported. DuckDB CHAR preserves trailing spaces; PostgreSQL CHAR(n) compares without them, so its CHAR keys omit trailing blanks. Supported families are signed integers, timestamps and binary-ordered text; arbitrary collations and composite/expression indexes are unsupported.
+Each key component starts with `0x02` for NULL or `0x01` otherwise. Signed integers are
+sign-flipped big-endian int64; timestamps are epoch microseconds with infinities at the extremes;
+text is NUL-terminated UTF-8, and PostgreSQL CHAR keys drop trailing blanks. Other types, arbitrary
+collations and composite or expression indexes are unsupported.
 
-Backend keys are `Table(uint32 BE) ++ IndexID(uint32 BE) ++ [IndexedValue] ++ PK ++ (~Version int64 BE)`. Component-prefix equality is `[value, prefixSuccessor(value))`; inclusive/exclusive bounds adjust that endpoint.
+RowIDs are nonnegative int64s scoped to a table. PostgreSQL and RocksDB allocate them from 1 and
+keep a row's RowID across updates; Pixels allocates from 0 and gives a replacement row a new one. A
+delete followed by a reinsert always gets a new RowID. Pixels Locator positions pack
+`(rgId << 32) | rgRowOffset`, and storage GC is disabled during capture. The manifest's
+`value_kinds` lists what replay may request: `row_id` for native sources, plus `locator` for Pixels.
 
-Baseline version is 0. Native transaction outcomes receive contiguous canonical resolution slots, including Commit, Abort and read-only transactions; `transactionId` is the resolution version. DuckDB follows its native resolution order. PostgreSQL orders by native completion counter, places XID-bearing outcomes before read-only ties, and uses source chunk order for remaining ties. These read-only ties add no committed writes; slots are logical time, not physical completion timestamps. In `cdc` mode the slots follow Pixels transaction timestamps, which pixels-sink assigns at each source transaction's BEGIN in source commit order; only committed source transactions that changed rows reach Pixels, so there are no Abort or read-only slots. Native start IDs, wall time, log arrival and replay completion do not define visibility. The actual snapshot determines the committed read bound. At a read point, select the latest exported committed version at or below it; a selected tombstone means absent and cannot expose an older value.
+## Versions and snapshots
 
-Source operation order and `mutationOrdinal` identify original changes. Generation validates complete source transactions before filtering, then retains only the last action for each `(table, index, indexed_value, PK)` at that commit version. Intermediate values do not become separate same-version writes. A secondary key introduced and removed within one transaction may retain an absent-key tombstone; this is harmless and prevents older versions from resurfacing. Original source positions may therefore have gaps.
+The baseline is version 0. Every native transaction outcome with captured index requests, including
+aborts and read-only transactions, gets a resolution slot; export keeps the original committed
+versions, so gaps remain. `last_resolved_version` is the last exported committed version, or 0.
+PostgreSQL orders outcomes by completion (transactions with an XID before read-only ties, then by
+source chunk); Pixels versions follow the timestamps assigned at source BEGIN, in commit order. Wall
+time and replay completion never define a snapshot.
 
-Snapshot searches keep the actual committed read bound. Transaction-local searches, including an entire group with any local member, are excluded. Source Abort slots remain as metadata with no exported writes. See [service visibility rules](index-service.md#data-interfaces). Native capture rejects primary-key assignments, including permutations and later-aborted attempts. Pixels CDC rejects actual key changes; assignments of the same key value are allowed.
+A write uses its committed version as `ts`. A read uses its recorded snapshot as `read_ts`, never
+the enclosing transaction's later commit version or a replay-time timestamp; the service returns the
+newest version at or below it and then applies the read's private writes. PostgreSQL derives each
+snapshot from the access's MVCC snapshot, command ID and subtransaction outcomes, including nested
+executors and savepoints. A read bound may move below aborted slots only after proving they hold no
+committed state.
 
-## Work units and routing
+## Transactions and index maintenance
 
-`work-units.jsonl.zst` stores `work_unit_id` and its first `source_event`, with work units numbered continuously from 1; its SHA-256 is in the manifest.
+Only committed writes enter shared state. Each commit keeps the final action per physical key, so
+intermediate writes are coalesced. A successful read survives a source rollback together with the
+private writes it saw; those may include values that were later overwritten or rolled back, and they
+never change shared history. Aborted transactions lose their header and writes; their successful
+reads stay as standalone requests.
 
-DuckDB capture origins are adopted ART accesses or successful row-change facts; API origins are statement starts; Pixels CDC uses one work unit per applied source transaction. They follow increasing raw `source_event` order. PostgreSQL uses statements as work units and assigns `source_event` during its ordered transaction merge, preserving backend/request identities. Statements without index operations remain accounted for, never as synthetic accesses. Trace itself follows transaction resolution and within-transaction order.
+A source row change maintains the primary index and every exported secondary index in index ID
+order: a changed secondary key becomes Delete(old) and Put(new), an unchanged one receives the new
+row version. Workload writes keep their source event, work unit, mutation ordinal and business
+origin, and the service must not expand them again.
 
-Baseline work units group 4096 source rows across tables before index expansion; all entries for a row stay together. Controls use workUnitId 0; workload origins use positive IDs. Routing preserves recorded order and bindings; work units do not reconstruct a serverless DAG.
+A benchmark profile's `trace.secondary_indexes` selects secondary export; a profile without a
+`trace` section exports primary indexes only. A primary-only export drops secondary operations and
+every read group with a secondary member, and keeps transaction boundaries and read visibility. The
+manifest declares `primary_only` or `all_source_definitions`; replay cannot ask for indexes a Trace
+lacks. Pixels exports primary indexes only.
 
-## Operations and index expansion
+Members of a `ReadGroup` share one table and read point. They combine by value: intersection keeps
+the first member's order, union keeps first occurrence. Every index must map a row to the same value
+within a table and snapshot. Each member is its own RPC, and the group's expected count applies to
+the combined result.
 
-| Operation | Meaning |
-| --- | --- |
-| Baseline Insert | One exported index entry at version 0. |
-| Search / SearchGroup | Recorded bounds/read point, with native expected count; groups preserve one source access. |
-| Upsert | The final committed action for one physical index identity at a source version. |
-| Logical delete | Versioned invalidation without a sentinel RowID/Locator. |
-| Begin | Source transaction boundary, not an RPC. |
-| TraceEnd | Source Commit/Abort outcome with exact exported operation/write counts; not an RPC. |
+## Work units
 
-Source changes expand to the primary and every exported secondary index in increasing IndexID order. Changed secondary values delete the old identity and upsert the new; unchanged secondary keys also receive the new row version. Generation checks complete source expansions before coalescing. The service must not expand entries again.
+A work unit identifies where an operation came from: a statement for PostgreSQL and API sources, an
+applied transaction for Pixels. Statements without index operations still count. Trace order follows
+transaction resolution and the order within each transaction, so provenance can differ from record
+order. A Pixels transaction without index changes keeps its version and work unit and adds no
+requests.
 
-Baseline expansion members share source identity, RowID and a complete consecutive `expansionPosition` / `expansionSize`. Exported workload writes are independent final entries with expansion `(0, 1)` and retain their original mutation ordinal, work unit and source event. Deletes carry `deleted_row_id`. SearchGroup has one source position per member and a shared group expectation. Replay issues each member as an individual Get/Scan and validates their client-side combination. `TraceEnd.operations` counts exported writes and search members, and `TraceEnd.writes` counts exported writes. Its position's `expected_count` retains the source mutation count as a provenance bound.
+Baseline work units group 4096 source rows across tables and keep each row's entries together.
+Headers have no work unit. Work units do not assign operations to replay clients; see
+[replay](index-service.md#replay).
 
-`trace.secondary_indexes` defaults to false. The manifest declares `secondary_index_coverage` as `primary_only` or `all_source_definitions`; source database indexes remain intact. Primary-only export omits secondary writes/searches and whole groups containing secondary members. It preserves source outcomes, including empty transactions, read points and original provenance; exported request/write counts are recomputed.
+## Limits
 
-Searches before a source transaction's first write cannot depend on its outcome and are exported at once, so long read-only transactions are not buffered. PostgreSQL capture likewise releases a long transaction's statements before its first write in bounded pieces: they become standalone snapshot searches ordered after every commit they observed, and the transaction keeps one resolution slot at its outcome. From the first write, the writer buffers the transaction, bounded by 1,000,000 source operations. It validates source accounting, expansions, groups and read points before excluding operations. Preflight validates exported counts, provenance, unique physical keys per commit version and snapshot-only searches before consumption-side filtering. Secondary-enabled consumption rejects a primary-only Trace before backend access; full exports support either setting. Baseline loading drains before workload sending. Snapshot queries wait for required pending write ACKs in replay; no synthetic request or server-side transaction control is added. Failures stop/cancel outstanding work.
-
-Search uses canonical key order, ascending unless requested otherwise; a positive API limit is a maximum. The stored operation layout can represent relocation; current sources do not emit it and the public data API does not expose relocation/GC.
-
-## Access projection
-
-Source capture represents a finally adopted index access's snapshot-visible output, including prior writes in its transaction. The committed Trace export subsequently excludes transaction-local accesses. It excludes subsequent non-index filtering, sorting, aggregation and other SQL operators, so SQL result counts may differ. For DuckDB, this is an adopted ART access; abandoned attempts and physical candidate order/cost remain diagnostics.
-
-Complete index output remains a complete Search even if downstream JOIN/LIMIT discards it. All base and transaction-local matches must be exhausted. Incomplete output is rejected: no exact partial-range/order projection is implemented, and SQL LIMIT cannot become a Search limit.
-
-| DuckDB access | Projection |
-| --- | --- |
-| Single-column ART equality/comparison | Actual typed bounds; intersect two bounds where present. |
-| Supported repeated point probes | Deduplicate points; union group with the native visible result count. |
-| Base and transaction-local probes | Matching conditions and the actual snapshot plus earlier local writes. |
-| Interrupted primary-key equality | Accept only identical equality predicates and exactly one emitted matching PK; uniqueness proves complete logical output without a final empty fetch. |
-| Abandoned/internal-history access or a statement without index access | No synthetic benchmark Search. |
-| Missing identity/batch/close facts, unsupported conditions/types or ambiguous intra-statement ordering | Reject generation. |
-
-YCSB API Scan retains its explicit maximum result count and may exhaust the range earlier. It does not alter capture early-stop rules. Failed SQL internals immediately undone without later-visible results stay diagnostic, not logical writes; unknown physical success is neither all-success nor zero work. Source validation retains earlier successful writes and accurately projected searches with the actual outcome before committed export filtering. An observed read of those internal temporary writes requires explicit supported semantics before projection.
-
-## Replay preflight
-
-`check-replay CONFIG TRACE` validates without invoking an adapter; replay already performs preflight. Checks cover manifest/catalog integrity, physical/logical digests, counts, contiguous resolution slots and the declared watermark, baseline expansions, final-write uniqueness/source bindings, client coverage, requested value capability and sufficient supply. Baseline validation is fused with loading and accepts only version-zero Inserts. Source failures, missing completion facts, unresolved transactions or snapshot mismatches prevent publication even if final rows appear correct.
-
-Supply counts effective requests after filtering, excluding baseline/source markers, aborted writes and transaction-local searches; each SearchGroup member counts once. Required supply is warmup operations + ceil(rate × measurement seconds × (1 + margin)). Insufficient supply fails before loading/sending. Dispatch warmup, measurement windows and operation rates use this same primitive-operation count. Source terminal markers have no service call or latency samples. Warmup responses remain excluded from measured latency and completion rates even when they arrive after the measured window starts. Supply does not establish achievable throughput; Trace is finite and has no segmented resume/checkpoints.
-
-Reports distinguish baseline/workload records, effective requests, transactions/outcomes, responses, in-flight work and backpressure. `last_resolved_version` includes Abort. RowID replay does not rewrite native rows. [Service checks](index-service.md#results-and-failure-handling) validate counts/completion and harness target binding, not every result identity; small independent semantic counterexamples are separate from ordinary replay. Native row/history auditing is outside the delivered workflow.
+A transaction's committed and unknown-outcome buffers, its distinct-key write map and its pending
+private references each hold at most 1,000,000 items. PostgreSQL capture also bounds own-write,
+executor and subtransaction histories to 1,000,000 items each, decoded events to 16 MiB and
+compressed transaction spools to 4 GiB. The private context of one request follows the
+[service limit](index-service.md#reads). Exceeding a limit fails generation with diagnostics.
 
 ## Source scope
 
-Only clean pinned benchmark sources with supported native schemas/configurations are accepted. Generation creates a private database; dynamic DDL and arbitrary external databases are unsupported. Baseline counts must match every configured table independently.
+Only clean pinned sources and supported schemas are accepted. Generation creates its own databases;
+dynamic DDL and external databases are unsupported, and baseline counts must match for every table.
 
-| Source | Data and behavior |
+| Source | Scope and limits |
 | --- | --- |
-| YCSB / api | UTF-8 keys, configured binary fields, one primary index; real A/B/C/F/D/E calls. Baseline-only buffering requires successful worker completion and matching committed/emitted insert counts; workload calls are not batched. F remains separate Read and Update calls. |
-| sysbench / capture | Configured sbtest tables, id primary and k secondary indexes; six configured OLTP scripts including delete/reinsert and native conflict retry. |
-| HyBench / capture | Eight tables, eight primary and thirteen secondary indexes; AP → TP → concurrent XP. Native transaction conflicts (DuckDB write conflicts; PostgreSQL deadlocks and serialization failures) roll back that transaction and continue, retaining source diagnostics/outcomes; other SQL errors fail. |
-| HyBench / cdc | The same upstream CSVs independently load an uninstrumented source PostgreSQL and Pixels. Pixels inputs are converted to `\|`-delimited text shards: unquoted empty CSV fields become NULL (`\N`), quoted empty strings stay empty, CHAR padding and ISO date conversion match PostgreSQL, and values requiring Pixels LOAD escaping are rejected. Text widths are derived from those inputs. PostgreSQL keeps its single baseline transaction; both loads and per-table counts must complete before CDC starts. A failed source transaction or Pixels visibility publication never yields a published Trace. pixels-sink applies the logical decoding stream (`REPLICA IDENTITY FULL`, no primary-key changes) to Pixels Retina, one Pixels transaction per source transaction. The Trace holds the primary-index calls of Retina: inserts as upserts, the key lookups of updates and deletes as snapshot point searches at the previous version, updates as upserts and deletes as logical deletes. SQL reads, aborted and read-only source transactions and secondary indexes are outside this scope; `trace.secondary_indexes` must be false. Each workload window ends with a marker transaction; when Pixels has applied it, every earlier source commit has been applied and projected. Marker transactions are not exported. A Pixels write or commit failure stops generation, because Pixels does not undo index entries on rollback. |
+| YCSB | UTF-8 keys, binary fields and one primary index; the official A–F workloads, F as separate Read and Update calls. Scan keeps its explicit result count. |
+| Sysbench | `sbtest` tables with the `id` primary and `k` secondary index, including native conflict retries. Skewed ids are not scrambled, so each table's hottest rows have the smallest ids. |
+| HyBench native | Eight tables with eight primary and thirteen secondary indexes; TP runs TP-1–TP-18, XP runs AT and IQ. Conflicting transactions roll back and continue; other SQL errors fail. |
+| HyBench CDC | The same CSV baseline in uninstrumented PostgreSQL and Pixels; one workload (`tp` or `xp`) runs on its own fresh source database, one Pixels transaction per committed source transaction; XP runs without IQ clients. TP and XP may share a sealed CSV and Pixels baseline, never a source database or CDC input. |
+| Sysbench CDC | Baseline exported from the PostgreSQL database that then runs `oltp_read_write` without point and range SELECTs. Pixels applies the committed changes, including DELETE and reinsert; UPDATEs that change no row produce nothing. |
 
-Pixels CDC runs a HyBench-derived TP/AT transaction workload: AP is skipped and XP has only AT clients. TP/AT SQL, including business reads, transaction boundaries and rollback behavior, is retained. SQL executes on PostgreSQL; Pixels applies CDC without AP/IQ SQL execution. Each batch's `resolved.props` records `apclient=0` and `xapclient=0`; the shared profile's `ap_clients` and `xp_query_clients` apply only to native capture. The `xp` stage uses `xp_transaction_clients` and the XP duration. The manifest's `source_evidence.workload_scope` records this subset; this is not full HyBench HTAP.
+PostgreSQL reads describe the complete index output before SQL filtering, joins, sorting or
+aggregation. Sequential scans produce no index requests. An index scan the executor stops early, for
+example under a LIMIT, is exported as the part of the index it consumed (a single primary-key range
+as a Scan limited to the visible rows read); the SQL LIMIT itself is never copied. Incomplete or
+unsupported access facts prevent publication. A failed or partial executor
+certifies no reads; completed nested reads stay valid even if later source work rolls back.
+HyBench's `query_coverage` binds IQ-1–IQ-6 success and failure counts, executed indexes and exported
+accesses, and main-IQ successes must match the client's own counts. Index coverage is not SQL or
+HTAP coverage.
 
-Source retries require matching outcomes; the generator does not invent accesses by rerunning SQL or silently retry failed SQL. Setup, execution and shutdown have separate bounds; cleanup errors cannot replace the first failure. Successful publication requires normal shutdown, not crash recovery.
+CDC Traces cover Pixels primary-index calls only: no source SQL reads, read-only or aborted
+transactions, or secondary indexes. The CDC input's `source_evidence.workload_scope` records the
+source workload. Native capture rejects primary-key assignments, including those of later-aborted
+attempts; Pixels rejects key changes but allows assigning an unchanged key. CDC needs FULL replica
+identity, and its index lookups must agree with each following change. Write, commit, sink or
+visibility failures prevent publication, because Pixels cannot undo applied index entries.
+
+Rewrite, physical version GC, retries of writes with unknown outcome and crash recovery are
+unsupported. [Pixels experiment inputs](pixels-experiment.md#prepare-once-restore-for-each-run)
+store row changes in their own format, separate from the Trace.

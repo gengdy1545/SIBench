@@ -2,17 +2,63 @@ package org.sibench.schema;
 
 import static org.junit.Assert.*;
 
-import com.google.gson.JsonParser;
-
-import org.junit.Test;
-import org.sibench.capture.IndexCatalog;
-import org.sibench.config.ConfigValues;
-
 import java.io.IOException;
 import java.nio.file.*;
 import java.util.*;
+import org.junit.Test;
+import org.sibench.config.ConfigValues;
+import org.sibench.trace.IndexCatalog;
 
 public class SourceSchemaTest {
+    @Test
+    public void capturedDdlUsesBoundBytesAndRecordedSourceIdentity() throws Exception {
+        Path directory = Files.createTempDirectory("sibench-captured-ddl-");
+        Path ddl =
+                Files.writeString(
+                        directory.resolve("schema.sql"), "CREATE TABLE a(id int PRIMARY KEY);\n");
+        try {
+            String digest = org.sibench.config.Digests.sha256(ddl);
+            var source = SourceSchema.captured(ddl, "captured-source", digest, "hybench");
+            assertEquals("captured-source", source.sourceCommit());
+            assertEquals("a", source.tables().get(0).name());
+            Files.writeString(ddl, "CREATE TABLE b(id int PRIMARY KEY);\n");
+            assertThrows(
+                    IOException.class,
+                    () -> SourceSchema.captured(ddl, "captured-source", digest, "hybench"));
+        } finally {
+            Files.delete(ddl);
+            Files.delete(directory);
+        }
+    }
+
+    @Test(timeout = 60_000)
+    public void gitStderrStaysOutOfValuesAndExplainsFailures() throws Exception {
+        Path directory = Files.createTempDirectory("sibench-git-");
+        // More stderr than a pipe buffers: reading the streams in sequence would block forever.
+        Path git =
+                Files.writeString(
+                        directory.resolve("git"),
+                        "#!/bin/sh\necho value\n"
+                                + "if [ \"$1\" = 0 ]; then echo 'warning: unable to access ignore' >&2; head -c 1048576 /dev/zero >&2\n"
+                                + "else echo 'fatal: not a git repository' >&2; fi\nexit \"$1\"\n");
+        try {
+            assertTrue(git.toFile().setExecutable(true));
+            assertEquals("value", SourceSchema.stdout(List.of(git.toString(), "0")));
+            var failure =
+                    assertThrows(
+                            IOException.class,
+                            () -> SourceSchema.stdout(List.of(git.toString(), "1")));
+            // The failure keeps the exit status and the child's own diagnostic.
+            assertTrue(
+                    failure.getMessage(),
+                    failure.getMessage().contains("exit 1")
+                            && failure.getMessage().contains("fatal: not a git repository"));
+        } finally {
+            Files.delete(git);
+            Files.delete(directory);
+        }
+    }
+
     static Map<String, Object> config(String path) throws IOException {
         return ConfigValues.parse(Files.readString(Path.of(path)));
     }
@@ -44,8 +90,6 @@ public class SourceSchemaTest {
         IndexCatalog catalog = IndexCatalog.fromSchema(schema);
         assertEquals("idx_loanapps_1", catalog.definitions().get(8).name());
         assertEquals("idx_ca_1", catalog.definitions().get(20).name());
-        var provenance = new com.google.gson.Gson().toJsonTree(catalog.provenance()).getAsJsonObject();
-        assertEquals(catalog.describe(), IndexCatalog.fromManifest(provenance).describe());
     }
 
     @Test
@@ -102,30 +146,12 @@ public class SourceSchemaTest {
     }
 
     @Test
-    public void unsupportedSourceOptionsAndPinsFailExplicitly() throws Exception {
-        for (var option :
-                Map.<String, Object>of(
-                                "secondary",
-                                true,
-                                "create-secondary",
-                                false,
-                                "pgsql-variant",
-                                "redshift",
-                                "create-table-options",
-                                "WITH (fillfactor=50)")
-                        .entrySet()) {
-            var config = config("src/test/resources/config/sysbench_2k.yaml");
-            var nativeConfig = ConfigValues.object(config, "native");
-            nativeConfig.put(option.getKey(), option.getValue());
-            config.put("native", nativeConfig);
-            assertThrows(
-                    IllegalArgumentException.class, () -> SourceSchema.read(Path.of(""), config));
-        }
+    public void sourcesOutsideTheirGitlinkFailExplicitly() throws Exception {
         var config = config("src/test/resources/config/ycsb_1k.yaml");
         var source = ConfigValues.object(config, "source");
-        source.put("commit", "unreviewed");
+        source.put("path", "benchmark");
         config.put("source", source);
-        assertThrows(IllegalArgumentException.class, () -> SourceSchema.read(Path.of(""), config));
+        assertThrows(Exception.class, () -> SourceSchema.read(Path.of(""), config));
     }
 
     @Test

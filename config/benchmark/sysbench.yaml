@@ -3,36 +3,35 @@ purpose: native_capture
 benchmark: sysbench
 source:
   path: benchmark/sysbench
-  commit: 3ceba0b1e115f8c50d1d045a4574d8ed643bd497
 native:
-  tables: 8
-  table-size: 10882500
-  secondary: false
-  create-secondary: true
+  tables: 10
+  table-size: 10000000
   auto-inc: true
   skip-trx: false
   rand-seed: 20261019
-  rand-type: uniform
+  # Skewed ids are not scrambled: each table's hottest rows are its smallest ids.
+  rand-type: zipfian
   threads: 8
   prepare_threads: 8
+  # Native Trace client and Pixels baseline operation timeout; Pixels source preparation has no run cutoff.
   timeout_minutes: 720
   build_directory: build/benchmarks/sysbench
-  binary: src/sysbench
+  # Both runs use the upstream script and the same skew; only SELECT options differ.
   workloads:
     oltp_read_write:
-      events: 561761
-    oltp_update_index:
-      events: 702202
-    oltp_update_non_index:
-      events: 702202
-    oltp_delete:
-      events: 351101
-    oltp_insert:
-      events: 351101
-    oltp_point_select:
-      events: 1404403
+      script: oltp_read_write
+      events: 20000000
+      rand-zipfian-exp: 0.99
+    oltp_read_write_no_selects:
+      script: oltp_read_write
+      events: 20000000
+      rand-zipfian-exp: 0.99
+      # Disable business SELECTs for the PG-to-Pixels CDC workload; index lookups remain captured.
+      point-selects: 0
+      range-selects: false
 trace:
   secondary_indexes: false
-  workload_requests: 10000000
+  workload_requests: 100000000
+# Working database, logs and receipts; persistent Trace paths belong to the runtime CONFIG.
 artifacts:
   directory: results/capture/sysbench

@@ -1,19 +1,18 @@
 package org.sibench.replay;
 
 import com.google.gson.*;
-
-import org.sibench.config.Digests;
-
 import java.io.IOException;
 import java.nio.file.*;
 import java.util.*;
+import org.sibench.config.Digests;
 
 /** Offline variant equivalence, not concurrent transport or timed performance. */
 public final class ReplayMatrixValidation {
     private ReplayMatrixValidation() {}
 
     public static void main(String[] args) throws IOException {
-        if (args.length != 2) throw new IllegalArgumentException("ReplayMatrixValidation TRACE OUTPUT");
+        if (args.length != 2)
+            throw new IllegalArgumentException("ReplayMatrixValidation TRACE OUTPUT");
         validate(Path.of(args[0]), Path.of(args[1]));
     }
 
@@ -21,17 +20,19 @@ public final class ReplayMatrixValidation {
         Files.createDirectory(output);
         Files.writeString(output.resolve("INCOMPLETE"), "Replay matrix not verified\n");
         var manifest = org.sibench.trace.TraceManifest.read(trace);
-        boolean[] scopes = org.sibench.trace.TraceManifest.secondaryIndexes(manifest)
-                ? new boolean[] {false, true} : new boolean[] {false};
+        boolean[] scopes =
+                org.sibench.trace.TraceManifest.secondaryIndexes(manifest)
+                        ? new boolean[] {false, true}
+                        : new boolean[] {false};
         var reports = new ArrayList<Map<String, Object>>();
         var expected = new HashMap<String, String>();
         for (boolean secondary : scopes)
-            for (String dispatch : List.of("operation", "transaction"))
+            for (int batchSize : new int[] {1, 256})
                 for (int clients : new int[] {1, 2}) {
-                    String name = "secondary-" + secondary + "-" + dispatch + "-" + clients;
+                    String name = "secondary-" + secondary + "-" + batchSize + "-" + clients;
                     var config =
                             new ReplayConfig(
-                                    secondary, 0, 0, 0, 0, dispatch, clients, 4096, 60);
+                                    secondary, 0, 0, 0, 0, clients, 4096, 60, batchSize, 1 << 20);
                     var report =
                             ReferenceReplay.audit(trace, config, output.resolve(name + ".json"));
                     for (var item : (List<?>) report.get("results")) {
@@ -73,10 +74,10 @@ public final class ReplayMatrixValidation {
                                         "variants",
                                         reports,
                                         "scope",
-                                        "1/2 clients x both dispatch modes x supported secondary settings;"
-                                            + " declared value modes,"
-                                            + " operation-order/state/count equivalence;"
-                                            + " no real network or performance claim.")),
+                                        "1/2 clients x 1/256 writes per batch x supported secondary settings;"
+                                                + " declared value modes,"
+                                                + " operation-order/state/count equivalence;"
+                                                + " no real network or performance claim.")),
                 StandardOpenOption.CREATE_NEW);
         Files.delete(output.resolve("INCOMPLETE"));
     }

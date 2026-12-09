@@ -1,0 +1,27 @@
+# Relive client settings (index/relive/README.md). cfs_root must be on a cached NFSv4 mount.
+cfs_root: /mnt/efs/sibench/relive/RUN-ID
+index: sibench
+shards: [default]
+# Rotate after a complete record reaches either limit; preparation includes a 5200 ms confirmation wait.
+segment_rows: 1200000
+segment_bytes: 268435456
+prepare_timeout_ms: 30000
+metastore:
+  backend: dynamodb
+  endpoint: https://dynamodb.us-east-1.amazonaws.com
+  region: us-east-1
+  table: relive_metadata
+  namespace: RUN-ID
+  access_key_env: AWS_ACCESS_KEY_ID
+  secret_key_env: AWS_SECRET_ACCESS_KEY
+# Level-1 SSTs. Without object_store, the maintenance job only flushes sealed segments to level 0 on CFS.
+object_store:
+  endpoint: https://s3.us-east-1.amazonaws.com
+  region: us-east-1
+  bucket: replace-with-your-bucket
+  prefix: sibench/work/index/relive/RUN-ID
+  access_key_env: AWS_ACCESS_KEY_ID
+  secret_key_env: AWS_SECRET_ACCESS_KEY
+# Read paths and when same_mount: page_cache applies: index/relive/docs/architecture.md#visibility-assumptions
+# reads:
+#   same_mount: direct

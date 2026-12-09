@@ -2,12 +2,13 @@ package org.sibench.schema;
 
 import static org.sibench.config.ConfigValues.*;
 
-
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 
 /** Reviewed layouts for the three pinned benchmark sources, not arbitrary SQL. */
 public final class SourceSchema {
@@ -45,7 +46,8 @@ public final class SourceSchema {
             Path source,
             List<Table> tables,
             Map<String, String> fingerprints,
-            Map<String, Object> nativeConfig) throws IOException {
+            Map<String, Object> nativeConfig)
+            throws IOException {
         this(
                 benchmark,
                 source,
@@ -64,11 +66,28 @@ public final class SourceSchema {
             List<Table> tables,
             Map<String, String> fingerprints,
             List<Index> secondaryOrder,
-            Map<String, Object> nativeConfig) throws IOException {
+            Map<String, Object> nativeConfig)
+            throws IOException {
+        this(benchmark, source, tables, fingerprints, secondaryOrder, nativeConfig, null);
+    }
+
+    private SourceSchema(
+            String benchmark,
+            Path source,
+            List<Table> tables,
+            Map<String, String> fingerprints,
+            List<Index> secondaryOrder,
+            Map<String, Object> nativeConfig,
+            String capturedCommit)
+            throws IOException {
         this.benchmark = benchmark;
         try {
-            this.sourceCommit = Files.exists(source.resolve(".git"))
-                    ? git(source, "rev-parse", "HEAD") : "unverified";
+            this.sourceCommit =
+                    capturedCommit != null
+                            ? capturedCommit
+                            : Files.exists(source.resolve(".git"))
+                                    ? git(source, "rev-parse", "HEAD")
+                                    : "unverified";
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new IOException("Interrupted reading source identity", interrupted);
@@ -84,6 +103,33 @@ public final class SourceSchema {
                         : Collections.unmodifiableMap(new LinkedHashMap<>(nativeConfig));
     }
 
+    /**
+     * Layout and provenance bound by a published CDC artifact, independent of a source checkout.
+     */
+    public static SourceSchema captured(
+            Path ddl, String sourceCommit, String expectedDigest, String benchmark)
+            throws IOException {
+        require(
+                Set.of("hybench", "sysbench").contains(benchmark),
+                "Unsupported captured benchmark");
+        byte[] bytes;
+        try (var input = Files.newInputStream(ddl)) {
+            bytes = input.readNBytes((16 << 20) + 1);
+        }
+        String digest = HexFormat.of().formatHex(org.sibench.config.Digests.digest().digest(bytes));
+        if (bytes.length > 16 << 20 || !digest.equals(expectedDigest))
+            throw new IOException("Captured source DDL changed");
+        var layout = SimpleDdl.read(new String(bytes, StandardCharsets.UTF_8), "");
+        return new SourceSchema(
+                benchmark,
+                ddl.getParent(),
+                layout.tables(),
+                Map.of("schema.sql", digest),
+                List.of(),
+                null,
+                sourceCommit);
+    }
+
     public static SourceSchema read(Path root, Map<String, Object> config)
             throws IOException, InterruptedException {
         String benchmark = string(config, "benchmark");
@@ -91,7 +137,6 @@ public final class SourceSchema {
         require(Set.of("hybench", "ycsb", "sysbench").contains(benchmark), "Unsupported benchmark");
         root = root.toRealPath();
         String pin = git(root, "rev-parse", ":" + string(declared, "path"));
-        require(pin.equals(string(declared, "commit")), "Source assertion differs from its submodule gitlink");
         Path source = root.resolve(string(declared, "path")).toRealPath();
         require(
                 source.startsWith(root.resolve("benchmark").toRealPath()),
@@ -136,9 +181,7 @@ public final class SourceSchema {
             throws IOException {
         int fields = Math.toIntExact(positive(nativeConfig, "fieldcount"));
         require(fields <= 1024, "YCSB schema fieldcount exceeds 1024");
-        String table =
-                nativeConfig.containsKey("table") ? string(nativeConfig, "table") : "usertable";
-        require(table.equals("usertable"), "Current YCSB layout requires usertable");
+        String table = "usertable";
         var columns = new ArrayList<Column>();
         columns.add(new Column("ycsb_key", "character varying", false, DefaultValue.none()));
         for (int i = 0; i < fields; i++)
@@ -162,20 +205,6 @@ public final class SourceSchema {
             throws IOException {
         int count = Math.toIntExact(positive(nativeConfig, "tables"));
         require(count <= 10000, "sysbench schema table count exceeds 10000");
-        require(
-                !nativeConfig.containsKey("secondary") || !bool(nativeConfig, "secondary"),
-                "sysbench secondary=true replaces the primary key and is unsupported");
-        require(
-                !nativeConfig.containsKey("create-secondary")
-                        || bool(nativeConfig, "create-secondary"),
-                "sysbench source must create all k secondary indexes");
-        require(
-                !nativeConfig.containsKey("pgsql-variant"),
-                "sysbench pgsql-variant is unsupported by the DuckDB driver");
-        require(
-                !nativeConfig.containsKey("create-table-options")
-                        || string(nativeConfig, "create-table-options").isEmpty(),
-                "Custom sysbench table options are unsupported");
         boolean auto = !nativeConfig.containsKey("auto-inc") || bool(nativeConfig, "auto-inc");
         var tables = new ArrayList<Table>();
         for (int i = 1; i <= count; i++) {
@@ -211,23 +240,48 @@ public final class SourceSchema {
                                     new Index("k_" + i, "k", false))));
         }
         return new SourceSchema(
-                "sysbench", source, tables, hashes(source, "src/lua/oltp_common.lua"), nativeConfig);
+                "sysbench",
+                source,
+                tables,
+                hashes(source, "src/lua/oltp_common.lua"),
+                nativeConfig);
     }
 
     private static String git(Path source, String... args)
             throws IOException, InterruptedException {
         var command = new ArrayList<>(List.of("git", "-C", source.toString()));
         command.addAll(List.of(args));
-        Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+        return stdout(command);
+    }
+
+    /** Warnings such as an unreadable global ignore file must not read as a dirty worktree. */
+    static String stdout(List<String> command) throws IOException, InterruptedException {
+        Process process = new ProcessBuilder(command).start();
+        // Drain stderr concurrently so a full pipe cannot block the command.
+        var stderr = new FutureTask<>(() -> process.getErrorStream().readAllBytes());
+        var drain = new Thread(stderr, "source-stderr");
+        drain.setDaemon(true);
+        drain.start();
         String value =
                 new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
-        if (process.waitFor() != 0) throw new IOException("Cannot verify source: " + value);
-        return value;
+        int status = process.waitFor();
+        if (status == 0) return value;
+        String diagnostic;
+        try {
+            diagnostic = new String(stderr.get(), StandardCharsets.UTF_8).trim();
+        } catch (ExecutionException unreadable) {
+            throw new IOException("Cannot verify source: exit " + status, unreadable.getCause());
+        }
+        throw new IOException(
+                "Cannot verify source: exit "
+                        + status
+                        + (diagnostic.isEmpty() ? "" : ": " + diagnostic));
     }
 
     private static Map<String, String> hashes(Path source, String... paths) throws IOException {
         var result = new LinkedHashMap<String, String>();
-        for (String path : paths) result.put(path, org.sibench.config.Digests.sha256(source.resolve(path)));
+        for (String path : paths)
+            result.put(path, org.sibench.config.Digests.sha256(source.resolve(path)));
         return result;
     }
 

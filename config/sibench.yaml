@@ -5,30 +5,99 @@ target:
   secondary_indexes:
     enabled: false
   service:
-    adapter: grpc
+    # The deployed Index Service for this run; every backend speaks the same gRPC protocol.
     endpoint: 127.0.0.1:50551
     value: row_id
 replay:
-  dispatch_mode: operation
   client_count: 64
-  max_in_flight: 4096
+  max_in_flight: 16384
+  # Consecutive writes within a transaction; reads and transaction boundaries end a batch.
+  write_batch_operations: 256
+  write_batch_bytes: 1048576
   request_timeout_seconds: 600
+# SIBench's object-storage connections: artifact transfer, RocksDB-Cloud, SlateDB and Pixels storage
+# (Relive uses its client YAML). s3:// selects aws, cos:// selects cos; see docs/generate.md.
+object_storage:
+  aws:
+    endpoint: https://s3.us-east-1.amazonaws.com
+    region: us-east-1
+    addressing: virtual_hosted
+    access_key_env: AWS_ACCESS_KEY_ID
+    secret_key_env: AWS_SECRET_ACCESS_KEY
+    session_token_env: AWS_SESSION_TOKEN
+  cos:
+    endpoint: https://cos-internal.ap-guangzhou.tencentcos.cn
+    region: ap-guangzhou
+    addressing: virtual_hosted
+    access_key_env: COS_SECRET_ID
+    secret_key_env: COS_SECRET_KEY
+    session_token_env: COS_SESSION_TOKEN
 benchmarks:
-  - config: config/benchmark/ycsb.yaml
-    mode: api
-    engine: rocksdb
-  - config: config/benchmark/sysbench.yaml
-    mode: capture
+  # One workload per entry; Pixels preparation needs exactly one entry. Sizes: docs/generate.md#scale.
+  hybench-tp:
+    config: config/benchmark/hybench.yaml
     engine: postgres
-  - config: config/benchmark/hybench.yaml
-    mode: cdc
-    engine: pixels
+    workloads: [tp] # Select exactly one native workload: tp (default) or xp.
+    trace:
+      generate: false
+      directory: results/traces/hybench-tp
+      upload:
+        enabled: false
+  sysbench-no-selects:
+    config: config/benchmark/sysbench.yaml
+    engine: postgres
+    workloads: [oltp_read_write_no_selects]
+    trace:
+      generate: false
+      directory: results/traces/sysbench-no-selects
+      upload:
+        enabled: false
 engines:
-  duckdb: config/engine/duckdb.yaml
   postgres: config/engine/postgres.yaml
   rocksdb: config/engine/rocksdb.yaml
   pixels: config/engine/pixels/pixels.yaml
+# pixels-experiment CONFIG [CDC_INPUT_DIRECTORY] PIXELS_BASELINE_DIRECTORY OUTPUT_DIRECTORY; independent of prepare-cdc.
+# With updates: false, omit the CDC input directory, set both workload request controls and
+# max_transactions to zero and disable freshness.
+pixels_experiment:
+  trace: true
+  updates: true
+  max_transactions: 0 # Optional source transaction cap; a request target can stop admission earlier.
+  # Target exported workload index operations, excluding baseline and markers. Also sizes HyBench's
+  # source change budget; Sysbench keeps its explicit events. Zero disables request-based stopping.
+  workload_requests: 100000000
+  minimum_workload_requests: 0 # Optional full-input minimum when workload_requests and max_transactions are zero.
+  max_in_flight_transactions: 64 # Bound admitted, not-yet-exported CDC transactions when the budget is enabled.
+  # Per target operation/barrier/drain, not a deadline for applying the whole CDC input.
+  timeout_seconds: 172800
+  queries:
+    enabled: false
+    timing: after # after the selected updates, or during their application
+    directory: "" # Ready-to-run Trino .sql files, sorted by filename.
+    rounds: 1
+  freshness:
+    enabled: false
+    table: savingaccount
+    column: fresh_ts
+    sample_seconds: 5
+  trino:
+    # Set server for a dedicated external cluster with fixed Pixels service ports, or deployment_directory for a managed node.
+    server: ""
+    deployment_directory: ""
+    user: sibench
+    catalog: pixels
+    schema: postgres
+    timeout_seconds: 120
+    heap: 40G
+    query_memory: 24GB
+    query_total_memory: 28GB
+    heap_headroom: 12GB
+    threads: 32
 analysis:
+  # Exact returned-row locality (analyze-accesses): requests per window and external-sort memory.
+  accesses:
+    window_requests: 10000
+    sort_memory_bytes: 134217728
   layout:
     entries_per_block: 256
     blocks_per_file: 4096

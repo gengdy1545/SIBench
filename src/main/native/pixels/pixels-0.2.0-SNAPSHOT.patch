@@ -1,85 +1,161 @@
 --- a/pixels-cli/src/main/java/io/pixelsdb/pixels/cli/executor/LoadExecutor.java
 +++ b/pixels-cli/src/main/java/io/pixelsdb/pixels/cli/executor/LoadExecutor.java
-@@ -123,7 +123,7 @@
- 
+@@ -167,7 +167,7 @@
+
                  } catch (RetinaException e)
                  {
 -                    System.out.println("add visibility for ordered file '" + file + "' failed");
 +                    throw new IllegalStateException("Cannot publish LOAD visibility for " + file.getName(), e);
                  }
              }
- 
---- a/pixels-cli/src/main/java/io/pixelsdb/pixels/cli/load/AbstractPixelsConsumer.java
-+++ b/pixels-cli/src/main/java/io/pixelsdb/pixels/cli/load/AbstractPixelsConsumer.java
-@@ -45,7 +45,6 @@
- import java.util.List;
- import java.util.concurrent.BlockingQueue;
- import java.util.concurrent.ConcurrentLinkedQueue;
--import java.util.concurrent.TimeUnit;
- import java.util.concurrent.atomic.AtomicInteger;
- import java.util.regex.Pattern;
- 
-@@ -67,6 +66,7 @@
-     protected TypeDescription schema;
-     protected int maxRowNum;
-     protected String regex;
-+    protected Pattern delimiterPattern;
-     protected EncodingLevel encodingLevel;
-     protected boolean nullsPadding;
-     protected SinglePointIndex index;
-@@ -97,6 +97,7 @@
-         this.schema = TypeDescription.fromString(parameters.getSchema());
-         this.maxRowNum = parameters.getMaxRowNum();
-         this.regex = parameters.getRegex().equals("\\s") ? " " : parameters.getRegex();
-+        this.delimiterPattern = Pattern.compile(Pattern.quote(this.regex));
-         this.encodingLevel = parameters.getEncodingLevel();
-         this.nullsPadding = parameters.isNullsPadding();
-         this.orderMapping = parameters.getOrderMapping();
-@@ -124,14 +125,14 @@
-         {
-             while (isRunning)
-             {
--                String originalFilePath = inputFiles.poll(2, TimeUnit.SECONDS);
-+                String originalFilePath = inputFiles.poll();
-                 if (originalFilePath != null)
-                 {
-                     count++;
-                     processSourceFile(originalFilePath);
-                 } else
-                 {
--                    // No source file can be consumed within 2 seconds, loading is considered finished.
-+                    // LoadExecutor fills the complete queue before starting consumers.
-                     isRunning = false;
-                 }
+
+--- a/pixels-common/src/main/java/io/pixelsdb/pixels/common/retina/RetinaService.java
++++ b/pixels-common/src/main/java/io/pixelsdb/pixels/common/retina/RetinaService.java
+@@ -204,6 +204,12 @@
+             String token = UUID.randomUUID().toString();
+             CompletableFuture<RetinaProto.UpdateRecordResponse> future = new CompletableFuture<>();
+             pendingRequests.put(token, future);
++            // A stream failed concurrently may already have drained the pending requests.
++            if (isClosed)
++            {
++                pendingRequests.remove(token);
++                throw new RetinaException("Stream is already closed");
++            }
+
+             RetinaProto.UpdateRecordRequest request = RetinaProto.UpdateRecordRequest.newBuilder()
+                     .setHeader(RetinaProto.RequestHeader.newBuilder().setToken(token).build())
+@@ -243,6 +249,20 @@
              }
-@@ -139,10 +140,6 @@
-             // Flush any remaining data from writers
-             flushRemainingData();
- 
--        } catch (InterruptedException e)
--        {
--            Thread.currentThread().interrupt();
--            throw new RuntimeException(this.getClass().getSimpleName() + " interrupted", e);
-         } catch (RuntimeException e)
+         }
+
++        /** A failed stream answers no pending or later request; fail them instead of leaving them unresolved. */
++        void fail(Throwable error)
++        {
++            isClosed = true;
++            for (String token : pendingRequests.keySet())
++            {
++                CompletableFuture<RetinaProto.UpdateRecordResponse> future = pendingRequests.remove(token);
++                if (future != null)
++                {
++                    future.completeExceptionally(error);
++                }
++            }
++        }
++
+         @Override
+         public void close()
          {
-             throw e;
-@@ -246,7 +243,7 @@
-     protected void writeRowToBatch(VectorizedRowBatch rowBatch, String line, long timestamp)
+@@ -286,6 +306,7 @@
+             public void onError(Throwable t)
+             {
+                 logger.error("Retina Stream update failed from server side", t);
++                handler.fail(t);
+                 latch.countDown();
+             }
+
+
+--- a/pixels-common/src/main/java/io/pixelsdb/pixels/common/utils/ConfigFactory.java
++++ b/pixels-common/src/main/java/io/pixelsdb/pixels/common/utils/ConfigFactory.java
+@@ -27,6 +27,8 @@
+ import java.util.HashMap;
+ import java.util.Map;
+ import java.util.Properties;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
+ 
+ /**
+  * @author hank
+@@ -51,6 +53,12 @@
+     private final Properties prop;
+ 
+     /**
++     * A value may name an environment variable as ${NAME}, so that a properties file names a credential
++     * instead of holding it; ${NAME:-} reads as empty when NAME is unset.
++     */
++    private static final Pattern REFERENCE = Pattern.compile("\\$\\{([A-Za-z_][A-Za-z0-9_]*)(:-)?\\}");
++
++    /**
+      * Issue #114:
+      * Add configuration update callbacks.
+      * By registering update callback, other class can get their
+@@ -195,7 +203,32 @@
+ 
+     public synchronized String getProperty(String key)
      {
-         // limit=-1 keeps trailing empty fields; String.split(regex) drops them by default.
--        String[] colsInLine = Pattern.compile(Pattern.quote(regex)).split(line, -1);
-+        String[] colsInLine = delimiterPattern.split(line, -1);
-         writeRowToBatch(rowBatch, colsInLine, timestamp);
+-        return this.prop.getProperty(key);
++        return expand(key, this.prop.getProperty(key));
++    }
++
++    private static String expand(String key, String value)
++    {
++        if (value == null || !value.contains("${"))
++        {
++            return value;
++        }
++        Matcher matcher = REFERENCE.matcher(value);
++        StringBuilder result = new StringBuilder();
++        while (matcher.find())
++        {
++            String resolved = System.getenv(matcher.group(1));
++            if (resolved == null || resolved.isEmpty())
++            {
++                if (matcher.group(2) == null)
++                {
++                    throw new IllegalStateException("Property " + key + " needs environment variable " + matcher.group(1));
++                }
++                resolved = "";
++            }
++            matcher.appendReplacement(result, Matcher.quoteReplacement(resolved));
++        }
++        matcher.appendTail(result);
++        return result.toString();
      }
  
---- a/pixels-cli/src/main/java/io/pixelsdb/pixels/cli/load/IndexedPixelsConsumer.java
-+++ b/pixels-cli/src/main/java/io/pixelsdb/pixels/cli/load/IndexedPixelsConsumer.java
-@@ -94,7 +94,7 @@
-                  lineNumber++;
+     /**
+@@ -216,7 +249,7 @@
  
-                  // limit=-1 keeps trailing empty fields; String.split(regex) drops them by default.
--                 String[] colsInLine = Pattern.compile(Pattern.quote(regex)).split(line, -1);
-+                 String[] colsInLine = delimiterPattern.split(line, -1);
+             if (key.startsWith(prefix)) {
+                 String newKey = stripPrefix ? key.substring(prefix.length()) : key;
+-                result.setProperty(newKey, value);
++                result.setProperty(newKey, expand(key, value));
+             }
+         }
  
-                  // 1. Calculate Primary Key and Bucket ID
-                  ByteString pkByteString;
+--- a/pixels-storage/pixels-storage-s3/src/main/java/io/pixelsdb/pixels/storage/s3/Cos.java
++++ b/pixels-storage/pixels-storage-s3/src/main/java/io/pixelsdb/pixels/storage/s3/Cos.java
+@@ -23,6 +23,7 @@
+ import io.pixelsdb.pixels.common.utils.ConfigFactory;
+ import software.amazon.awssdk.http.apache.ApacheHttpClient;
+ import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
++import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
+ import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+ import software.amazon.awssdk.regions.Region;
+ import software.amazon.awssdk.services.s3.S3Client;
+@@ -53,6 +54,7 @@
+     private static String cosEndpoint;
+     private static String cosAccessKey;
+     private static String cosSecretKey;
++    private static String cosSessionToken;
+ 
+     static
+     {
+@@ -60,6 +62,8 @@
+         cosEndpoint = ConfigFactory.Instance().getProperty("cos.endpoint");
+         cosAccessKey = ConfigFactory.Instance().getProperty("cos.access.key");
+         cosSecretKey = ConfigFactory.Instance().getProperty("cos.secret.key");
++        // Optional; temporary credentials add a session token to the key pair.
++        cosSessionToken = ConfigFactory.Instance().getProperty("cos.session.token");
+     }
+ 
+     /**
+@@ -118,7 +122,9 @@
+                 .endpointOverride(URI.create(cosEndpoint))
+                 .region(Region.of(cosRegion))
+                 .credentialsProvider(StaticCredentialsProvider.create(
+-                        AwsBasicCredentials.create(cosAccessKey, cosSecretKey))).build();
++                        cosSessionToken == null || cosSessionToken.isEmpty()
++                                ? AwsBasicCredentials.create(cosAccessKey, cosSecretKey)
++                                : AwsSessionCredentials.create(cosAccessKey, cosSecretKey, cosSessionToken))).build();
+         
+     }
+ 

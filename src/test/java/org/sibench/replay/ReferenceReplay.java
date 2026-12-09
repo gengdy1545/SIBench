@@ -3,12 +3,6 @@ package org.sibench.replay;
 import static org.sibench.replay.ReplayInput.*;
 
 import com.google.gson.GsonBuilder;
-
-import org.sibench.capture.IndexOperationTrace;
-import org.sibench.capture.IndexReferenceReplay;
-import org.sibench.capture.RunTiming;
-import org.sibench.trace.TraceManifest;
-
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,6 +11,10 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.sibench.timing.RunTiming;
+import org.sibench.trace.IndexOperationTrace;
+import org.sibench.trace.IndexReferenceReplay;
+import org.sibench.trace.TraceManifest;
 
 /** A single-pass correctness reference, not a timed network/backend benchmark. */
 public final class ReferenceReplay {
@@ -43,19 +41,27 @@ public final class ReferenceReplay {
     private static List<Boolean> modes(Path directory) throws IOException {
         var declared = TraceManifest.read(directory).getAsJsonArray("value_kinds");
         var modes = new ArrayList<Boolean>();
-        for (boolean rowIds : new boolean[]{false, true})
-            if (declared.contains(new com.google.gson.JsonPrimitive(rowIds ? "row_id" : "locator"))) modes.add(rowIds);
+        for (boolean rowIds : new boolean[] {false, true})
+            if (declared.contains(new com.google.gson.JsonPrimitive(rowIds ? "row_id" : "locator")))
+                modes.add(rowIds);
         return List.copyOf(modes);
     }
 
     private static Map<String, Object> runDirectory(
-            Path directory, ReplayConfig config, List<Boolean> rowIdModes, Path report,
-            boolean auditState) throws IOException {
+            Path directory,
+            ReplayConfig config,
+            List<Boolean> rowIdModes,
+            Path report,
+            boolean auditState)
+            throws IOException {
         if (Files.exists(report)) throw new IOException("Replay report already exists: " + report);
         var manifest = TraceManifest.read(directory);
         for (boolean rowIds : rowIdModes)
-            TraceManifest.requireValue(directory, rowIds ? org.sibench.adapters.proto.ValueKind.ROW_ID
-                    : org.sibench.adapters.proto.ValueKind.LOCATOR);
+            TraceManifest.requireValue(
+                    manifest,
+                    rowIds
+                            ? org.sibench.adapters.ValueKind.ROW_ID
+                            : org.sibench.adapters.ValueKind.LOCATOR);
         var input = prepare(directory, config);
         return runChecked(
                 input.baseline(),
@@ -96,22 +102,21 @@ public final class ReferenceReplay {
                 double seconds = (System.nanoTime() - start) / 1e9;
                 Map<String, Object> result = new LinkedHashMap<>();
                 result.put("mode", mode);
-                result.put("baseline_operations", load.dispatched());
-                result.put("workload_operations", runtime.dispatched());
+                result.put("baseline_operations", load.effectiveRequests());
+                result.put("workload_operations", runtime.effectiveRequests());
                 result.put("baseline_seconds", loadSeconds);
                 result.put("workload_seconds", seconds);
-                result.put("operations_per_second", runtime.dispatched() / seconds);
+                result.put("operations_per_second", runtime.effectiveRequests() / seconds);
                 result.put("baseline_dispatch", load.describe());
                 result.put("workload_dispatch", runtime.describe());
                 result.put("queries", index.queries());
                 result.put("checked_result_items", index.checkedResults());
-                result.put("relocation_writes", index.relocationWrites());
                 if (auditState) result.put("primary_state_checksum", index.stateChecksum());
                 result.put("selected_version_checksum", index.selectedVersionChecksum());
                 result.put("snapshot_queries", index.snapshotQueries());
                 result.put("retained_index_versions", index.retainedVersions());
                 result.put("skipped_entry_histories", index.skippedHistories());
-                result.put("read_model", "committed_snapshot");
+                result.put("read_model", "snapshot_with_private_writes");
                 results.add(result);
             }
         }
@@ -122,12 +127,12 @@ public final class ReferenceReplay {
         output.put(
                 "scope",
                 "single-sender multi-client in-process correctness reference; clients share"
-                    + " reference service state; not a network or cross-client visibility"
-                    + " implementation; resolved-source version history and timestamp lookup,"
-                    + " ordered point/range/limited scans, pinned entries and intersection/union"
-                    + " search groups over order-preserving keys of the complete declared source"
-                    + " indexes, including reads before Abort and exclusion of aborted writes;"
-                    + " no RPC, persistence, concurrent MVCC, physical GC, rate scheduling or sustained-duration proof");
+                        + " reference service state; not a network or cross-client visibility"
+                        + " implementation; resolved-source version history and timestamp lookup,"
+                        + " ordered point/range/limited scans, pinned entries and intersection/union"
+                        + " search groups over order-preserving keys of the complete declared source"
+                        + " indexes, including transaction-private read contexts and rollback reads;"
+                        + " no RPC, persistence, concurrent MVCC, physical GC, rate scheduling or sustained-duration proof");
         Files.writeString(
                 report,
                 new GsonBuilder().setPrettyPrinting().create().toJson(output),

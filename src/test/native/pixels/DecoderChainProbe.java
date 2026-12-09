@@ -20,23 +20,39 @@ public class DecoderChainProbe {
         decoder.start();
         try {
             for (int i = 0; i < count; i++) {
-                pending.add(decoder.submit("one-table", i, value -> {
-                    if (value == 0) release.await(); else decoded.countDown();
-                    return value;
-                }, result -> {
-                    if (result.failure() != null || result.value() != published.getAndIncrement())
-                        throw new AssertionError("Decode failure or incorrect publication order");
-                }));
+                pending.add(
+                        decoder.submit(
+                                "one-table",
+                                i,
+                                value -> {
+                                    if (value == 0) release.await();
+                                    else decoded.countDown();
+                                    return value;
+                                },
+                                result -> {
+                                    if (result.failure() != null
+                                            || result.value() != published.getAndIncrement())
+                                        throw new AssertionError(
+                                                "Decode failure or incorrect publication order");
+                                }));
             }
-            if (!decoded.await(3, TimeUnit.SECONDS)) throw new AssertionError("Decode did not finish");
+            if (!decoded.await(3, TimeUnit.SECONDS))
+                throw new AssertionError("Decode did not finish");
             release.countDown();
             try {
-                CompletableFuture.allOf(pending.toArray(CompletableFuture[]::new)).get(3, TimeUnit.SECONDS);
+                CompletableFuture.allOf(pending.toArray(CompletableFuture[]::new))
+                        .get(3, TimeUnit.SECONDS);
                 if (published.get() != count) throw new AssertionError("Missing published events");
                 System.out.println("PASSED: published=" + published.get());
             } catch (TimeoutException stalled) {
-                throw new AssertionError("Decoder stalled: published=" + published.get() + "/" + count
-                        + ", unfinished=" + pending.stream().filter(f -> !f.isDone()).count(), stalled);
+                throw new AssertionError(
+                        "Decoder stalled: published="
+                                + published.get()
+                                + "/"
+                                + count
+                                + ", unfinished="
+                                + pending.stream().filter(f -> !f.isDone()).count(),
+                        stalled);
             }
         } finally {
             release.countDown();

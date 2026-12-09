@@ -3,71 +3,108 @@ package org.sibench.adapters;
 import static org.junit.Assert.*;
 
 import com.google.protobuf.ByteString;
-
-import org.junit.Rule;
-import org.junit.Test;
-import org.junit.rules.TemporaryFolder;
-import org.sibench.adapters.proto.Bound;
-import org.sibench.adapters.proto.Request;
-import org.sibench.adapters.proto.Result;
-import org.sibench.adapters.proto.Search;
-import org.sibench.adapters.proto.SearchGroup;
-import org.sibench.adapters.proto.Status;
-import org.sibench.adapters.proto.EntryKey;
-import org.sibench.adapters.proto.Value;
-import org.sibench.adapters.proto.ValueKind;
-import org.sibench.adapters.proto.Write;
-import org.sibench.capture.IndexOperationTrace;
-import org.sibench.capture.IndexOperationTrace.Operation;
-import org.sibench.capture.IndexOperationTrace.Range;
-import org.sibench.capture.IndexReferenceReplay;
-import org.sibench.capture.IndexReferenceReplay.LookupResult;
-import org.sibench.capture.IndexReferenceSpillTest;
-import org.sibench.trace.IndexKey;
-
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+import org.sibench.adapters.proto.*;
+import org.sibench.trace.IndexEntry;
+import org.sibench.trace.IndexKey;
+import org.sibench.trace.IndexOperationTrace.Operation;
+import org.sibench.trace.IndexOperationTrace.Range;
+import org.sibench.trace.IndexReferenceReplay;
+import org.sibench.trace.IndexReferenceReplay.LookupResult;
+import org.sibench.trace.OperationRequests;
+import org.sibench.trace.VersionedOperations;
 
 /** The RocksDB backend answers every search exactly as the reference model does. */
 public class VersionedIndexBackendTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
-    private static final int TABLE = IndexReferenceSpillTest.TABLE, ROWS = IndexReferenceSpillTest.ROWS;
+    private static final int TABLE = VersionedOperations.TABLE, ROWS = VersionedOperations.ROWS;
 
-    private VersionedIndexBackend load(List<Operation> operations, ValueKind kind) throws Exception {
-        var backend = VersionedIndexBackend.create(temporary.getRoot().toPath().resolve("db-" + kind + "-" + System.nanoTime()), kind);
-        var requests = new TraceRequests(kind);
-        long id = 0;
+    @Test
+    public void initializationFailureClosesTheStoreAndPreservesTheFirstError() throws Exception {
+        for (String action : List.of("created", "reopened")) {
+            int[] closed = {0};
+            var original = new java.io.IOException("injected metadata failure");
+            var store =
+                    (OrderedStore)
+                            java.lang.reflect.Proxy.newProxyInstance(
+                                    OrderedStore.class.getClassLoader(),
+                                    new Class<?>[] {OrderedStore.class},
+                                    (proxy, method, args) -> {
+                                        if (method.getName().equals("close")) {
+                                            closed[0]++;
+                                            throw new java.io.IOException("injected close failure");
+                                        }
+                                        throw original;
+                                    });
+            var method =
+                    VersionedIndexBackend.class.getDeclaredMethod(
+                            action, OrderedStore.class, ValueKind.class);
+            method.setAccessible(true);
+            var error =
+                    assertThrows(
+                            java.lang.reflect.InvocationTargetException.class,
+                            () -> method.invoke(null, store, ValueKind.ROW_ID));
+            assertSame(original, error.getCause());
+            assertEquals(1, closed[0]);
+            assertEquals("injected close failure", original.getSuppressed()[0].getMessage());
+        }
+    }
+
+    private VersionedIndexBackend load(List<Operation> operations, ValueKind kind)
+            throws Exception {
+        var backend =
+                VersionedIndexBackend.create(
+                        temporary
+                                .getRoot()
+                                .toPath()
+                                .resolve("db-" + kind + "-" + System.nanoTime()),
+                        kind);
         for (Operation operation : operations) {
-            var response = IndexExecution.execute(backend, requests.request(++id, operation));
-            assertEquals(response.getMessage(), Status.OK, response.getStatus());
+            var response =
+                    IndexTestSupport.execute(backend, OperationRequests.request(operation, kind));
+            assertEquals(response.message(), IndexStatus.OK, response.status());
         }
         return backend;
     }
 
-    private static Search search(int index, Range range, long time) {
-        var search = Search.newBuilder().setTable(TABLE).setIndex(index).setReadVersion(time)
-                .setDescending(range.descending()).setLimit(range.limit());
-        if (range.lower() != null)
-            search.setLower(Bound.newBuilder().setKey(ByteString.copyFrom(range.lower().bytes())).setInclusive(range.lowerInclusive()));
-        if (range.upper() != null)
-            search.setUpper(Bound.newBuilder().setKey(ByteString.copyFrom(range.upper().bytes())).setInclusive(range.upperInclusive()));
-        return search.build();
+    private static ScanRequest search(int index, Range range, long time) {
+        return ScanRequest.newBuilder()
+                .setReadTs(time)
+                .setReverse(range.descending())
+                .setLimit(range.limit())
+                .setStartKey(
+                        IndexEntry.bound(
+                                TABLE,
+                                index,
+                                range.lower(),
+                                range.lower() != null && !range.lowerInclusive()))
+                .setEndKey(
+                        IndexEntry.bound(
+                                TABLE,
+                                index,
+                                range.upper(),
+                                range.upper() == null || range.upperInclusive()))
+                .build();
     }
 
-    private static void same(String what, List<LookupResult> expected, List<Result> actual, boolean rowIds) {
+    private static void same(
+            String what, List<LookupResult> expected, List<ByteString> actual, boolean rowIds)
+            throws Exception {
         assertEquals(what + " size", expected.size(), actual.size());
         for (int i = 0; i < expected.size(); i++) {
             LookupResult e = expected.get(i);
-            Result a = actual.get(i);
-            assertArrayEquals(what + " key " + i, e.key().bytes(), a.getPrimaryKey().toByteArray());
-            assertEquals(what + " version " + i, e.commitVersion(), a.getVersion());
-            if (rowIds) assertEquals(what + " row id " + i, e.value(), a.getValue().getRowId());
-            else {
-                assertEquals(what + " file " + i, e.value(), a.getValue().getFile());
-                assertEquals(what + " position " + i, e.position(), a.getValue().getPosition());
-            }
+            ByteString a = actual.get(i);
+            ByteString wanted =
+                    rowIds
+                            ? IndexEntry.rowId(e.value())
+                            : IndexEntry.locator(e.value(), e.position());
+            assertEquals(what + " value " + i, wanted, a);
         }
     }
 
@@ -75,34 +112,67 @@ public class VersionedIndexBackendTest {
     public void answersLikeTheReferenceModel() throws Exception {
         for (boolean rowIds : new boolean[] {false, true}) {
             for (long seed : new long[] {1, 2, 3}) {
-                var operations = IndexReferenceSpillTest.stream(rowIds, seed);
+                var operations = VersionedOperations.stream(seed);
                 long last = operations.stream().mapToLong(Operation::version).max().orElse(0);
                 var kind = rowIds ? ValueKind.ROW_ID : ValueKind.LOCATOR;
-                try (var model = new IndexReferenceReplay(rowIds, true); var backend = load(operations, kind)) {
+                try (var model = new IndexReferenceReplay(rowIds, true);
+                        var backend = load(operations, kind)) {
                     for (Operation operation : operations) model.accept(operation);
                     var random = new Random(seed);
                     for (long time = 0; time <= last; time += 1 + random.nextInt(7)) {
                         for (int index = 0; index <= 2; index++) {
-                            int top = index == 0 ? ROWS + 40 : index == 1 ? IndexReferenceSpillTest.VALUES : 5;
+                            int top =
+                                    index == 0
+                                            ? ROWS + 40
+                                            : index == 1 ? VersionedOperations.VALUES : 5;
                             for (int trial = 0; trial < 12; trial++) {
-                                IndexKey lower = random.nextInt(4) == 0 ? null : IndexKey.ofInt(random.nextInt(top + 4) - 2);
-                                IndexKey upper = random.nextInt(4) == 0 ? null : IndexKey.ofInt(random.nextInt(top + 4) - 2);
+                                IndexKey lower =
+                                        random.nextInt(4) == 0
+                                                ? null
+                                                : IndexKey.ofInt(random.nextInt(top + 4) - 2);
+                                IndexKey upper =
+                                        random.nextInt(4) == 0
+                                                ? null
+                                                : IndexKey.ofInt(random.nextInt(top + 4) - 2);
                                 if (trial % 3 == 0) upper = lower;
-                                Range range = new Range(lower, random.nextBoolean() || trial % 3 == 0, upper,
-                                        random.nextBoolean() || trial % 3 == 0, random.nextBoolean(),
-                                        random.nextBoolean() ? 0 : 1 + random.nextInt(9));
-                                same("index " + index + " at " + time + " " + range,
-                                        model.search(TABLE, index, range, time), backend.search(search(index, range, time)), rowIds);
+                                Range range =
+                                        new Range(
+                                                lower,
+                                                random.nextBoolean() || trial % 3 == 0,
+                                                upper,
+                                                random.nextBoolean() || trial % 3 == 0,
+                                                random.nextBoolean(),
+                                                random.nextBoolean() ? 0 : 1 + random.nextInt(9));
+                                same(
+                                        "index " + index + " at " + time + " " + range,
+                                        model.search(TABLE, index, range, time),
+                                        IndexTestSupport.scan(backend, search(index, range, time)),
+                                        rowIds);
                             }
                         }
                         // Pinned entries: one (value, PK) of a secondary index.
                         for (int id = 1; id <= ROWS + 40; id += 1 + random.nextInt(20)) {
-                            IndexKey value = IndexKey.ofInt(random.nextInt(IndexReferenceSpillTest.VALUES));
-                            var pinned = Search.newBuilder(search(1, Range.equal(value), time))
-                                    .setPinnedPrimaryKey(ByteString.copyFrom(IndexKey.ofInt(id).bytes())).build();
-                            LookupResult entry = model.lookupEntry(TABLE, 1, IndexKey.ofInt(id), value, time);
-                            same("pinned " + id + " at " + time, entry == null ? List.of() : List.of(entry),
-                                    backend.search(pinned), rowIds);
+                            IndexKey value =
+                                    IndexKey.ofInt(random.nextInt(VersionedOperations.VALUES));
+                            var pinned =
+                                    GetRequest.newBuilder()
+                                            .setKey(
+                                                    new IndexEntry(
+                                                                    TABLE,
+                                                                    1,
+                                                                    value,
+                                                                    IndexKey.ofInt(id))
+                                                            .bytes())
+                                            .setReadTs(time)
+                                            .build();
+                            LookupResult entry =
+                                    model.lookupEntry(TABLE, 1, IndexKey.ofInt(id), value, time);
+                            var actual = backend.get(pinned);
+                            same(
+                                    "pinned " + id + " at " + time,
+                                    entry == null ? List.of() : List.of(entry),
+                                    actual == null ? List.of() : List.of(actual),
+                                    rowIds);
                         }
                     }
                 }
@@ -110,19 +180,119 @@ public class VersionedIndexBackendTest {
         }
     }
 
-    private static void put(VersionedIndexBackend backend, int index, int value, int pk,
-            long version, long rowId, boolean deleted) throws Exception {
-        var key = EntryKey.newBuilder().setTable(TABLE).setIndex(index)
-                .setPrimaryKey(ByteString.copyFrom(IndexKey.ofInt(pk).bytes()));
-        if (index != 0) key.setIndexedValue(ByteString.copyFrom(IndexKey.ofInt(value).bytes()));
-        var write = Write.newBuilder().setKey(key).setVersion(version)
-                .setKind(deleted ? Write.Kind.LOGICAL_DELETE : version == 0 ? Write.Kind.INSERT : Write.Kind.UPSERT);
-        if (!deleted) write.setValue(Value.newBuilder().setRowId(rowId));
-        backend.write(write.build());
+    private static void put(
+            VersionedIndexBackend backend,
+            int index,
+            int value,
+            int pk,
+            long version,
+            long rowId,
+            boolean deleted)
+            throws Exception {
+        var key =
+                new IndexEntry(
+                                TABLE,
+                                index,
+                                index == 0 ? null : IndexKey.ofInt(value),
+                                IndexKey.ofInt(pk))
+                        .bytes();
+        var mutation = Mutation.newBuilder();
+        if (deleted) mutation.setDelete(DeleteRequest.newBuilder().setKey(key).setTs(version));
+        else
+            mutation.setPut(
+                    PutRequest.newBuilder()
+                            .setKey(key)
+                            .setTs(version)
+                            .setValue(IndexEntry.rowId(rowId)));
+        backend.writeAsync(mutation.build());
     }
 
     private static LookupResult row(int pk, long version, long rowId) {
         return new LookupResult(IndexKey.ofInt(pk), version, rowId, 0);
+    }
+
+    @Test
+    public void opaqueKeysKeepSeparateHistoriesAndHalfOpenScanBounds() throws Exception {
+        var keys =
+                List.of(
+                        ByteString.EMPTY,
+                        ByteString.copyFrom(new byte[] {0}),
+                        ByteString.copyFrom(new byte[] {0, (byte) 255}),
+                        ByteString.copyFromUtf8("a"),
+                        ByteString.copyFrom(new byte[] {'a', 0}),
+                        ByteString.copyFromUtf8("ab"),
+                        ByteString.copyFrom(new byte[] {(byte) 255}),
+                        ByteString.copyFrom(new byte[] {(byte) 255, 0}));
+        var order = ByteString.unsignedLexicographicalComparator();
+        ByteString a = keys.get(3), ab = keys.get(5), updated = ByteString.copyFromUtf8("new");
+        try (var backend = load(List.of(), ValueKind.ROW_ID)) {
+            // Arrival order differs from timestamp order; values have no RowID/Locator shape.
+            backend.writeAsync(
+                    Mutation.newBuilder()
+                            .setPut(PutRequest.newBuilder().setKey(a).setTs(4).setValue(updated))
+                            .build());
+            for (var key : keys)
+                backend.writeAsync(
+                        Mutation.newBuilder()
+                                .setPut(PutRequest.newBuilder().setKey(key).setTs(1).setValue(key))
+                                .build());
+            backend.writeAsync(
+                    Mutation.newBuilder()
+                            .setDelete(DeleteRequest.newBuilder().setKey(a).setTs(3))
+                            .build());
+            backend.writeAsync(
+                    Mutation.newBuilder()
+                            .setDelete(DeleteRequest.newBuilder().setKey(ab).setTs(5))
+                            .build());
+            for (long ts : new long[] {0, 1, 3, 4, 5, Long.MAX_VALUE}) {
+                var expected = new java.util.LinkedHashMap<ByteString, ByteString>();
+                for (var key : keys) {
+                    ByteString result =
+                            ts == 0 || key.equals(a) && ts == 3 || key.equals(ab) && ts >= 5
+                                    ? null
+                                    : (key.equals(a) && ts >= 4 ? updated : key);
+                    assertEquals(
+                            result,
+                            backend.get(GetRequest.newBuilder().setKey(key).setReadTs(ts).build()));
+                    if (result != null) expected.put(key, result);
+                }
+                for (boolean reverse : new boolean[] {false, true}) {
+                    var wanted = new ArrayList<>(expected.values());
+                    if (reverse) java.util.Collections.reverse(wanted);
+                    var scan = ScanRequest.newBuilder().setReadTs(ts).setReverse(reverse);
+                    assertEquals(wanted, IndexTestSupport.scan(backend, scan.build()));
+                    assertEquals(
+                            wanted.subList(0, Math.min(2, wanted.size())),
+                            IndexTestSupport.scan(backend, scan.clone().setLimit(2).build()));
+                    var end = ByteString.copyFromUtf8("b");
+                    var bounded =
+                            new ArrayList<>(
+                                    expected.entrySet().stream()
+                                            .filter(
+                                                    r ->
+                                                            order.compare(r.getKey(), a) >= 0
+                                                                    && order.compare(
+                                                                                    r.getKey(), end)
+                                                                            < 0)
+                                            .map(java.util.Map.Entry::getValue)
+                                            .toList());
+                    if (reverse) java.util.Collections.reverse(bounded);
+                    assertEquals(
+                            bounded,
+                            IndexTestSupport.scan(
+                                    backend, scan.clone().setStartKey(a).setEndKey(end).build()));
+                    assertTrue(
+                            IndexTestSupport.scan(
+                                            backend,
+                                            scan.clone().setEndKey(ByteString.EMPTY).build())
+                                    .isEmpty());
+                    assertEquals(
+                            wanted,
+                            IndexTestSupport.scan(
+                                    backend, scan.clone().setStartKey(ByteString.EMPTY).build()));
+                }
+            }
+        }
     }
 
     @Test
@@ -138,22 +308,51 @@ public class VersionedIndexBackendTest {
             put(backend, 0, 0, 4, 0, 40, false);
             put(backend, 0, 0, 4, 5, 45, false);
             for (boolean descending : new boolean[] {false, true}) {
-                Range bounds = new Range(IndexKey.ofInt(1), true, IndexKey.ofInt(4), true, descending, 0);
+                Range bounds =
+                        new Range(IndexKey.ofInt(1), true, IndexKey.ofInt(4), true, descending, 0);
                 var initial = new ArrayList<>(List.of(row(1, 0, 11), row(3, 0, 30), row(4, 0, 40)));
                 var deleted = new ArrayList<>(List.of(row(3, 0, 30), row(4, 0, 40)));
-                var reinserted = new ArrayList<>(List.of(row(1, 7, 17), row(2, 5, 25), row(3, 6, 36), row(4, 5, 45)));
+                var reinserted =
+                        new ArrayList<>(
+                                List.of(
+                                        row(1, 7, 17),
+                                        row(2, 5, 25),
+                                        row(3, 6, 36),
+                                        row(4, 5, 45)));
                 if (descending) {
-                    java.util.Collections.reverse(initial); java.util.Collections.reverse(deleted);
+                    java.util.Collections.reverse(initial);
+                    java.util.Collections.reverse(deleted);
                     java.util.Collections.reverse(reinserted);
                 }
-                same("initial", initial, backend.search(search(0, bounds, 0)), true);
-                same("tombstone hides older rows", deleted, backend.search(search(0, bounds, 4)), true);
-                same("reinserted identity", reinserted, backend.search(search(0, bounds, 7)), true);
-                same("limit counts visible rows", initial.subList(0, 2),
-                        backend.search(search(0, bounds, 0).toBuilder().setLimit(2).build()), true);
-                Range exclusive = new Range(IndexKey.ofInt(1), false, IndexKey.ofInt(4), false, descending, 0);
-                same("invisible lower entry then visible successor", List.of(row(3, 0, 30)),
-                        backend.search(search(0, exclusive, 0)), true);
+                same(
+                        "initial",
+                        initial,
+                        IndexTestSupport.scan(backend, search(0, bounds, 0)),
+                        true);
+                same(
+                        "tombstone hides older rows",
+                        deleted,
+                        IndexTestSupport.scan(backend, search(0, bounds, 4)),
+                        true);
+                same(
+                        "reinserted identity",
+                        reinserted,
+                        IndexTestSupport.scan(backend, search(0, bounds, 7)),
+                        true);
+                same(
+                        "limit counts visible rows",
+                        initial.subList(0, 2),
+                        IndexTestSupport.scan(
+                                backend, search(0, bounds, 0).toBuilder().setLimit(2).build()),
+                        true);
+                Range exclusive =
+                        new Range(
+                                IndexKey.ofInt(1), false, IndexKey.ofInt(4), false, descending, 0);
+                same(
+                        "invisible lower entry then visible successor",
+                        List.of(row(3, 0, 30)),
+                        IndexTestSupport.scan(backend, search(0, exclusive, 0)),
+                        true);
             }
         }
     }
@@ -168,59 +367,48 @@ public class VersionedIndexBackendTest {
             put(backend, 1, 10, 3, 0, 30, false);
             put(backend, 1, 20, 4, 0, 40, false);
             for (boolean descending : new boolean[] {false, true}) {
-                Range all = new Range(IndexKey.ofInt(10), true, IndexKey.ofInt(20), true, descending, 0);
+                Range all =
+                        new Range(
+                                IndexKey.ofInt(10), true, IndexKey.ofInt(20), true, descending, 0);
                 var initial = new ArrayList<>(List.of(row(1, 0, 11), row(3, 0, 30), row(4, 0, 40)));
-                var latest = new ArrayList<>(List.of(row(2, 5, 25), row(3, 0, 30), row(1, 7, 17), row(4, 0, 40)));
-                if (descending) { java.util.Collections.reverse(initial); java.util.Collections.reverse(latest); }
-                same("initial secondary", initial, backend.search(search(1, all, 0)), true);
-                same("same PK moves between secondary entries", latest, backend.search(search(1, all, 7)), true);
-                same("secondary limit", latest.subList(0, 2),
-                        backend.search(search(1, all, 7).toBuilder().setLimit(2).build()), true);
+                var latest =
+                        new ArrayList<>(
+                                List.of(
+                                        row(2, 5, 25),
+                                        row(3, 0, 30),
+                                        row(1, 7, 17),
+                                        row(4, 0, 40)));
+                if (descending) {
+                    java.util.Collections.reverse(initial);
+                    java.util.Collections.reverse(latest);
+                }
+                same(
+                        "initial secondary",
+                        initial,
+                        IndexTestSupport.scan(backend, search(1, all, 0)),
+                        true);
+                same(
+                        "same PK moves between secondary entries",
+                        latest,
+                        IndexTestSupport.scan(backend, search(1, all, 7)),
+                        true);
+                same(
+                        "secondary limit",
+                        latest.subList(0, 2),
+                        IndexTestSupport.scan(
+                                backend, search(1, all, 7).toBuilder().setLimit(2).build()),
+                        true);
             }
         }
     }
 
     @Test
-    public void groupsCombineMembersByPrimaryKey() throws Exception {
-        var operations = IndexReferenceSpillTest.stream(true, 4);
-        long last = operations.stream().mapToLong(Operation::version).max().orElse(0);
-        try (var model = new IndexReferenceReplay(true, true); var backend = load(operations, ValueKind.ROW_ID)) {
-            for (Operation operation : operations) model.accept(operation);
-            for (int a = 0; a < IndexReferenceSpillTest.VALUES; a += 3)
-                for (int b = 0; b < 5; b++) {
-                    var first = model.search(TABLE, 1, Range.equal(IndexKey.ofInt(a)), last);
-                    var second = model.search(TABLE, 2, Range.equal(IndexKey.ofInt(b)), last);
-                    var keys = new ArrayList<IndexKey>();
-                    for (var r : second) keys.add(r.key());
-                    long intersection = first.stream().filter(r -> keys.contains(r.key())).count();
-                    var group = SearchGroup.newBuilder().setMode(SearchGroup.Mode.INTERSECTION)
-                            .addMembers(search(1, Range.equal(IndexKey.ofInt(a)), last))
-                            .addMembers(search(2, Range.equal(IndexKey.ofInt(b)), last)).build();
-                    var results = List.of(backend.search(group.getMembers(0)),backend.search(group.getMembers(1)));
-                    var response = IndexExecution.group(group,results);
-                    assertEquals(intersection, response.size());
-                    var union = IndexExecution.group(group.toBuilder().setMode(SearchGroup.Mode.UNION).build(),results);
-                    assertEquals(first.size() + second.size() - intersection, union.size());
-                }
-        }
-    }
-
-    @Test
-    public void rejectsWhatTheProtocolForbids() throws Exception {
-        var operations = IndexReferenceSpillTest.stream(true, 5);
-        try (var backend = load(operations, ValueKind.ROW_ID)) {
-            var requests = new TraceRequests(ValueKind.ROW_ID);
-            // Relocating a version that does not exist.
-            var relocate = IndexOperationTrace.write(1, IndexOperationTrace.RELOCATE, TABLE, 0, IndexKey.ofInt(1), 9_999, 0, 0, 1);
-            assertEquals(Status.INVALID, IndexExecution.execute(backend, requests.request(1, relocate)).getStatus());
-            // An insert after the baseline.
-            var insert = IndexOperationTrace.write(2, IndexOperationTrace.INSERT, TABLE, 0, IndexKey.ofInt(1), 3, 0, 0, 1);
-            assertEquals(Status.INVALID, IndexExecution.execute(backend, requests.request(2, insert)).getStatus());
-        }
-        // An index directory is never reused.
+    public void anIndexDirectoryIsNeverReused() throws Exception {
         var path = temporary.getRoot().toPath().resolve("once");
         VersionedIndexBackend.create(path, ValueKind.LOCATOR).close();
-        assertThrows(java.io.IOException.class, () -> VersionedIndexBackend.create(path, ValueKind.LOCATOR));
+        assertThrows(
+                java.io.IOException.class,
+                () -> VersionedIndexBackend.create(path, ValueKind.LOCATOR));
     }
 
     @Test
@@ -230,11 +418,39 @@ public class VersionedIndexBackendTest {
         try (var store = LocalRocksStore.open(path)) {
             byte[] name = "unsupported_state".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
             byte[] key = java.nio.ByteBuffer.allocate(8 + name.length).putLong(0).put(name).array();
-            store.put(key, new byte[] {1}, true);
+            store.put(key, new byte[] {1});
             store.flush();
         }
-        var error = assertThrows(java.io.IOException.class, () -> VersionedIndexBackend.open(path, ValueKind.ROW_ID));
+        var error =
+                assertThrows(
+                        java.io.IOException.class,
+                        () ->
+                                VersionedIndexBackend.reopened(
+                                        LocalRocksStore.open(path), ValueKind.ROW_ID));
         assertTrue(error.getMessage(), error.getMessage().contains("Unsupported index metadata"));
+    }
+
+    @Test
+    public void valueModeStorageTagsStayIndependentOfJavaEnumOrder() throws Exception {
+        for (var mode :
+                java.util.Map.of(ValueKind.LOCATOR, (byte) 1, ValueKind.ROW_ID, (byte) 2)
+                        .entrySet()) {
+            var path = temporary.getRoot().toPath().resolve(mode.getKey().name());
+            VersionedIndexBackend.create(path, mode.getKey()).close();
+            try (var store = LocalRocksStore.open(path)) {
+                assertArrayEquals(
+                        new byte[] {mode.getValue()},
+                        store.get(
+                                new byte[] {0, 'v', 'a', 'l', 'u', 'e', '_', 'k', 'i', 'n', 'd'}));
+            }
+            try (var backend =
+                    VersionedIndexBackend.reopened(LocalRocksStore.open(path), mode.getKey())) {
+                assertEquals(mode.getKey(), backend.describe().valueKind());
+                // The generation fixture keeps its WAL; its description says so.
+                assertTrue(backend.describe().wal());
+                assertEquals(Acknowledgement.ACK_WAL, backend.describe().writeAck());
+            }
+        }
     }
 
     @Test
@@ -248,25 +464,34 @@ public class VersionedIndexBackendTest {
             put(backend, 0, 0, 7, 0, 70, false);
             put(backend, 0, 0, 7, 42, 71, false);
             backend.flush();
+            var statistics = backend.statistics();
+            assertEquals("N/A", statistics.get("object_requests"));
+            assertTrue(statistics.get("rocksdb.stats").toString().contains("Compaction Stats"));
         }
-        try (var backend = VersionedIndexBackend.open(path, ValueKind.ROW_ID)) {
-            same("retained old value", List.of(row(7, 0, 70)), backend.search(search(0, Range.equal(IndexKey.ofInt(7)), 41)), true);
-            same("retained latest value", List.of(row(7, 42, 71)), backend.search(search(0, Range.equal(IndexKey.ofInt(7)), 42)), true);
+        try (var backend =
+                VersionedIndexBackend.reopened(LocalRocksStore.open(path), ValueKind.ROW_ID)) {
+            same(
+                    "retained old value",
+                    List.of(row(7, 0, 70)),
+                    IndexTestSupport.scan(backend, search(0, Range.equal(IndexKey.ofInt(7)), 41)),
+                    true);
+            same(
+                    "retained latest value",
+                    List.of(row(7, 42, 71)),
+                    IndexTestSupport.scan(backend, search(0, Range.equal(IndexKey.ofInt(7)), 42)),
+                    true);
             // The binding survives the reopen: the index still refuses another trace.
             backend.bind("trace-a");
             assertThrows(java.io.IOException.class, () -> backend.bind("trace-b"));
-            assertEquals(path.toAbsolutePath().toString(), backend.location());
+            assertEquals(path.toAbsolutePath().toString(), backend.describe().location());
         }
-        var stats = java.nio.file.Files.readAllLines(path.resolveSibling("reopen.engine-stats.jsonl"));
-        assertEquals(1, stats.size());
-        var line = com.google.gson.JsonParser.parseString(stats.get(0)).getAsJsonObject();
-        assertEquals(1, line.get("flush").getAsLong());
-        assertEquals("N/A", line.get("object_requests").getAsString());
-        assertTrue(line.get("rocksdb.stats").getAsString().contains("Compaction Stats"));
-        assertThrows(java.io.IOException.class, () -> VersionedIndexBackend.open(path, ValueKind.LOCATOR));
         assertThrows(
                 java.io.IOException.class,
-                () -> VersionedIndexBackend.open(temporary.getRoot().toPath().resolve("missing"), ValueKind.ROW_ID));
-        assertThrows(java.io.IOException.class, () -> VersionedIndexBackend.create(path, ValueKind.ROW_ID));
+                () ->
+                        VersionedIndexBackend.reopened(
+                                LocalRocksStore.open(path), ValueKind.LOCATOR));
+        assertThrows(
+                java.io.IOException.class,
+                () -> VersionedIndexBackend.create(path, ValueKind.ROW_ID));
     }
 }

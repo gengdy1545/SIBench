@@ -1,168 +1,329 @@
 package org.sibench.adapters;
 
-import org.sibench.adapters.proto.Request;
-import org.sibench.adapters.proto.Response;
-import org.sibench.adapters.proto.Status;
-
+import com.google.protobuf.Message;
 import java.io.IOException;
-import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import org.sibench.adapters.proto.*;
 
-/** Concurrent index calls; a successful response follows visible application, without transactions. */
-public final class IndexExecutor implements AutoCloseable, IndexExecution.Executor {
-    static final long FLUSH_TIMEOUT_SECONDS = 3600;
+/**
+ * Concurrent index calls; a successful response follows visible application, without transactions.
+ */
+public final class IndexExecutor implements AutoCloseable {
     private final IndexBackend backend;
+    private final ServiceConfig.Execution execution;
+    private final java.io.BufferedWriter statistics;
     private final ExecutorService writers, readers;
     private final java.util.concurrent.ScheduledExecutorService maintenance;
     private long changes, persisted;
-    private IOException maintenanceFailure;
-    private final Map<CompletableFuture<Response>, Request> pending = new HashMap<>();
-    private final ReentrantLock flushLock = new ReentrantLock();
+    private IOException persistenceFailure;
+    private StatisticsFailure statisticsFailure;
+    private long statisticsFailures;
+    private boolean statisticsOutputFailed;
+    private final Set<CompletableFuture<IndexResponse>> pending = new HashSet<>();
     private boolean closed;
-    private IOException failure;
+    private int activeCalls;
+    // Queue: submit to pool-thread start; execute: pool-thread start to backend completion; flush:
+    // explicit persistence calls.
+    private final CallTimes readQueue = new CallTimes(),
+            readExecute = new CallTimes(),
+            writeQueue = new CallTimes(),
+            writeExecute = new CallTimes(),
+            flushCalls = new CallTimes();
+    private final CallTimes privateGet = new CallTimes(),
+            engineGet = new CallTimes(),
+            scan = new CallTimes();
 
-    public IndexExecutor(IndexBackend backend) {
-        this(backend, 5000);
-    }
-
-    IndexExecutor(IndexBackend backend, long intervalMillis) {
+    public IndexExecutor(IndexBackend backend, ServiceConfig.Execution execution)
+            throws IOException {
         this.backend = backend;
-        int processors = Runtime.getRuntime().availableProcessors();
-        writers = pool(processors, "sibench-write");
-        readers = pool(2 * processors, "sibench-read");
-        if (intervalMillis < 1) throw new IllegalArgumentException("Invalid maintenance interval");
-        maintenance = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(work -> {
-            var thread = new Thread(work, "sibench-persistence"); thread.setDaemon(true); return thread;
-        });
-        maintenance.scheduleWithFixedDelay(this::persist, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
+        this.execution = execution;
+        var path = execution.statistics().toAbsolutePath();
+        java.nio.file.Files.createDirectories(path.getParent());
+        statistics =
+                java.nio.file.Files.newBufferedWriter(
+                        path,
+                        java.nio.file.StandardOpenOption.CREATE_NEW,
+                        java.nio.file.StandardOpenOption.WRITE);
+        writers = pool(execution.writeThreads(), "sibench-write");
+        readers = pool(execution.readThreads(), "sibench-read");
+        maintenance =
+                java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
+                        work -> {
+                            var thread = new Thread(work, "sibench-maintenance");
+                            thread.setDaemon(true);
+                            return thread;
+                        });
+        maintenance.scheduleWithFixedDelay(this::sampleStatistics, 5, 5, TimeUnit.SECONDS);
     }
 
     private static ExecutorService pool(int count, String name) {
-        return Executors.newFixedThreadPool(count, work -> {
-            var thread = new Thread(work, name);
-            thread.setDaemon(true);
-            return thread;
-        });
+        return Executors.newFixedThreadPool(
+                count,
+                work -> {
+                    var thread = new Thread(work, name);
+                    thread.setDaemon(true);
+                    return thread;
+                });
     }
 
-    public CompletableFuture<Response> submit(Request request) {
-        return submit(request, chunk -> { throw new IllegalStateException("Unexpected partial response"); });
+    public CompletableFuture<IndexResponse> submit(Message request) {
+        return submit(
+                request,
+                chunk -> {
+                    throw new IllegalStateException("Unexpected partial response");
+                });
     }
 
-    @Override
-    public CompletableFuture<Response> submit(Request request, Consumer<Response> partial) {
-        var response = new CompletableFuture<Response>();
+    public CompletableFuture<IndexResponse> submit(
+            Message request, Consumer<IndexResponse> partial) {
+        var response = new CompletableFuture<IndexResponse>();
         synchronized (this) {
-            if (closed) return CompletableFuture.completedFuture(unavailable(request, "Index executor is closed"));
-            if (maintenanceFailure != null) return CompletableFuture.completedFuture(unavailable(request, maintenanceFailure.toString()));
-            pending.put(response, request);
-            var pool = request.hasWrite() || request.hasBatch() ? writers : readers;
+            if (closed)
+                return CompletableFuture.completedFuture(unavailable("Index executor is closed"));
+            pending.add(response);
+            boolean write =
+                    request instanceof PutRequest
+                            || request instanceof DeleteRequest
+                            || request instanceof WriteBatchRequest;
+            var pool = write ? writers : readers;
+            long submitted = System.nanoTime();
             // Submission and shutdown share this monitor, so an accepted task cannot be lost.
-            pool.execute(() -> {
-                Response result = IndexExecution.execute(backend, request, partial);
-                synchronized (IndexExecutor.this) {
-                    if (result.getStatus() != Status.OK && failure == null)
-                        failure = new IOException("Accepted request failed: " + result.getMessage());
-                    if (result.getStatus() == Status.OK && (request.hasWrite() || request.hasBatch())) changes++;
-                }
-                response.complete(result);
-                synchronized (IndexExecutor.this) { pending.remove(response); }
-            });
+            pool.execute(
+                    () -> {
+                        synchronized (IndexExecutor.this) {
+                            activeCalls++;
+                        }
+                        long started = System.nanoTime();
+                        (write ? writeQueue : readQueue).record(started - submitted, true);
+                        IndexExecution.executeAsync(backend, request, partial)
+                                .thenAccept(
+                                        result -> {
+                                            (write ? writeExecute : readExecute)
+                                                    .record(
+                                                            System.nanoTime() - started,
+                                                            result.status() == IndexStatus.OK);
+                                            if (result.status() != IndexStatus.INVALID) {
+                                                CallTimes reads =
+                                                        request instanceof GetRequest get
+                                                                ? (get.getLocalWritesCount() == 0
+                                                                        ? engineGet
+                                                                        : privateGet)
+                                                                : request instanceof ScanRequest
+                                                                        ? scan
+                                                                        : null;
+                                                if (reads != null)
+                                                    reads.record(
+                                                            System.nanoTime() - started,
+                                                            result.status() == IndexStatus.OK);
+                                            }
+                                            synchronized (IndexExecutor.this) {
+                                                // A failed write may be partially applied; only
+                                                // validation rejections leave state untouched.
+                                                if (write && result.status() != IndexStatus.INVALID)
+                                                    changes++;
+                                            }
+                                            response.complete(result);
+                                            synchronized (IndexExecutor.this) {
+                                                pending.remove(response);
+                                                activeCalls--;
+                                                IndexExecutor.this.notifyAll();
+                                            }
+                                        });
+                    });
         }
         return response;
     }
 
-    /** Background persistence does not wait for unrelated queries or require a client barrier. */
+    /** The engine owns runtime flush scheduling; periodic sampling does not persist writes. */
+    private void sampleStatistics() {
+        writeStatistics();
+    }
+
+    /** Final persistence on the maintenance thread, after accepted storage calls have drained. */
     private void persist() {
-        flushLock.lock();
         try {
             long through;
             synchronized (this) {
-                if (maintenanceFailure != null || changes == persisted) return;
                 through = changes;
             }
-            backend.flush();
-            synchronized (this) { persisted = through; }
+            if (through != persisted) {
+                long start = System.nanoTime();
+                boolean success = false;
+                try {
+                    backend.flush();
+                    success = true;
+                } finally {
+                    flushCalls.record(System.nanoTime() - start, success);
+                }
+                synchronized (this) {
+                    persisted = through;
+                }
+            }
         } catch (IOException | RuntimeException error) {
-            synchronized (this) { maintenanceFailure = new IOException("Background persistence failed", error); }
-        } finally { flushLock.unlock(); }
+            persistenceFailure = new IOException("Shutdown persistence failed", error);
+        }
+        writeStatistics();
+    }
+
+    private void recordStatisticsFailure(IOException error) {
+        statisticsFailures++;
+        if (statisticsFailure == null) {
+            statisticsFailure = new StatisticsFailure(error);
+            System.getLogger(IndexExecutor.class.getName())
+                    .log(
+                            System.Logger.Level.WARNING,
+                            "Index statistics are incomplete; business requests continue and shutdown will report the failure",
+                            error);
+        }
+    }
+
+    private void writeStatistics() {
+        // A failed writer may contain a partial JSON line. Do not append misleading samples after
+        // it.
+        if (statisticsOutputFailed) return;
+        try {
+            var service = new java.util.LinkedHashMap<String, Object>();
+            for (var entry :
+                    java.util.Map.of(
+                                    "read_queue",
+                                    readQueue,
+                                    "read_execute",
+                                    readExecute,
+                                    "write_queue",
+                                    writeQueue,
+                                    "write_execute",
+                                    writeExecute,
+                                    "flush_call",
+                                    flushCalls,
+                                    "private_get_execute",
+                                    privateGet,
+                                    "engine_get_execute",
+                                    engineGet,
+                                    "scan_execute",
+                                    scan)
+                            .entrySet())
+                service.put(entry.getKey(), CallTimes.describe(entry.getValue().snapshot()));
+            var line = new java.util.LinkedHashMap<String, Object>();
+            line.put("time_millis", System.currentTimeMillis());
+            line.put("backend", backend.describe());
+            line.put(
+                    "execution",
+                    java.util.Map.of(
+                            "read_threads",
+                            execution.readThreads(),
+                            "write_threads",
+                            execution.writeThreads()));
+            line.put("service", service);
+            try {
+                line.put("engine", backend.statistics());
+            } catch (IOException | RuntimeException error) {
+                recordStatisticsFailure(
+                        new IOException("Engine statistics collection failed", error));
+                line.put("engine", java.util.Map.of());
+            }
+            var health = new java.util.LinkedHashMap<String, Object>();
+            health.put("complete", statisticsFailure == null);
+            health.put("failures", statisticsFailures);
+            if (statisticsFailure != null)
+                health.put(
+                        "first_error",
+                        statisticsFailure.toString() + ": " + statisticsFailure.getCause());
+            line.put("statistics", health);
+            if (persistenceFailure != null) line.put("error", persistenceFailure.toString());
+            statistics.write(new com.google.gson.Gson().toJson(line));
+            statistics.newLine();
+            statistics.flush();
+        } catch (IOException | RuntimeException error) {
+            statisticsOutputFailed = true;
+            recordStatisticsFailure(new IOException("Statistics output failed", error));
+        }
     }
 
     synchronized void requireHealthy() throws IOException {
         if (closed) throw new IOException("Index executor is closed");
-        if (maintenanceFailure != null) throw maintenanceFailure;
     }
 
-    /** Drains calls already accepted, then persists them at the backend's declared durability. */
-    public void flush() throws IOException {
-        flushLock.lock();
-        try {
-            List<CompletableFuture<Response>> accepted;
-            synchronized (this) {
-                if (closed) throw new IOException("Index executor is closed");
-                accepted = List.copyOf(pending.keySet());
-            }
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(FLUSH_TIMEOUT_SECONDS);
-            for (var response : accepted) {
-                try {
-                    response.get(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
-                } catch (InterruptedException error) {
-                    Thread.currentThread().interrupt();
-                    throw new IOException("Flush interrupted", error);
-                } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException error) {
-                    throw new IOException("Flush could not complete accepted requests", error);
-                }
-            }
-            synchronized (this) {
-                if (closed) throw new IOException("Index executor is closed");
-                if (failure != null) throw failure;
-                if (maintenanceFailure != null) throw maintenanceFailure;
-            }
-            backend.flush();
-        } finally { flushLock.unlock(); }
+    /**
+     * A measurement failure after drain must not prevent the owner from releasing backend handles.
+     */
+    static final class StatisticsFailure extends IOException {
+        StatisticsFailure(IOException error) {
+            super(error.getMessage(), error.getCause());
+        }
     }
 
-    /** Backend handles may be closed only after workers and an active Flush have exited. */
+    /**
+     * Includes asynchronous calls whose pool thread has already returned, and final persistence.
+     */
+    synchronized boolean backendMayClose() {
+        return writers.isTerminated()
+                && readers.isTerminated()
+                && activeCalls == 0
+                && maintenance.isTerminated();
+    }
+
+    /** Backend handles may be closed only after workers and active persistence have exited. */
     @Override
     public void close() throws IOException {
-        Map<CompletableFuture<Response>, Request> accepted;
+        Set<CompletableFuture<IndexResponse>> accepted;
         synchronized (this) {
             closed = true;
-            accepted = Map.copyOf(pending);
+            accepted = Set.copyOf(pending);
             pending.clear();
             writers.shutdownNow();
             readers.shutdownNow();
         }
-        accepted.forEach((response, request) -> response.complete(unavailable(request, "Index executor closed")));
+        accepted.forEach(response -> response.complete(unavailable("Index executor closed")));
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         try {
             for (var pool : List.of(writers, readers))
-                if (!pool.awaitTermination(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS))
+                if (!pool.awaitTermination(
+                        Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS))
                     throw new IOException("Index shutdown timed out; backend must remain open");
             synchronized (this) {
-                if (!maintenance.isShutdown()) { maintenance.execute(this::persist); maintenance.shutdown(); }
+                while (activeCalls != 0) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0)
+                        throw new IOException("Index shutdown timed out; backend must remain open");
+                    TimeUnit.NANOSECONDS.timedWait(this, remaining);
+                }
+                if (!maintenance.isShutdown()) {
+                    maintenance.execute(this::persist);
+                    maintenance.shutdown();
+                }
             }
-            if (!maintenance.awaitTermination(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS))
+            if (!maintenance.awaitTermination(
+                    Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS))
                 throw new IOException("Persistence shutdown timed out; backend must remain open");
-            if (!flushLock.tryLock(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS))
-                throw new IOException("Flush shutdown timed out; backend must remain open");
-            flushLock.unlock();
-            synchronized (this) { if (maintenanceFailure != null) throw maintenanceFailure; }
+            synchronized (this) {
+                try {
+                    statistics.close();
+                } catch (IOException error) {
+                    recordStatisticsFailure(new IOException("Statistics close failed", error));
+                }
+                if (persistenceFailure != null) {
+                    if (statisticsFailure != null
+                            && java.util.Arrays.stream(persistenceFailure.getSuppressed())
+                                    .noneMatch(error -> error == statisticsFailure))
+                        persistenceFailure.addSuppressed(statisticsFailure);
+                    throw persistenceFailure;
+                }
+                if (statisticsFailure != null) throw statisticsFailure;
+            }
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
             throw new IOException("Index shutdown interrupted; backend must remain open", error);
         }
     }
 
-    private static Response unavailable(Request request, String message) {
-        return Response.newBuilder().setId(request.getId()).setStatus(Status.UNAVAILABLE)
-                .setMessage(message).build();
+    private static IndexResponse unavailable(String message) {
+        return IndexResponse.error(IndexStatus.UNAVAILABLE, message);
     }
 }

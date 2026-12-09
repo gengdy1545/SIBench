@@ -21,14 +21,14 @@ import java.util.TreeMap;
 /**
  * An ordered map from byte-string keys to byte-string values whose memory is bounded: a sorted
  * in-memory table that is written out as an immutable sorted run when it holds {@code
- * memoryEntries} entries, and runs that are merged logarithmically (the newest {@code fanout}
- * runs of one level become one run of the next). A later write of a key replaces an earlier one,
- * so the answer to any lookup or scan is independent of how entries happen to be laid out in
- * memory and on disk.
+ * memoryEntries} entries, and runs that are merged logarithmically (the newest {@code fanout} runs
+ * of one level become one run of the next). A later write of a key replaces an earlier one, so the
+ * answer to any lookup or scan is independent of how entries happen to be laid out in memory and on
+ * disk.
  *
- * <p>Pinned runs are bulk-loaded, already sorted, below everything else and never merged; they
- * hold an immutable baseline whose size is not bounded by memory. Runs are files in one
- * directory, created when the first run is written. Merges delete the runs they replace.
+ * <p>Pinned runs are bulk-loaded, already sorted, below everything else and never merged; they hold
+ * an immutable baseline whose size is not bounded by memory. Runs are files in one directory,
+ * created when the first run is written. Merges delete the runs they replace.
  *
  * <p>Scans and lookups see writes made before they started; a write while a scan is open
  * invalidates the scan.
@@ -38,10 +38,9 @@ public final class SpillingMap implements AutoCloseable {
     public static final long ABSENT = Long.MIN_VALUE;
 
     static final int INDEX_INTERVAL = 64;
-    private static final int MAGIC = 0x53504d53;
-    private static final int FORMAT = 2;
     private static final int BLOOM_BITS_PER_KEY = 10;
     private static final long BLOOM_LIMIT = 1L << 25;
+
     /** A lookup reads one sparse-index span; a merge or scan streams a run in larger reads. */
     private static final int LOOKUP_BYTES = 1 << 13, STREAM_BYTES = 1 << 16;
 
@@ -67,7 +66,7 @@ public final class SpillingMap implements AutoCloseable {
     private ByteBuffer scratch = ByteBuffer.allocate(0).order(ByteOrder.LITTLE_ENDIAN);
     private boolean directoryCreated;
     private Path resolved;
-    private long nextRun, merges, flushes, lookups, runReads;
+    private long nextRun;
 
     public SpillingMap(Path directory, int memoryEntries, int fanout) {
         this(() -> directory, memoryEntries, fanout);
@@ -76,7 +75,8 @@ public final class SpillingMap implements AutoCloseable {
     /** The directory is asked for when the first file is written, not before. */
     public SpillingMap(java.util.function.Supplier<Path> directory, int memoryEntries, int fanout) {
         if (memoryEntries < 1 || fanout < 2)
-            throw new IllegalArgumentException("Spilling map needs memory for an entry and fanout >= 2");
+            throw new IllegalArgumentException(
+                    "Spilling map needs memory for an entry and fanout >= 2");
         this.directory = directory;
         this.memoryEntries = memoryEntries;
         this.fanout = fanout;
@@ -104,7 +104,6 @@ public final class SpillingMap implements AutoCloseable {
 
     /** The last value written for the key, or null. */
     public byte[] getBytes(byte[] key) throws IOException {
-        lookups++;
         byte[] value = table.get(key);
         if (value != null) return value;
         for (int i = runs.size() - 1; i >= 0; i--) {
@@ -116,7 +115,6 @@ public final class SpillingMap implements AutoCloseable {
 
     /** The entry with the greatest key at or below {@code key}, or null. */
     public Map.Entry<byte[], byte[]> floor(byte[] key) throws IOException {
-        lookups++;
         byte[] bestKey = null, bestValue = null;
         // Oldest first, so a newer source wins a tie on the same key.
         for (Run run : runs) {
@@ -138,8 +136,8 @@ public final class SpillingMap implements AutoCloseable {
 
     /**
      * The entries with {@code from <= key < to} (a null bound is open) in key order, or in reverse
-     * order when {@code descending}. Where a key was written more than once the newest value is
-     * the only one returned.
+     * order when {@code descending}. Where a key was written more than once the newest value is the
+     * only one returned.
      */
     public Entries scan(byte[] from, byte[] to, boolean descending) throws IOException {
         return new Scan(from, to, descending);
@@ -192,7 +190,6 @@ public final class SpillingMap implements AutoCloseable {
         for (var entry : table.entrySet()) writer.append(entry.getKey(), entry.getValue());
         runs.add(writer.finish());
         table.clear();
-        flushes++;
         compact();
     }
 
@@ -235,34 +232,25 @@ public final class SpillingMap implements AutoCloseable {
         }
         for (RunCursor cursor : sources) cursor.close();
         Run merged = writer.finish();
-        for (int i = last; i >= first; i--) {
-            Run old = runs.remove(i);
-            old.close();
-            Files.delete(old.path);
-        }
+        // Install the merged run first, so a failed cleanup cannot hide live entries.
+        var retired = new ArrayList<>(runs.subList(first, last + 1));
+        runs.subList(first, last + 1).clear();
         runs.add(first, merged);
-        merges++;
+        IOException failure = null;
+        for (Run old : retired) {
+            try {
+                old.close();
+                Files.delete(old.path);
+            } catch (IOException cleanup) {
+                if (failure == null) failure = cleanup;
+                else failure.addSuppressed(cleanup);
+            }
+        }
+        if (failure != null) throw failure;
     }
 
     public int runCount() {
         return runs.size();
-    }
-
-    public long merges() {
-        return merges;
-    }
-
-    public long flushes() {
-        return flushes;
-    }
-
-    /** Disk reads that were needed to answer lookups, for the report of a run. */
-    public long runReads() {
-        return runReads;
-    }
-
-    public long lookups() {
-        return lookups;
     }
 
     public int memoryEntries() {
@@ -326,7 +314,8 @@ public final class SpillingMap implements AutoCloseable {
             queue =
                     new PriorityQueue<>(
                             (a, b) -> {
-                                int order = Arrays.compareUnsigned(a.source().key(), b.source().key());
+                                int order =
+                                        Arrays.compareUnsigned(a.source().key(), b.source().key());
                                 if (descending) order = -order;
                                 return order != 0 ? order : Integer.compare(b.age(), a.age());
                             });
@@ -336,7 +325,8 @@ public final class SpillingMap implements AutoCloseable {
         private void open(byte[] lower, byte[] upper) throws IOException {
             try {
                 int age = 0;
-                for (Run run : runs) add(run.source(SpillingMap.this, lower, upper, descending), age++);
+                for (Run run : runs)
+                    add(run.source(SpillingMap.this, lower, upper, descending), age++);
                 add(new MemorySource(lower, upper, descending), age);
             } catch (IOException | RuntimeException error) {
                 close();
@@ -349,7 +339,8 @@ public final class SpillingMap implements AutoCloseable {
             close();
             sources.clear();
             queue.clear();
-            if (descending) open(from, to != null && Arrays.compareUnsigned(to, key) < 0 ? to : key);
+            if (descending)
+                open(from, to != null && Arrays.compareUnsigned(to, key) < 0 ? to : key);
             else open(from != null && Arrays.compareUnsigned(from, key) > 0 ? from : key, to);
         }
 
@@ -365,8 +356,7 @@ public final class SpillingMap implements AutoCloseable {
             key = top.source().key();
             value = top.source().value();
             // Older sources holding the same key are shadowed by the one just taken.
-            while (!queue.isEmpty()
-                    && Arrays.equals(queue.peek().source().key(), key)) {
+            while (!queue.isEmpty() && Arrays.equals(queue.peek().source().key(), key)) {
                 Ranked older = queue.poll();
                 if (older.source().advance()) queue.add(older);
             }
@@ -408,7 +398,8 @@ public final class SpillingMap implements AutoCloseable {
             if (from == null && to == null) view = table;
             else if (from == null) view = table.headMap(to, false);
             else if (to == null) view = table.tailMap(from, true);
-            else if (Arrays.compareUnsigned(from, to) >= 0) view = new TreeMap<>(table.comparator());
+            else if (Arrays.compareUnsigned(from, to) >= 0)
+                view = new TreeMap<>(table.comparator());
             else view = table.subMap(from, true, to, false);
             iterator = (descending ? view.descendingMap() : view).entrySet().iterator();
         }
@@ -496,7 +487,6 @@ public final class SpillingMap implements AutoCloseable {
                 return null;
             if (bloom != null && !mayContain(bloom, key)) return null;
             int at = blockAtOrBelow(key);
-            owner.runReads++;
             var reader = new EntryReader(channel(), indexOffsets[at], blockEnd(at), owner.scratch);
             try {
                 while (reader.next()) {
@@ -514,7 +504,6 @@ public final class SpillingMap implements AutoCloseable {
         Map.Entry<byte[], byte[]> floor(byte[] key, SpillingMap owner) throws IOException {
             if (Arrays.compareUnsigned(key, min) < 0) return null;
             int at = blockAtOrBelow(key);
-            owner.runReads++;
             var reader = new EntryReader(channel(), indexOffsets[at], blockEnd(at), owner.scratch);
             Map.Entry<byte[], byte[]> best = null;
             try {
@@ -530,7 +519,9 @@ public final class SpillingMap implements AutoCloseable {
 
         Source source(SpillingMap owner, byte[] from, byte[] to, boolean descending)
                 throws IOException {
-            return descending ? new ReverseSource(this, from, to) : new ForwardSource(this, from, to);
+            return descending
+                    ? new ReverseSource(this, from, to)
+                    : new ForwardSource(this, from, to);
         }
 
         @Override
@@ -599,7 +590,7 @@ public final class SpillingMap implements AutoCloseable {
             this.channel = FileChannel.open(run.path, StandardOpenOption.READ);
             this.from = from;
             this.to = to;
-            long start = from == null ? 8 : run.indexOffsets[run.blockAtOrBelow(from)];
+            long start = from == null ? 0 : run.indexOffsets[run.blockAtOrBelow(from)];
             reader =
                     new EntryReader(
                             channel,
@@ -669,7 +660,10 @@ public final class SpillingMap implements AutoCloseable {
         private void load() throws IOException {
             var reader =
                     new EntryReader(
-                            channel, run.indexOffsets[blockIndex], run.blockEnd(blockIndex), buffer);
+                            channel,
+                            run.indexOffsets[blockIndex],
+                            run.blockEnd(blockIndex),
+                            buffer);
             block = new ArrayList<>();
             while (reader.next()) block.add(new byte[][] {reader.key, reader.value});
             at = block.size();
@@ -719,7 +713,7 @@ public final class SpillingMap implements AutoCloseable {
             this.reader =
                     new EntryReader(
                             channel,
-                            8,
+                            0,
                             run.dataEnd,
                             ByteBuffer.allocate(STREAM_BYTES).order(ByteOrder.LITTLE_ENDIAN));
         }
@@ -747,7 +741,7 @@ public final class SpillingMap implements AutoCloseable {
         private final List<Long> indexOffsets = new ArrayList<>();
         private final long[] bloom;
         private final long bloomBits, expected;
-        private long entries, offset = 8;
+        private long entries, offset;
         private byte[] first, last;
 
         RunWriter(Path path, int level, boolean pinned, long expected) throws IOException {
@@ -767,8 +761,6 @@ public final class SpillingMap implements AutoCloseable {
                                             StandardOpenOption.CREATE_NEW,
                                             StandardOpenOption.WRITE),
                                     1 << 16));
-            out.write(littleInt(MAGIC));
-            out.write(littleInt(FORMAT));
         }
 
         void append(byte[] key, byte[] value) throws IOException {
@@ -798,28 +790,9 @@ public final class SpillingMap implements AutoCloseable {
                 abort();
                 return null;
             }
+            // A run file holds only its entries; the run keeps its bounds, index and filter in
+            // memory.
             long dataEnd = offset;
-            var footer = new java.io.ByteArrayOutputStream();
-            var body = new DataOutputStream(footer);
-            body.write(littleLong(entries));
-            body.write(littleLong(dataEnd));
-            body.write(littleInt(first.length));
-            body.write(first);
-            body.write(littleInt(last.length));
-            body.write(last);
-            body.write(littleInt(indexKeys.size()));
-            for (int i = 0; i < indexKeys.size(); i++) {
-                body.write(littleInt(indexKeys.get(i).length));
-                body.write(indexKeys.get(i));
-                body.write(littleLong(indexOffsets.get(i)));
-            }
-            body.write(littleInt(bloom == null ? 0 : bloom.length));
-            if (bloom != null) for (long word : bloom) body.write(littleLong(word));
-            out.write(footer.toByteArray());
-            // The footer starts where the entries end.
-            out.write(littleLong(dataEnd));
-            out.write(littleInt(MAGIC));
-            out.write(littleInt(0));
             out.close();
             return new Run(
                     path,
@@ -842,10 +815,6 @@ public final class SpillingMap implements AutoCloseable {
 
     private static byte[] littleInt(int value) {
         return ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(value).array();
-    }
-
-    private static byte[] littleLong(long value) {
-        return ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array();
     }
 
     // ---- bloom filter ----

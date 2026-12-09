@@ -15,7 +15,11 @@ public final class PostgresTestSettings {
     private static Map<String, String> read() {
         try {
             Path root = Path.of("").toAbsolutePath();
-            var settings = SibenchConfig.engine(root, SibenchConfig.read(root.resolve("config/sibench.yaml")), Engine.POSTGRES);
+            var settings =
+                    SibenchConfig.engine(
+                            root,
+                            SibenchConfig.read(root.resolve("config/sibench.yaml")),
+                            Engine.POSTGRES);
             return SibenchConfig.postgresSettings(ConfigValues.object(settings, "settings"));
         } catch (java.io.IOException error) {
             throw new java.io.UncheckedIOException(error);

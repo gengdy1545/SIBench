@@ -1,11 +1,35 @@
 schema_version: 1
 purpose: index_service
-# Use a fresh local path and object prefix for each run. Configure storage.yaml first.
+# SIBench service budgets; independent of engine worker counts.
+execution:
+  read_threads: 16
+  write_threads: 32
+  statistics: build/services/index/slatedb.stats.jsonl
+# WAL, SSTs and manifests use object storage; caches use memory only.
+# Use a fresh object prefix for each run. Configure object_storage in the runtime CONFIG first.
 service:
   backend: slatedb
-  path: build/services/index/slatedb
   port: 50551
   value: row_id
-  storage: config/index/storage.yaml
-  profile: local_s3
-  object_path: sibench/dev/slatedb/
+  storage: s3://replace-with-your-bucket/sibench/work/index/slatedb/RUN-ID/
+  # Required: false acknowledges from memory; true waits for the WAL to become durable in object storage.
+  wal: true
+engine:
+  compression: lz4
+  # Native default: scans do not admit blocks to the cache.
+  cache_scan_blocks: false
+  # Independent data and metadata cache budgets; both are included in process RSS.
+  block_cache_bytes: 1073741824
+  metadata_cache_bytes: 134217728
+  block_size_bytes: 4096
+  # WAL upload cadence; durable acknowledgement still waits for object storage.
+  flush_interval_millis: 100
+  l0_sst_size_bytes: 67108864
+  max_unflushed_bytes: 1073741824
+  # Limits both coordinator jobs and claims by the embedded compaction worker.
+  max_concurrent_compactions: 4
+  # Tokio worker threads running WAL, flush, compaction and scan block reads; SlateDB has no threads of its own.
+  # -1 uses every core visible to the process (cgroup-aware), tokio's default.
+  runtime_worker_threads: -1
+  # SlateDB operation retries after object_store HTTP retries; 0 disables this outer retry layer.
+  object_store_max_retries: 3

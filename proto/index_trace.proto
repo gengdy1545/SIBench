@@ -1,100 +1,69 @@
-// Compressed Trace files carry logical index operations and source facts for replay.
 syntax = "proto3";
 
 package sibench.index;
 
-import "index_types.proto";
+import "index_service.proto";
 
 option java_multiple_files = true;
 option java_package = "org.sibench.adapters.proto";
 
-message TracePosition {
-  uint64 source_event = 1;
-  uint64 work_unit_id = 2;
-  uint64 mutation_ordinal = 3;
-  uint32 flags = 4;
-  uint64 expected_count = 5;
-  uint32 expansion_position = 6;
-  uint32 expansion_size = 7;
-  // Deletes have no service value, but their source maintenance unit still names its RowID.
-  int64 deleted_row_id = 8;
-}
-
-message TraceBegin {
-  uint64 transaction_id = 1;
-  uint64 version = 2;
-}
-
-// Source resolution only: never sent to the Index Service. Counts describe exported members.
-message TraceEnd {
-  uint64 transaction_id = 1;
-  uint64 version = 2;
-  bool aborted = 3;
-  uint64 operations = 4;
-  uint64 writes = 5;
-}
-
-message TraceRecord {
+message ReadRequest {
   oneof operation {
-    Request request = 1;
-    TraceBegin begin = 2;
-    TraceEnd end = 4;
+    GetRequest get = 1;
+    ScanRequest scan = 2;
   }
-  // One position per logical member; a SearchGroup is one source access.
-  repeated TracePosition positions = 3;
+  // Alternative Locator values, aligned with the request's private writes.
+  repeated bytes local_locators = 3;
 }
 
-// Stored operation messages retain their field layout independently of the data RPCs.
-message Request {
-  uint64 id = 1;  // unique per stream
-  reserved 5, 6, 7, 8, 10;
-  oneof operation {
-    Write write = 2;
-    Search search = 3;
-    SearchGroup group = 4;
-    WriteBatch batch = 9;
-  }
-}
-
-message Write {
-  enum Kind {
-    KIND_UNSPECIFIED = 0;
-    INSERT = 1;          // baseline load at version 0
-    UPSERT = 2;          // a new version of the entry
-    LOGICAL_DELETE = 3;  // the entry does not exist from this version on; no value
-    RELOCATE = 4;        // replace the value of this exact, existing version
-  }
-  Kind kind = 1;
-  EntryKey key = 2;
-  uint64 version = 3;
-  Value value = 4;
-}
-
-message WriteBatch {
-  repeated Write writes = 1;
-}
-
-message Search {
-  uint32 table = 1;
-  uint32 index = 2;
-  Bound lower = 3;  // absent: unbounded
-  Bound upper = 4;  // absent: unbounded
-  bool descending = 5;
-  uint64 limit = 6;  // 0: no limit
-  uint64 read_version = 7;
-  // A pinned search names exactly one secondary entry: lower == upper == the indexed value, and
-  // this primary key.
-  bytes pinned_primary_key = 8;
-  reserved 9;
-
-}
-
-message SearchGroup {
-  enum Mode {
-    MODE_UNSPECIFIED = 0;
+// One source query; the replay client combines the individual RPC results.
+message ReadGroup {
+  enum CombineMode {
+    COMBINE_MODE_UNSPECIFIED = 0;
     INTERSECTION = 1;
     UNION = 2;
   }
-  Mode mode = 1;
-  repeated Search members = 2;  // all of one table, at one read_version
+  CombineMode combine_mode = 1;
+  repeated ReadRequest requests = 2;
+}
+
+message TraceMetadata {
+  uint64 source_event = 1;
+  uint64 work_unit_id = 2;
+  uint64 mutation_ordinal = 3;
+  uint32 write_origin = 4;
+  // Expected result count for a query or query group.
+  uint64 expected_count = 5;
+  uint32 baseline_position = 6;
+  uint32 baseline_size = 7;
+  // Alternative value for Locator replay; Put carries RowID.
+  bytes locator = 8;
+}
+
+// One data request or read group with its source metadata.
+message TraceOperation {
+  oneof request {
+    GetRequest get = 1;
+    PutRequest put = 2;
+    DeleteRequest delete = 3;
+    ScanRequest scan = 4;
+    ReadGroup read_group = 5;
+  }
+  // Shared by all requests in a read group.
+  TraceMetadata metadata = 6;
+  repeated bytes local_locators = 7;
+}
+
+// Metadata for the following committed requests. Read-group members count individually.
+// Requests may span compression blocks; an empty transaction still advances its commit version.
+message TraceTransaction {
+  uint64 commit_version = 1;
+  uint64 request_count = 2;
+}
+
+message TraceRecord {
+  oneof entry {
+    TraceTransaction transaction = 1;
+    TraceOperation operation = 2;
+  }
 }

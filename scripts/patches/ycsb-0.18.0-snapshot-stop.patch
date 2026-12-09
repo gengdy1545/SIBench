@@ -175,7 +175,10 @@
      return props;
 --- a/core/src/main/java/site/ycsb/ClientThread.java
 +++ b/core/src/main/java/site/ycsb/ClientThread.java
-@@ -122,3 +122,8 @@
+@@ -119,6 +119,11 @@
+ 
+         while (((opcount == 0) || (opsdone < opcount)) && !workload.isStopRequested()) {
+ 
 +          Object stop = props.get("sibench.stop");
 +          if (stop instanceof java.util.function.BooleanSupplier &&
 +              ((java.util.function.BooleanSupplier) stop).getAsBoolean()) {

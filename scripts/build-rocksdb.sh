@@ -50,7 +50,12 @@ def inputs():
             'build_script_sha256': digest(root / 'scripts/build-rocksdb.sh')}
 
 expected = inputs()
-java = Path(os.environ['JAVA_HOME']) if os.environ.get('JAVA_HOME') else Path(shutil.which('javac')).resolve().parent.parent
+if os.environ.get('JAVA_HOME'):
+    java = Path(os.environ['JAVA_HOME'])
+elif shutil.which('javac'):
+    java = Path(shutil.which('javac')).resolve().parent.parent
+else:
+    raise SystemExit('Set JAVA_HOME or put a JDK 17 javac on PATH')
 compiler = os.environ.get('CXX', 'c++')
 out.mkdir(parents=True)
 (out / 'engine-inputs.json').write_text(json.dumps(expected, indent=2) + '\n')

@@ -1,9 +1,8 @@
 package org.sibench.schema;
 
-import org.sibench.schema.SourceSchema.*;
-
 import java.io.IOException;
 import java.util.*;
+import org.sibench.schema.SourceSchema.*;
 
 /** Tokenized grammar limited to the pinned HyBench table/index/sequence declarations. */
 final class SimpleDdl {
@@ -215,7 +214,7 @@ final class SimpleDdl {
         String type = next();
         return switch (type) {
             case "int", "integer" -> "integer";
-            case "real", "date", "text" -> type;
+            case "bigint", "real", "date", "text" -> type;
             case "timestamp" -> "timestamp without time zone";
             case "varchar" -> "character varying";
             case "char" -> {

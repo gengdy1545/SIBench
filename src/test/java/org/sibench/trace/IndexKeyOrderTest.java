@@ -2,19 +2,17 @@ package org.sibench.trace;
 
 import static org.junit.Assert.*;
 
-import org.junit.Test;
-
 import java.sql.*;
 import java.util.*;
+import org.junit.Test;
+import org.sibench.generation.PostgresFixture;
 
-/**
- * Differential check against DuckDB SQL ordering, independent of the Trace projection.
- */
-public class IndexKeyOrderTest {
+/** Differential check against PostgreSQL SQL ordering, independent of the Trace projection. */
+public class IndexKeyOrderTest extends PostgresFixture {
     @Test
-    public void encodedOrderMatchesDuckDbOrder() throws Exception {
+    public void encodedOrderMatchesPostgresOrder() throws Exception {
         var random = new Random(20261022);
-        try (Connection connection = DriverManager.getConnection("jdbc:duckdb:");
+        try (Connection connection = connect();
                 Statement statement = connection.createStatement()) {
             statement.execute(
                     "CREATE TEMP TABLE sibench_key_order (id int, i int8, t timestamp, v varchar"
@@ -41,16 +39,17 @@ public class IndexKeyOrderTest {
                                                     random.nextInt(24),
                                                     random.nextInt(60),
                                                     random.nextInt(60),
-                                                    random.nextInt(3) == 0 ? 0 : random.nextInt(1_000_000)));
+                                                    random.nextInt(3) == 0
+                                                            ? 0
+                                                            : random.nextInt(1_000_000)));
                     var text = new StringBuilder();
                     for (int k = random.nextInt(6); k > 0; k--)
                         text.append(alphabet.charAt(random.nextInt(alphabet.length())));
                     if (random.nextInt(4) == 0) text.append("  ");
                     insert.setString(4, id % 23 == 0 ? null : text.toString());
                     insert.setString(5, id % 29 == 0 ? null : text.toString());
-                    insert.addBatch();
+                    insert.executeUpdate();
                 }
-                insert.executeBatch();
             }
             for (String[] column :
                     new String[][] {
@@ -77,9 +76,7 @@ public class IndexKeyOrderTest {
                         Map.Entry.<IndexKey, Integer>comparingByKey()
                                 .thenComparing(Map.Entry.comparingByValue()));
                 assertEquals(
-                        column[0],
-                        expected,
-                        encoded.stream().map(Map.Entry::getValue).toList());
+                        column[0], expected, encoded.stream().map(Map.Entry::getValue).toList());
             }
         }
     }

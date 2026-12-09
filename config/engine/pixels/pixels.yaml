@@ -1,21 +1,32 @@
-# Pixels CDC generation engine. HyBench runs on an uninstrumented source PostgreSQL; pixels-sink
-# applies its committed changes to Pixels Retina, whose primary-index calls form the Trace.
-# Endpoints, run directories and semantic switches are assigned by the generator; the property
-# files below hold only overrides of the upstream defaults pinned by third_party/.
+# Pixels engine for CDC preparation, baseline preparation and experiments (docs/pixels-experiment.md).
+# SIBench assigns hosts, run directories and capture semantics; the property files hold upstream overrides.
 schema_version: 1
 purpose: engine
 engine: pixels
 build_directory: build/services/pixels
-# "local" runs Pixels next to the generator; HOST:PORT names a `sibench pixels-host` agent.
+# "local" runs Pixels next to the controller; HOST:PORT names a remote pixels-host
+# (docs/pixels-experiment.md#pixels-host).
 pixels_host: local
-memory:
-  coordinator_heap: 2g
-  retina_heap: 16g
-  sink_heap: 4g
+# Required for reusable columnar baselines. cos:// uses the runtime's object_storage.cos connection.
+# data_storage: cos://YOUR-BUCKET/sibench/baselines/pixels
+# Or file:///mnt/pixels-baselines on the Pixels host; each run creates a unique child.
+jvm:
+  coordinator: coordinator-jvm.config
+  retina: retina-jvm.config
+  sink: sink-jvm.config
+  load: load-jvm.config
+  setup: setup-jvm.config
 load:
-  rows_per_file: 1048576
-  threads: 8
+  # Native Pixels LOAD CLI options. JVM settings are in load-jvm.config.
+  row_num: 1048576
+  # Consumers per table; tables load sequentially and input shard count limits useful parallelism.
+  consumer_thread_num: 8
+  encoding_level: 2
+  nulls_padding: false
 source:
+  # Optional absolute, fresh directory for Sysbench CSV/CDC on a separate filesystem.
+  # PostgreSQL, sink state and client logs remain in the benchmark artifacts.directory.
+  # input_directory: /mnt/capture-inputs/unique-run
   settings:
     shared_buffers: 256MB
     work_mem: 32MB

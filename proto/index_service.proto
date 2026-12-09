@@ -1,5 +1,3 @@
-// Versioned index data API. ACK means visible through the same service instance.
-// Persistence and storage maintenance are internal service responsibilities.
 syntax = "proto3";
 
 package sibench.index;
@@ -7,38 +5,73 @@ package sibench.index;
 option java_multiple_files = true;
 option java_package = "org.sibench.adapters.proto";
 
-import "index_types.proto";
-
+// Versioned KV operations over opaque byte keys and values.
+// Timestamps are caller-assigned, nonnegative int64 values.
+// Write success guarantees same-instance visibility: reads see all writes acknowledged by the
+// same service instance before the read is issued, subject to read_ts and version selection.
+// Persistence and storage maintenance are service responsibilities.
 service IndexService {
   rpc Get(GetRequest) returns (GetResponse);
-  rpc Put(PutRequest) returns (WriteResponse);
-  rpc Delete(DeleteRequest) returns (WriteResponse);
+  rpc Put(PutRequest) returns (PutResponse);
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
   rpc Scan(ScanRequest) returns (stream ScanResponse);
-  rpc BatchWrite(BatchWriteRequest) returns (WriteResponse);
+  rpc WriteBatch(WriteBatchRequest) returns (WriteBatchResponse);
 }
 
-// Exact index identity, including the PK for a secondary entry. Version zero is valid.
-message GetRequest { EntryKey key = 1; uint64 read_version = 2; }
-// A missing result means not found; RowID/Locator zero remains a valid value.
-message GetResponse { Result result = 1; }
-message PutRequest { EntryKey key = 1; uint64 version = 2; Value value = 3; }
-message DeleteRequest { EntryKey key = 1; uint64 version = 2; }
-message Mutation { oneof operation { PutRequest put = 1; DeleteRequest delete = 2; } }
-// Success covers all members. No atomic visibility or rollback is promised.
-// Invalid input is refused before application; execution failure may be partial.
-message BatchWriteRequest { repeated Mutation mutations = 1; }
-message WriteResponse {}
+message GetRequest {
+  bytes key = 1;
+  uint64 read_ts = 2;
+  // Ordered, unique private writes at timestamp zero; never published to the store.
+  repeated Mutation local_writes = 3;
+}
 
-// Bounds use the primary key for index 0 and the indexed value otherwise.
-// Results select the latest version <= read_version, excluding selected deletions.
+message GetResponse {
+  // Absent means no visible entry; a present empty value is valid.
+  optional bytes value = 1;
+}
+
+message PutRequest {
+  bytes key = 1;
+  uint64 ts = 2;
+  bytes value = 3;
+}
+
+message PutResponse {}
+
+message DeleteRequest {
+  bytes key = 1;
+  uint64 ts = 2;
+}
+
+message DeleteResponse {}
+
+// Unsigned byte range [start_key, end_key). Absent bounds are unbounded.
 message ScanRequest {
-  uint32 table = 1;
-  uint32 index = 2;
-  Bound lower = 3;
-  Bound upper = 4;
-  bool descending = 5;
-  uint64 limit = 6; // 0: unbounded
-  uint64 read_version = 7;
+  optional bytes start_key = 1;
+  optional bytes end_key = 2;
+  uint64 read_ts = 3;
+  // Zero means no limit on visible entries.
+  uint64 limit = 4;
+  bool reverse = 5;
+  repeated Mutation local_writes = 6;
 }
-// Concatenate chunks in order. Only normal gRPC completion establishes success.
-message ScanResponse { repeated Result results = 1; }
+
+message ScanResponse {
+  // Values follow the requested key order and preserve duplicates.
+  repeated bytes values = 1;
+}
+
+message Mutation {
+  oneof operation {
+    PutRequest put = 1;
+    DeleteRequest delete = 2;
+  }
+}
+
+// All mutations are validated before application.
+// Execution may be partial; atomicity and rollback are not guaranteed.
+message WriteBatchRequest {
+  repeated Mutation mutations = 1;
+}
+
+message WriteBatchResponse {}

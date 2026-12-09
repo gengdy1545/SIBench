@@ -7,10 +7,6 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
-import org.junit.Rule;
-import org.junit.Test;
-import org.junit.rules.TemporaryFolder;
-
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -20,6 +16,9 @@ import java.util.List;
 import java.util.Random;
 import java.util.TreeMap;
 import java.util.stream.Stream;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
 public class SpillingMapTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
@@ -62,9 +61,9 @@ public class SpillingMapTest {
                             (long) expected.getOrDefault(k, SpillingMap.ABSENT),
                             map.get(key(k)));
                 if (memory < 100) {
-                    assertTrue(map.flushes() > 0);
-                    assertTrue(map.merges() > 0);
-                    // Logarithmic merging keeps the run count small however long the stream is.
+                    // Over a hundred flushes spill here; logarithmic merging keeps the run count
+                    // small.
+                    assertTrue(map.runCount() > 0);
                     assertTrue("runs " + map.runCount(), map.runCount() <= 3 * 8);
                 }
                 if (memory == 100_000) assertEquals(0, map.runCount());
@@ -139,7 +138,8 @@ public class SpillingMapTest {
             // Merges never fold the pinned run in.
             for (long k = 0; k < 500; k++) map.put(key(30_000 + k), k);
             assertEquals(5_000, map.get(key(9_998)));
-            assertTrue(map.merges() > 0);
+            // Fifty flushes leave the pinned run plus a logarithmic number of merged runs.
+            assertTrue("runs " + map.runCount(), map.runCount() <= 8);
             assertThrows(IllegalStateException.class, map::bulk);
         }
     }
@@ -162,7 +162,8 @@ public class SpillingMapTest {
             for (int table = 1; table <= 3; table++) {
                 try (var bulk = map.bulk()) {
                     for (long k = 0; k < 200; k++)
-                        bulk.append(java.nio.ByteBuffer.allocate(12).putInt(table).putLong(k).array(),
+                        bulk.append(
+                                java.nio.ByteBuffer.allocate(12).putInt(table).putLong(k).array(),
                                 table * 1_000 + k);
                     bulk.finish();
                 }
@@ -171,7 +172,11 @@ public class SpillingMapTest {
             for (int table = 1; table <= 3; table++)
                 assertEquals(
                         table * 1_000 + 150L,
-                        map.get(java.nio.ByteBuffer.allocate(12).putInt(table).putLong(150).array()));
+                        map.get(
+                                java.nio.ByteBuffer.allocate(12)
+                                        .putInt(table)
+                                        .putLong(150)
+                                        .array()));
             assertEquals(
                     SpillingMap.ABSENT,
                     map.get(java.nio.ByteBuffer.allocate(12).putInt(4).putLong(0).array()));
@@ -203,8 +208,12 @@ public class SpillingMapTest {
                 bulk.finish();
             }
             Path run;
-            try (var paths = Files.list(directory)) { run = paths.findFirst().orElseThrow(); }
-            try (var channel = java.nio.channels.FileChannel.open(run, java.nio.file.StandardOpenOption.WRITE)) {
+            try (var paths = Files.list(directory)) {
+                run = paths.findFirst().orElseThrow();
+            }
+            try (var channel =
+                    java.nio.channels.FileChannel.open(
+                            run, java.nio.file.StandardOpenOption.WRITE)) {
                 channel.truncate(1);
             }
             assertThrows(IOException.class, () -> map.get(key(1)));
@@ -223,7 +232,9 @@ public class SpillingMapTest {
                 result.add(
                         new String(entries.key(), java.nio.charset.StandardCharsets.ISO_8859_1)
                                 + "="
-                                + new String(entries.value(), java.nio.charset.StandardCharsets.ISO_8859_1));
+                                + new String(
+                                        entries.value(),
+                                        java.nio.charset.StandardCharsets.ISO_8859_1));
         }
         return result;
     }
@@ -231,9 +242,7 @@ public class SpillingMapTest {
     private static List<String> expectedScan(
             TreeMap<String, String> expected, String from, String to, boolean descending) {
         var view =
-                new TreeMap<String, String>(
-                        (a, b) ->
-                                Arrays.compareUnsigned(bytes(a), bytes(b)));
+                new TreeMap<String, String>((a, b) -> Arrays.compareUnsigned(bytes(a), bytes(b)));
         view.putAll(expected);
         var result = new ArrayList<String>();
         for (var entry : (descending ? view.descendingMap() : view).entrySet()) {
@@ -267,11 +276,14 @@ public class SpillingMapTest {
                     expected.put(k, v);
                 }
                 for (int trial = 0; trial < 120; trial++) {
-                    String from = random.nextInt(6) == 0 ? null : "k%04d".formatted(random.nextInt(360));
-                    String to = random.nextInt(6) == 0 ? null : "k%04d".formatted(random.nextInt(360));
+                    String from =
+                            random.nextInt(6) == 0 ? null : "k%04d".formatted(random.nextInt(360));
+                    String to =
+                            random.nextInt(6) == 0 ? null : "k%04d".formatted(random.nextInt(360));
                     for (boolean descending : new boolean[] {false, true})
                         assertEquals(
-                                "memory %d scan [%s,%s) desc=%s".formatted(memory, from, to, descending),
+                                "memory %d scan [%s,%s) desc=%s"
+                                        .formatted(memory, from, to, descending),
                                 expectedScan(expected, from, to, descending),
                                 scan(
                                         map,
@@ -286,14 +298,24 @@ public class SpillingMapTest {
                     var want = all.floorEntry(probe);
                     if (want == null) assertNull(floor);
                     else {
-                        assertEquals(want.getKey(), new String(floor.getKey(), java.nio.charset.StandardCharsets.ISO_8859_1));
-                        assertEquals(want.getValue(), new String(floor.getValue(), java.nio.charset.StandardCharsets.ISO_8859_1));
+                        assertEquals(
+                                want.getKey(),
+                                new String(
+                                        floor.getKey(),
+                                        java.nio.charset.StandardCharsets.ISO_8859_1));
+                        assertEquals(
+                                want.getValue(),
+                                new String(
+                                        floor.getValue(),
+                                        java.nio.charset.StandardCharsets.ISO_8859_1));
                     }
                 }
                 assertNull(map.floor(bytes("a")));
                 assertEquals(
                         all.lastKey(),
-                        new String(map.floor(bytes("zzz")).getKey(), java.nio.charset.StandardCharsets.ISO_8859_1));
+                        new String(
+                                map.floor(bytes("zzz")).getKey(),
+                                java.nio.charset.StandardCharsets.ISO_8859_1));
             }
         }
     }
@@ -311,8 +333,10 @@ public class SpillingMapTest {
             assertEquals(
                     List.of("key9=last", "key3=g5", "key2=g5", "key1=g5", "key0=g5"),
                     scan(map, null, null, true));
-            assertEquals(List.of("key1=g5", "key2=g5"), scan(map, bytes("key1"), bytes("key3"), false));
-            assertEquals(List.of("key2=g5", "key1=g5"), scan(map, bytes("key1"), bytes("key3"), true));
+            assertEquals(
+                    List.of("key1=g5", "key2=g5"), scan(map, bytes("key1"), bytes("key3"), false));
+            assertEquals(
+                    List.of("key2=g5", "key1=g5"), scan(map, bytes("key1"), bytes("key3"), true));
             assertEquals(List.of(), scan(map, bytes("key3"), bytes("key3"), false));
             assertEquals(List.of(), scan(map, bytes("key5"), bytes("key1"), true));
         }
@@ -329,7 +353,8 @@ public class SpillingMapTest {
                 map.putBytes(key(i), value);
                 expected.put(i, value);
             }
-            assertTrue(map.merges() > 0);
+            // Sixty-six flushes would leave as many runs without merges.
+            assertTrue("runs " + map.runCount(), map.runCount() > 0 && map.runCount() <= 8);
             for (var entry : expected.entrySet())
                 assertArrayEquals(entry.getValue(), map.getBytes(key(entry.getKey())));
             assertNull(map.getBytes(key(5_000)));
@@ -360,12 +385,14 @@ public class SpillingMapTest {
                     try (var scan = map.scan(key(20), key(180), descending)) {
                         scan.next();
                         scan.seek(key(at));
-                        while (scan.next()) seeked.add(java.nio.ByteBuffer.wrap(scan.value()).getLong());
+                        while (scan.next())
+                            seeked.add(java.nio.ByteBuffer.wrap(scan.value()).getLong());
                     }
                     byte[] from = descending ? key(20) : (at > 20 ? key(at) : key(20));
                     byte[] to = descending ? (at < 180 ? key(at) : key(180)) : key(180);
                     try (var scan = map.scan(from, to, descending)) {
-                        while (scan.next()) fresh.add(java.nio.ByteBuffer.wrap(scan.value()).getLong());
+                        while (scan.next())
+                            fresh.add(java.nio.ByteBuffer.wrap(scan.value()).getLong());
                     }
                     assertEquals((descending ? "down " : "up ") + at, fresh, seeked);
                 }

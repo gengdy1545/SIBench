@@ -3,21 +3,27 @@ purpose: native_capture
 benchmark: hybench
 source:
   path: benchmark/HyBench-2024
-  commit: eaad91b52956fddd3d48ce49f792928056b7b360
 native:
+  # Native Trace client and Pixels baseline operation timeout; Pixels source preparation has no run cutoff.
   timeout_minutes: 720
   build_directory: build/benchmarks/HyBench-2024
   sf: 10x
-  clients: 32
-  ap_clients: 1
+  clients: 32 # TP clients; XP uses its two explicit client counts below.
   xp_transaction_clients: 32
-  xp_query_clients: 32
-  duration_minutes: 1
-  phase_duration_minutes:
-    tp: 5
-    xp: 5
+  # Set to zero to disable IQ clients in the source workload.
+  xp_query_clients: 0
+  duration_minutes: 180 # Native Trace window and zero-target CDC duration; disabled by a source budget.
+  # Captured-change supply for the Pixels operation target; see docs/pixels-experiment.md.
+  source_budget:
+    margin_percent: 10 # Supply reserve; only exported operations establish that the target was reached.
+    # Exported index operations per 1000 committed business changes. Recalibrate for the intended
+    # scale and deployment as in docs/validation.md#calibrate-the-source-change-budget.
+    operations_per_1000_changes:
+      tp: 1353
+      # Add XP only after calibration from an independent XP run.
 trace:
   secondary_indexes: false
-  workload_requests: 10000000
+  workload_requests: 100000000
+# Native capture uses tp/ and xp/ beneath this working root; persistent Trace paths belong to CONFIG.
 artifacts:
   directory: results/capture/hybench

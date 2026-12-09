@@ -12,21 +12,22 @@
     <sibench.build.directory>${project.basedir}/build/sibench</sibench.build.directory>
     <grpc.version>1.74.0</grpc.version>
     <protobuf.version>3.25.5</protobuf.version>
-    <duckdb.build.directory>${project.basedir}/build/services/duckdb</duckdb.build.directory>
+    <postgres.build.directory>${project.basedir}/build/services/postgres</postgres.build.directory>
     <rocksdb.build.directory>${project.basedir}/build/services/rocksdb</rocksdb.build.directory>
   </properties>
   <dependencies>
     <dependency>
+      <groupId>software.amazon.awssdk</groupId>
+      <artifactId>s3</artifactId>
+      <version>2.30.17</version>
+      <exclusions>
+        <exclusion><groupId>software.amazon.awssdk</groupId><artifactId>netty-nio-client</artifactId></exclusion>
+      </exclusions>
+    </dependency>
+    <dependency>
       <groupId>org.postgresql</groupId>
       <artifactId>postgresql</artifactId>
       <version>42.7.8</version>
-    </dependency>
-    <dependency>
-      <groupId>org.sibench.native</groupId>
-      <artifactId>duckdb_jdbc</artifactId>
-      <version>source</version>
-      <scope>system</scope>
-      <systemPath>${duckdb.build.directory}/duckdb_jdbc.jar</systemPath>
     </dependency>
     <dependency>
       <groupId>com.moandjiezana.toml</groupId>
@@ -78,6 +79,12 @@
       <systemPath>${rocksdb.build.directory}/rocksdbjni.jar</systemPath>
     </dependency>
     <dependency>
+      <!-- Embedded Relive client; build/install the pinned submodule as described in README.md. -->
+      <groupId>org.relive</groupId>
+      <artifactId>relive-client</artifactId>
+      <version>0.1.0-SNAPSHOT</version>
+    </dependency>
+    <dependency>
       <groupId>junit</groupId>
       <artifactId>junit</artifactId>
       <version>4.13.2</version>
@@ -108,6 +115,15 @@
         </configuration>
         <executions>
           <execution>
+            <id>pixels-cdc-protobuf</id>
+            <goals><goal>compile</goal></goals>
+            <configuration>
+              <protoSourceRoot>${project.basedir}/third_party/pixels/proto</protoSourceRoot>
+              <includes><include>sink.proto</include></includes>
+              <outputDirectory>${project.build.directory}/generated-sources/pixels-cdc</outputDirectory>
+            </configuration>
+          </execution>
+          <execution>
             <goals>
               <goal>compile</goal>
               <goal>compile-custom</goal>
@@ -121,6 +137,26 @@
         <version>3.3.1</version>
       </plugin>
       <plugin>
+        <!-- Java layout: mvn spotless:apply formats, mvn spotless:check verifies. Not bound to a phase. -->
+        <groupId>com.diffplug.spotless</groupId>
+        <artifactId>spotless-maven-plugin</artifactId>
+        <version>2.43.0</version>
+        <configuration>
+          <java>
+            <includes>
+              <include>src/main/java/**/*.java</include>
+              <include>src/test/java/**/*.java</include>
+              <include>src/main/native/**/*.java</include>
+              <include>src/test/native/**/*.java</include>
+            </includes>
+            <googleJavaFormat>
+              <version>1.22.0</version>
+              <style>AOSP</style>
+            </googleJavaFormat>
+          </java>
+        </configuration>
+      </plugin>
+      <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-compiler-plugin</artifactId>
         <version>3.13.0</version>
@@ -129,6 +165,12 @@
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
         <version>3.2.5</version>
+        <configuration>
+          <systemPropertyVariables>
+            <!-- Shared SQL correctness tests use the pinned, instrumented PostgreSQL runtime. -->
+            <sibench.postgres.runtime>${postgres.build.directory}/runtime</sibench.postgres.runtime>
+          </systemPropertyVariables>
+        </configuration>
       </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
@@ -146,7 +188,6 @@
             <configuration>
               <createDependencyReducedPom>false</createDependencyReducedPom>
               <extraJars>
-                <extraJar>${duckdb.build.directory}/duckdb_jdbc.jar</extraJar>
                 <extraJar>${rocksdb.build.directory}/rocksdbjni.jar</extraJar>
               </extraJars>
               <filters>

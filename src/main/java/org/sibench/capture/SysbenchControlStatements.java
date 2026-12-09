@@ -4,7 +4,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
@@ -13,23 +12,24 @@ import java.util.regex.Pattern;
  *
  * <p>The pinned scripts guard every control call with {@code if not sysbench.opt.skip_trx then}
  * (for example {@code oltp_read_write.lua} around {@code prepare_begin()}, {@code begin()} and
- * {@code commit()}), so the run-time {@code --skip-trx} switch decides whether the statements run at
- * all, never the presence of a string in the source. {@code prepare_begin()} is the prepare-time
- * call that only prepares the statement; the per-event calls are {@code begin()} and
- * {@code commit()}. Scripts such as {@code oltp_delete.lua} and {@code oltp_update_index.lua} call
- * neither and run in autocommit, so their control-statement count is zero regardless of the switch.
- * A driver-ignored error retries the event, adding a counted BEGIN but no COMMIT; the driver's
- * direct PQexec(ROLLBACK) bypasses its counters.
+ * {@code commit()}), so the run-time {@code --skip-trx} switch decides whether the statements run
+ * at all, never the presence of a string in the source. {@code prepare_begin()} is the prepare-time
+ * call that only prepares the statement; the per-event calls are {@code begin()} and {@code
+ * commit()}. Scripts such as {@code oltp_delete.lua} and {@code oltp_update_index.lua} call neither
+ * and run in autocommit, so their control-statement count is zero regardless of the switch. A
+ * driver-ignored error retries the event, adding a counted BEGIN but no COMMIT; the driver's direct
+ * PQexec(ROLLBACK) bypasses its counters.
  */
 public final class SysbenchControlStatements {
-    private static final String FLAG = "--skip-trx=";
-    private static final Pattern BLOCK_COMMENT = Pattern.compile("(?s)--\\[\\[.*?(?:--\\]\\]|\\]\\])");
+    private static final Pattern BLOCK_COMMENT =
+            Pattern.compile("(?s)--\\[\\[.*?(?:--\\]\\]|\\]\\])");
     private static final Pattern LINE_COMMENT = Pattern.compile("--[^\n]*");
 
     private SysbenchControlStatements() {}
 
     /**
-     * @param beginCallsPerEvent {@code begin()} calls in one event, ignoring prepare and definitions
+     * @param beginCallsPerEvent {@code begin()} calls in one event, ignoring prepare and
+     *     definitions
      * @param commitCallsPerEvent {@code commit()} calls in one event, ignoring the same
      * @param controlStatements BEGIN plus COMMIT executions the whole run performs
      * @param ignoredErrors failed attempts the pinned driver rolled back and retried
@@ -48,7 +48,9 @@ public final class SysbenchControlStatements {
             result.put("skip_trx", skipTrx);
             result.put("begin_calls_per_event", beginCallsPerEvent);
             result.put("commit_calls_per_event", commitCallsPerEvent);
-            result.put("control_statements_per_event", skipTrx ? 0L : (long) beginCallsPerEvent + commitCallsPerEvent);
+            result.put(
+                    "control_statements_per_event",
+                    skipTrx ? 0L : (long) beginCallsPerEvent + commitCallsPerEvent);
             result.put("retry_begin_statements", skipTrx ? 0L : beginCallsPerEvent * ignoredErrors);
             result.put("control_statements", controlStatements);
             result.put("explicit_transactions", explicitTransactions);
@@ -56,41 +58,28 @@ public final class SysbenchControlStatements {
         }
     }
 
-    public static Derivation derive(Path script, boolean skipTrx, long events, long ignoredErrors) throws IOException {
+    public static Derivation derive(Path script, boolean skipTrx, long events, long ignoredErrors)
+            throws IOException {
         return derive(Files.readString(script), skipTrx, events, ignoredErrors);
     }
 
     /** Pure over the Lua source and the run's own switch. */
     public static Derivation derive(String lua, boolean skipTrx, long events, long ignoredErrors) {
-        if (events < 0 || ignoredErrors < 0) throw new IllegalArgumentException("Counts must not be negative");
+        if (events < 0 || ignoredErrors < 0)
+            throw new IllegalArgumentException("Counts must not be negative");
         String body = stripComments(lua);
         int begins = calls(body, "begin"), commits = calls(body, "commit");
         long perEvent = skipTrx ? 0L : (long) begins + commits;
         return new Derivation(
-                skipTrx, begins, commits, events, ignoredErrors,
-                Math.addExact(Math.multiplyExact(perEvent, events), skipTrx ? 0L : Math.multiplyExact(begins, ignoredErrors)),
+                skipTrx,
+                begins,
+                commits,
+                events,
+                ignoredErrors,
+                Math.addExact(
+                        Math.multiplyExact(perEvent, events),
+                        skipTrx ? 0L : Math.multiplyExact(begins, ignoredErrors)),
                 !skipTrx && perEvent > 0L);
-    }
-
-    /**
-     * The {@code --skip-trx} value of a run read back out of its own argv, never out of the Lua
-     * source. The switch must be stated: inferring it would make the control-statement count an
-     * assumption again.
-     */
-    public static boolean skipTrx(List<String> arguments) throws IOException {
-        String value = null;
-        for (String argument : arguments) {
-            if (argument.equals("--skip-trx")) value = "on";
-            else if (argument.startsWith(FLAG)) value = argument.substring(FLAG.length());
-        }
-        if (value == null)
-            throw new IOException(
-                    "sysbench command does not state --skip-trx; the control-statement count would be inferred");
-        return switch (value) {
-            case "on", "true", "1" -> true;
-            case "off", "false", "0" -> false;
-            default -> throw new IOException("Invalid sysbench --skip-trx value: " + value);
-        };
     }
 
     /**
@@ -117,7 +106,9 @@ public final class SysbenchControlStatements {
                             + derivation.skipTrx()
                             + ", so "
                             + derivation.events()
-                            + " events and " + derivation.ignoredErrors() + " retries derive "
+                            + " events and "
+                            + derivation.ignoredErrors()
+                            + " retries derive "
                             + derivation.controlStatements()
                             + " control statements, but the server trace has only "
                             + residual
@@ -136,8 +127,7 @@ public final class SysbenchControlStatements {
 
     private static int calls(String body, String name) {
         String calls =
-                body.replace("prepare_" + name, " ")
-                        .replaceAll("function\\s+" + name + "\\b", " ");
+                body.replace("prepare_" + name, " ").replaceAll("function\\s+" + name + "\\b", " ");
         var matcher = Pattern.compile("\\b" + name + "\\s*\\(\\s*\\)").matcher(calls);
         int count = 0;
         while (matcher.find()) count++;

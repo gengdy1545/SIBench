@@ -1,17 +1,6 @@
 package org.sibench.replay;
 
-import org.sibench.capture.IndexOperationTrace.Range;
-import org.sibench.trace.IndexKey;
 import static org.junit.Assert.*;
-
-
-import org.junit.Test;
-import org.sibench.capture.IndexOperationTrace;
-import org.sibench.capture.ProtoTrace;
-import org.sibench.capture.TestOps;
-import org.sibench.capture.IndexOperationTrace.Operation;
-import org.sibench.capture.IndexReferenceReplay;
-import org.sibench.config.Digests;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -19,6 +8,14 @@ import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import org.junit.Test;
+import org.sibench.trace.IndexKey;
+import org.sibench.trace.IndexOperationTrace;
+import org.sibench.trace.IndexOperationTrace.Operation;
+import org.sibench.trace.IndexOperationTrace.Range;
+import org.sibench.trace.IndexReferenceReplay;
+import org.sibench.trace.ProtoTrace;
+import org.sibench.trace.TestOps;
 
 public class VersionedLookupTest {
     private static Operation row(
@@ -46,10 +43,12 @@ public class VersionedLookupTest {
         Path directory = Files.createTempDirectory("sibench-committed-lookup-");
         Path trace = directory.resolve("workload.pb.zst");
         try {
-            try (var writer = new ProtoTrace.Writer(trace)) {
-                writer.append(IndexOperationTrace.transaction(version, 6, version, version, 0));
-                for (Operation row : rows) org.sibench.capture.TransferIndexFixtures.appendRow(writer, row);
-                writer.append(IndexOperationTrace.transaction(version, 7, version, version, rows.length));
+            try (var writer = new ProtoTrace.Writer(trace, true)) {
+                writer.accept(IndexOperationTrace.transaction(version, 6, version, version, 0));
+                for (Operation row : rows)
+                    org.sibench.trace.TransferIndexFixtures.appendRow(writer, row);
+                writer.accept(
+                        IndexOperationTrace.transaction(version, 7, version, version, rows.length));
             }
             ProtoTrace.read(trace, null, null, target);
         } finally {
@@ -73,11 +72,12 @@ public class VersionedLookupTest {
     public void selectsCommittedVersionNotReaderCommitAndPreservesBaselineDeletionAndReinsert()
             throws Exception {
         for (boolean rowIds : new boolean[] {false, true}) {
-            for (String dispatchMode : new String[] {"operation", "transaction"}) {
+            for (int batchSize : new int[] {1, 3}) {
                 var model = new IndexReferenceReplay(rowIds, false);
                 var replay =
                         new ReplayProjection(
-                                new ReplayConfig(false, 0, 0, 0, 0, dispatchMode),
+                                new ReplayConfig(
+                                        false, 0, 0, 0, 0, 1, 4096, 60, batchSize, 1 << 20),
                                 true,
                                 model::acceptCommitted);
                 model.accept(TestOps.op(0, 1, 3, 0, 0, 2, 0, 3, 0, 52, 0, 0, 0));
@@ -94,7 +94,8 @@ public class VersionedLookupTest {
                 assertEquals(110, model.lookupPrimary(3, TestOps.key(1), 110).commitVersion());
                 assertEquals(120, model.lookupPrimary(3, TestOps.key(1), 130).commitVersion());
                 assertEquals(rowIds ? 50 : 9, model.lookupPrimary(3, TestOps.key(1), 120).value());
-                assertEquals(rowIds ? 0 : 3, model.lookupPrimary(3, TestOps.key(1), 120).position());
+                assertEquals(
+                        rowIds ? 0 : 3, model.lookupPrimary(3, TestOps.key(1), 120).position());
                 assertEquals(0, model.lookupPrimary(3, TestOps.key(2), 90).commitVersion());
                 assertEquals(4, model.retainedVersions());
                 assertEquals(4, model.snapshotQueries());
@@ -105,7 +106,8 @@ public class VersionedLookupTest {
                 assertNull(model.lookupPrimary(3, TestOps.key(1), 149));
                 assertEquals(150, model.lookupPrimary(3, TestOps.key(1), 150).commitVersion());
                 assertEquals(rowIds ? 51 : 9, model.lookupPrimary(3, TestOps.key(1), 150).value());
-                assertEquals(rowIds ? 0 : 4, model.lookupPrimary(3, TestOps.key(1), 150).position());
+                assertEquals(
+                        rowIds ? 0 : 4, model.lookupPrimary(3, TestOps.key(1), 150).position());
                 assertEquals(6, model.retainedVersions());
                 replay.finish();
             }
@@ -118,7 +120,8 @@ public class VersionedLookupTest {
         var model = new IndexReferenceReplay(false, false);
         model.accept(TestOps.op(0, 1, 3, 0, 0, 1, 0, wideFile, widePosition, 50, 0, 0, 0));
         // Same words except the low bit of the position: a packed encoding would collide here.
-        model.accept(TestOps.op(0, 1, 3, 0, 0, 2, 0, wideFile, widePosition + (1L << 32), 51, 0, 0, 0));
+        model.accept(
+                TestOps.op(0, 1, 3, 0, 0, 2, 0, wideFile, widePosition + (1L << 32), 51, 0, 0, 0));
         var first = model.lookupPrimary(3, TestOps.key(1), 0);
         var second = model.lookupPrimary(3, TestOps.key(2), 0);
         assertEquals(wideFile, first.value());
@@ -136,13 +139,6 @@ public class VersionedLookupTest {
         assertEquals(Long.MAX_VALUE, model.value(3, TestOps.key(1)));
         assertEquals(Long.MAX_VALUE, model.position(3, TestOps.key(1)));
 
-        // Relocating the exact version changes the position and keeps the version.
-        model.accept(TestOps.op(2, 4, 3, 0, 0, 1, 7, Long.MAX_VALUE - 1, 3, 50, 0, 0, 0));
-        var relocated = model.lookupPrimary(3, TestOps.key(1), 7);
-        assertEquals(Long.MAX_VALUE - 1, relocated.value());
-        assertEquals(3, relocated.position());
-        assertEquals(7, relocated.commitVersion());
-
         // A Locator needs a positive FileID and a non-negative position.
         assertThrows(
                 IOException.class,
@@ -153,13 +149,15 @@ public class VersionedLookupTest {
     }
 
     @Test
-    public void
-            secondaryHistoryIncludesDeletedEntriesExcludesFutureInsertsAndRelocatesExactVersion()
-                    throws Exception {
+    public void secondaryHistoryIncludesDeletedEntriesAndExcludesFutureInserts() throws Exception {
         for (boolean rowIds : new boolean[] {false, true}) {
             var model = new IndexReferenceReplay(rowIds, true);
-            var replay = new ReplayProjection(new ReplayConfig(true, 0, 0, 0, 0), true, model::acceptCommitted);
-            org.sibench.capture.TransferIndexFixtures.expandRow(
+            var replay =
+                    new ReplayProjection(
+                            new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                            true,
+                            model::acceptCommitted);
+            org.sibench.trace.TransferIndexFixtures.expandRow(
                     TestOps.op(0, 1, 5, 0, 0, 1, 0, 5, 0, 50, 10, 20, 0), model::accept);
             commit(replay, 100, row(5, 1, 100, 1, 50, 3, 1), row(5, 2, 100, 2, 51, 3, 2));
             commit(replay, 110, row(5, 1, 110, 0, 50, 5, 1));
@@ -169,40 +167,19 @@ public class VersionedLookupTest {
             assertEquals(
                     List.of(TestOps.key(2)),
                     model.lookupSecondary(5, 1, TestOps.key(10), 130).stream()
-                            .map(org.sibench.capture.IndexReferenceReplay.LookupResult::key)
+                            .map(org.sibench.trace.IndexReferenceReplay.LookupResult::key)
                             .toList());
             replay.accept(snapshot(5, 1, 10, 105, 2));
             replay.accept(snapshot(5, 2, 20, 0, 1));
-            org.sibench.capture.TransferIndexFixtures.expandRow(
-                    TestOps.op(200, 4, 5, 0, 0, 1, 100, 11, 7, 50, 10, 20, 0), model::accept);
-            assertEquals(rowIds ? 0 : 3, model.relocationWrites());
-            assertEquals(rowIds ? 50 : 11, model.lookupPrimary(5, TestOps.key(1), 105).value());
-            assertEquals(rowIds ? 0 : 7, model.lookupPrimary(5, TestOps.key(1), 105).position());
-            var relocated =
+            var retained =
                     model.lookupSecondary(5, 1, TestOps.key(10), 105).stream()
                             .filter(o -> o.key().equals(TestOps.key(1)))
                             .findFirst()
                             .orElseThrow();
-            assertEquals(rowIds ? 50 : 11, relocated.value());
-            assertEquals(rowIds ? 0 : 7, relocated.position());
+            assertEquals(rowIds ? 50 : 9, retained.value());
+            assertEquals(rowIds ? 0 : 1, retained.position());
             assertNull(model.lookupPrimary(5, TestOps.key(1), 130));
-            assertThrows(
-                    IOException.class,
-                    () ->
-                            model.accept(
-                                    TestOps.op(201, 4, 5, 0, 0, 1, 110, 11, 8, 50, 10, 20, 0)));
-            assertThrows(
-                    IOException.class,
-                    () ->
-                            model.accept(
-                                    TestOps.op(201, 4, 5, 0, 0, 1, 99, 11, 8, 50, 10, 20, 0)));
-            if (rowIds)
-                assertThrows(
-                        IOException.class,
-                        () ->
-                                model.accept(
-                                        TestOps.op(
-                                                201, 4, 5, 0, 0, 1, 100, 11, 8, 99, 10, 20, 0)));
+            replay.finish();
         }
     }
 
@@ -211,20 +188,26 @@ public class VersionedLookupTest {
         for (Operation invalid :
                 List.of(
                         snapshot(5, 1, 10, 101, 0),
-                        IndexOperationTrace.search(0, 5, 1, Range.equal(IndexKey.ofInt(10)), 99, 0, 0),
-                        snapshot(5, 1, 10, -1, 0))) {
+                        IndexOperationTrace.search(
+                                0, 5, 1, Range.equal(IndexKey.ofInt(10)), 99, 0, 0))) {
             var rejected =
                     new ReplayProjection(
-                            new ReplayConfig(false, 0, 0, 0, 0), true, o -> {});
+                            new ReplayConfig(false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                            true,
+                            o -> {});
             commit(rejected, 100);
             assertThrows(IOException.class, () -> rejected.accept(invalid));
         }
         var replay =
-                new ReplayProjection(new ReplayConfig(false, 0, 0, 0, 0), true, o -> {});
+                new ReplayProjection(
+                        new ReplayConfig(false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                        true,
+                        o -> {});
         commit(replay, 100);
         replay.accept(snapshot(5, 1, 10, 99, 0));
-        replay.accept(IndexOperationTrace.search(0, 3, 0, Range.equal(IndexKey.ofInt(1)), 100, 0, 0));
-        assertEquals(1, replay.dispatched());
+        replay.accept(
+                IndexOperationTrace.search(0, 3, 0, Range.equal(IndexKey.ofInt(1)), 100, 0, 0));
+        assertEquals(1, replay.effectiveRequests());
         var model = new IndexReferenceReplay(true, false);
         assertNull(model.lookupPrimary(3, TestOps.key(1), 1));
     }
@@ -236,36 +219,37 @@ public class VersionedLookupTest {
         try {
             Path baseline = directory.resolve("baseline.pb.zst"),
                     workload = directory.resolve("workload.pb.zst");
-            try (var writer = new ProtoTrace.Writer(baseline)) {
-                org.sibench.capture.TransferIndexFixtures.appendRow(
+            try (var writer = new ProtoTrace.Writer(baseline, true)) {
+                org.sibench.trace.TransferIndexFixtures.appendRow(
                         writer, TestOps.op(0, 1, 5, 0, 0, 1, 0, 5, 0, 50, 10, 20, 0));
             }
-            try (var writer = new ProtoTrace.Writer(workload)) {
-                writer.append(IndexOperationTrace.transaction(100, 6, 100, 100, 0));
-                org.sibench.capture.TransferIndexFixtures.appendRow(
+            try (var writer = new ProtoTrace.Writer(workload, true)) {
+                writer.accept(IndexOperationTrace.transaction(100, 6, 100, 100, 0));
+                org.sibench.trace.TransferIndexFixtures.appendRow(
                         writer, row(5, 1, 100, 1, 50, 3, 1));
-                org.sibench.capture.TransferIndexFixtures.appendRow(
+                org.sibench.trace.TransferIndexFixtures.appendRow(
                         writer, row(5, 1, 100, 2, 50, 3, 2));
-                writer.append(IndexOperationTrace.transaction(100, 7, 100, 100, 2));
-                writer.append(IndexOperationTrace.transaction(110, 6, 110, 110, 0));
-                org.sibench.capture.TransferIndexFixtures.appendRow(
+                writer.accept(IndexOperationTrace.transaction(100, 7, 100, 100, 2));
+                writer.accept(IndexOperationTrace.transaction(110, 6, 110, 110, 0));
+                org.sibench.trace.TransferIndexFixtures.appendRow(
                         writer, row(5, 1, 110, 0, 50, 5, 1));
-                writer.append(IndexOperationTrace.transaction(110, 7, 110, 110, 1));
-                writer.append(snapshot(5, 0, 1, 105, 1));
-                writer.append(snapshot(5, 1, 10, 105, 1));
-                writer.append(snapshot(5, 2, 20, 0, 1));
-                writer.append(snapshot(5, 0, 1, 110, 0));
+                writer.accept(IndexOperationTrace.transaction(110, 7, 110, 110, 1));
+                writer.accept(snapshot(5, 0, 1, 105, 1));
+                writer.accept(snapshot(5, 1, 10, 105, 1));
+                writer.accept(snapshot(5, 2, 20, 0, 1));
+                writer.accept(snapshot(5, 0, 1, 110, 0));
             }
             for (boolean secondary : new boolean[] {false, true}) {
                 List<?> previous = null;
-                for (String dispatchMode : new String[] {"operation", "transaction"}) {
+                for (int batchSize : new int[] {1, 3}) {
                     var result =
                             ReferenceReplayFixture.run(
                                     baseline,
                                     workload,
-                                    new ReplayConfig(secondary, 0, 0, 0, 0, dispatchMode),
+                                    new ReplayConfig(
+                                            secondary, 0, 0, 0, 0, 1, 4096, 60, batchSize, 1 << 20),
                                     directory.resolve(
-                                            "report-" + secondary + "-" + dispatchMode + ".json"));
+                                            "report-" + secondary + "-" + batchSize + ".json"));
                     var modes = (List<?>) result.get("results");
                     for (int mode = 0; mode < 2; mode++) {
                         var report = (Map<?, ?>) modes.get(mode);

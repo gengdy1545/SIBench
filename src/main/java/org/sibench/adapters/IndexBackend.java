@@ -1,56 +1,66 @@
 package org.sibench.adapters;
 
-import org.sibench.adapters.proto.Result;
-import org.sibench.adapters.proto.Search;
-import org.sibench.adapters.proto.Write;
-
+import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import org.sibench.adapters.proto.GetRequest;
+import org.sibench.adapters.proto.Mutation;
+import org.sibench.adapters.proto.ScanRequest;
 
 /**
- * A KV index service implementation behind the SIBench index protocol (proto). It owns
- * its physical layout; the semantics are docs/index-service.md. Implementations may be
- * called concurrently and must be thread-safe; replay establishes required write/read
- * dependencies before dispatch.
+ * A KV index service implementation behind the SIBench index protocol (proto). It owns its physical
+ * layout; the semantics are docs/index-service.md. Implementations may be called concurrently and
+ * must be thread-safe; replay waits for the relevant write ACKs before dispatching a read. Requests
+ * arrive validated by {@link IndexExecution}.
  */
 public interface IndexBackend extends AutoCloseable {
     IndexDescription describe();
 
-    /** Applies one write; later normal reads at applicable versions see its effect once this returns. */
-    void write(Write write) throws IOException;
-
-    /** Applies validated writes; all are visible once this returns, without an atomicity promise. */
-    default void writeBatch(List<Write> writes) throws IOException {
-        for (var write : writes) write(write);
+    /** Later reads at applicable versions see the write after successful completion. */
+    default CompletableFuture<Void> writeAsync(Mutation write) throws IOException {
+        return writeBatchAsync(List.of(write));
     }
+
+    /**
+     * Success acknowledges every write at the declared durability, without an atomicity promise. A
+     * synchronous binding may perform the work before returning a completed future; a remote
+     * binding may return while transport is pending. Only successful completion establishes
+     * visibility.
+     */
+    CompletableFuture<Void> writeBatchAsync(List<Mutation> writes) throws IOException;
 
     /** Receives search results one at a time, in result order. */
     @FunctionalInterface
-    interface ResultSink {
-        void accept(Result result) throws IOException;
+    interface ValueSink {
+        void accept(ByteString result) throws IOException;
     }
 
-    /** The visible entries of one search, in result order, at most its limit. */
-    void search(Search search, ResultSink sink) throws IOException;
+    /** One visible value, or null when absent. */
+    ByteString get(GetRequest get) throws IOException;
 
-    /** The visible entries of one search, collected; for searches known to be small. */
-    default List<Result> search(Search search) throws IOException {
-        var results = new java.util.ArrayList<Result>();
-        search(search, results::add);
-        return results;
-    }
+    /** The visible entries of a half-open byte range, at most its limit. */
+    void scan(ScanRequest scan, ValueSink sink) throws IOException;
 
-    /** Every write that returned is durable to the level {@link #describe()} declares. */
+    /**
+     * Persists completed writes; the caller must drain outstanding write futures before final
+     * persistence.
+     */
     void flush() throws IOException;
 
     /**
-     * Binds the index to the trace it holds: recorded on first use, durable after the next
-     * {@link #flush()}; any other binding is refused.
+     * Optional engine measurements. The service owns call timings and statistics output for every
+     * backend.
+     */
+    default java.util.Map<String, Object> statistics() throws IOException {
+        return java.util.Map.of();
+    }
+
+    /**
+     * Binds the index to the trace it holds: recorded on first use, durable after the next {@link
+     * #flush()}; any other binding is refused.
      */
     void bind(String binding) throws IOException;
-
-    /** Where the index lives: a local directory or an object-storage location. */
-    String location();
 
     @Override
     void close() throws IOException;

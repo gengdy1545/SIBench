@@ -10,8 +10,11 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 phase=$1
 build=$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$2")
 [[ "$build" == "$root/build/services/"?* ]] || { echo "Pixels build must be under build/services" >&2; exit 1; }
+# Pixels metadata runs on this etcd release; the checksum binds the downloaded archive.
 etcd_version=v3.5.35
 etcd_sha256=ca9f94cdc80be66923ef571d82b128819d0f5f3aa9f01522bafd991618ee29d1
+# Maven version of both pinned sources; the patches and built jars are named after it.
+version=0.2.0-SNAPSHOT
 jobs=${JOBS:-8}
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo 'JOBS must be a positive integer' >&2; exit 1; }
 
@@ -27,8 +30,8 @@ tree_sha() { (cd "$1" && find . -type f | LC_ALL=C sort | xargs sha256sum) | sha
 
 pixels=$(gitlink third_party/pixels)
 sink=$(gitlink third_party/pixels-sink)
-patch_file="$root/src/main/native/pixels-sink/pixels-sink-0.2.0-SNAPSHOT.patch"
-pixels_patch="$root/src/main/native/pixels/pixels-0.2.0-SNAPSHOT.patch"
+patch_file="$root/src/main/native/pixels-sink/pixels-sink-$version.patch"
+pixels_patch="$root/src/main/native/pixels/pixels-$version.patch"
 
 if [[ "$phase" == java ]]; then
   [[ ! -e "$build" ]] || { echo "build already exists: $build; use a fresh build directory" >&2; exit 1; }
@@ -42,18 +45,18 @@ if [[ "$phase" == java ]]; then
   patch --batch --forward -d "$build/source/pixels" -p1 < "$pixels_patch"
   patch --batch --forward -d "$build/source/pixels-sink" -p1 < "$patch_file"
   cp "$build/source/pixels/pixels-common/src/main/resources/pixels.properties" "$build/defaults/pixels.properties"
-  cp "$build/source/pixels-sink/src/main/resources/pixels-sink.properties" "$build/defaults/pixels-sink.properties"
-  # The Retina native build reads the visibility capacity from PIXELS_HOME; upstream defaults set it.
+  # The pixels-retina Maven module reads the visibility capacity from PIXELS_HOME; upstream defaults set it.
+  # Runs write their own PIXELS_HOME/etc, so this copy is removed with the discarded Maven-built library below.
   cp "$build/defaults/pixels.properties" "$build/home/etc/pixels.properties"
   maven=(mvn -B -T "$jobs" "-Dmaven.repo.local=$build/m2" "-Dmaven.repo.local.tail=$HOME/.m2/repository"
          -DskipTests -Dmaven.javadoc.skip=true)
   (cd "$build/source/pixels" && PIXELS_HOME="$build/home" "${maven[@]}" -pl pixels-daemon,pixels-cli -am install) > "$build/pixels-maven.log" 2>&1
   (cd "$build/source/pixels-sink" && "${maven[@]}" -Dmaven.test.skip=true package) > "$build/sink-maven.log" 2>&1
-  cp "$build/source/pixels/pixels-daemon/target/pixels-daemon-0.2.0-SNAPSHOT-full.jar" "$build/jars/pixels-daemon.jar"
-  cp "$build/source/pixels/pixels-cli/target/pixels-cli-0.2.0-SNAPSHOT-full.jar" "$build/jars/pixels-cli.jar"
-  cp "$build/source/pixels-sink/target/pixels-sink-0.2.0-SNAPSHOT-full.jar" "$build/jars/pixels-sink.jar"
+  cp "$build/source/pixels/pixels-daemon/target/pixels-daemon-$version-full.jar" "$build/jars/pixels-daemon.jar"
+  cp "$build/source/pixels/pixels-cli/target/pixels-cli-$version-full.jar" "$build/jars/pixels-cli.jar"
+  cp "$build/source/pixels-sink/target/pixels-sink-$version-full.jar" "$build/jars/pixels-sink.jar"
   mkdir -p "$build/tracer/classes/META-INF/services"
-  javac --release 17 -nowarn -d "$build/tracer/classes" -cp "$build/jars/pixels-daemon.jar:$build/jars/pixels-cli.jar" \
+  javac --release 17 -nowarn -d "$build/tracer/classes" -cp "$build/jars/pixels-sink.jar:$build/jars/pixels-daemon.jar:$build/jars/pixels-cli.jar" \
     "$root"/src/main/native/pixels/*.java
   echo org.sibench.pixels.TracingIndexProvider \
     > "$build/tracer/classes/META-INF/services/io.pixelsdb.pixels.common.index.SinglePointIndexProvider"
@@ -68,7 +71,7 @@ json.dump({"pixels_commit": "$pixels", "pixels_patch_sha256": "$pixels_patch_sha
            "jars": {name: sha for name, sha in [$(for jar in "$build"/jars/*.jar; do printf '("%s", "%s"),' "$(basename "$jar")" "$(sha "$jar")"; done)]}},
           open(sys.argv[1], "x"), indent=2)
 PY
-  rm -rf "$build/source/pixels/cpp/pixels-retina/build" "$build/home/lib"
+  rm -rf "$build/source/pixels/cpp/pixels-retina/build" "$build/home/lib" "$build/home/etc"
   printf '\nPixels Java build: %s\n' "$build"
   exit 0
 fi
@@ -95,11 +98,10 @@ for entry in filter(None, entries):
     if hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest() != expected:
         raise SystemExit("Pixels native input differs from its pin: " + name)
 original = (build / "source/pixels/pixels-common/src/main/resources/pixels.properties").read_bytes()
-for name in ["defaults/pixels.properties", "home/etc/pixels.properties"]:
-    if (build / name).read_bytes() != original:
-        raise SystemExit("Pixels capacity/defaults differ from their pin: " + name)
+if (build / "defaults/pixels.properties").read_bytes() != original:
+    raise SystemExit("Pixels capacity/defaults differ from their pin: defaults/pixels.properties")
 PY
-runtime_configs=(defaults/pixels.properties home/etc/pixels.properties source/pixels/scripts/etc/coordinator-jvm.config source/pixels/scripts/etc/retina-jvm.config)
+runtime_configs=(defaults/pixels.properties source/pixels/scripts/etc/coordinator-jvm.config source/pixels/scripts/etc/retina-jvm.config)
 runtime_sha() { (cd "$build" && sha256sum "${runtime_configs[@]}") | sha256sum | cut -c1-64; }
 native_sources_sha=$(tree_sha "$build/source/pixels/cpp/pixels-retina")
 runtime_inputs_sha=$(runtime_sha)

@@ -16,11 +16,14 @@
 #include <aws/s3/S3Client.h>
 
 #include "rocksdb/cloud/cloud_file_system.h"
+#include "rocksdb/cache.h"
 #include "rocksdb/cloud/db_cloud.h"
 #include "rocksdb/env.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/options.h"
+#include "rocksdb/table.h"
 #include "rocksdb/version.h"
+#include "rocksdb/write_batch.h"
 
 using namespace ROCKSDB_NAMESPACE;
 
@@ -56,8 +59,8 @@ struct Store {
   std::shared_ptr<FileSystem> fs;
   std::unique_ptr<Env> env;
   DBCloud* db = nullptr;
-  WriteOptions logged;
-  WriteOptions unlogged;
+  // Fixed at open, so single and batched writes follow one WAL setting.
+  WriteOptions write;
 };
 
 struct Cursor {
@@ -115,10 +118,13 @@ JNIEXPORT jstring JNICALL Java_org_sibench_adapters_CloudRocksStore_version(JNIE
   return env->NewStringUTF(version.c_str());
 }
 
-JNIEXPORT jlong JNICALL Java_org_sibench_adapters_CloudRocksStore_open(
+JNIEXPORT jlong JNICALL Java_org_sibench_adapters_CloudRocksStore_openWithStorageOptions(
     JNIEnv* env, jclass, jstring path, jstring bucket, jstring object_path, jstring region,
     jstring endpoint, jboolean virtual_addressing, jstring access_key, jstring secret_key,
-    jstring session_token, jboolean create) {
+    jstring session_token, jboolean create, jboolean wal, jlong block_cache_bytes,
+    jint block_size_bytes, jlong write_buffer_size_bytes, jint max_write_buffer_number,
+    jint min_write_buffer_number_to_merge, jint max_background_jobs, jint max_background_flushes,
+    jint max_background_compactions, jboolean pipelined_write, jstring bottommost_compression, jstring compression, jboolean keep_local_sst_files) {
   InitAws();
   auto store = std::make_unique<Store>();
   Requests* requests = &store->requests;
@@ -136,7 +142,7 @@ JNIEXPORT jlong JNICALL Java_org_sibench_adapters_CloudRocksStore_open(
     options->SetObjectPath(Text(env, object_path));
     options->SetRegion(Text(env, region));
   }
-  cloud.keep_local_sst_files = true;
+  cloud.keep_local_sst_files = keep_local_sst_files;
   cloud.keep_local_log_files = true;
   cloud.create_bucket_if_missing = false;
   std::string host = Text(env, endpoint);
@@ -172,6 +178,22 @@ JNIEXPORT jlong JNICALL Java_org_sibench_adapters_CloudRocksStore_open(
   store->env = CloudFileSystemEnv::NewCompositeEnv(Env::Default(), store->fs);
   Options options;
   options.env = store->env.get();
+  // Java validates the selected service YAML before entering the native library.
+  options.compression = Text(env, compression) == "lz4" ? kLZ4Compression : kNoCompression;
+  const auto bottommost = Text(env, bottommost_compression);
+  options.bottommost_compression = bottommost == "zstd" ? kZSTD
+      : bottommost == "lz4" ? kLZ4Compression : kDisableCompressionOption;
+  options.write_buffer_size = static_cast<size_t>(write_buffer_size_bytes);
+  options.max_write_buffer_number = max_write_buffer_number;
+  options.min_write_buffer_number_to_merge = min_write_buffer_number_to_merge;
+  options.max_background_jobs = max_background_jobs;
+  options.max_background_flushes = max_background_flushes;
+  options.max_background_compactions = max_background_compactions;
+  options.enable_pipelined_write = pipelined_write;
+  BlockBasedTableOptions table;
+  table.block_cache = NewLRUCache(static_cast<size_t>(block_cache_bytes));
+  table.block_size = static_cast<uint64_t>(block_size_bytes);
+  options.table_factory.reset(NewBlockBasedTableFactory(table));
   // Reopening may start from the bucket alone; the caller refuses a database it did not create.
   options.create_if_missing = true;
   options.error_if_exists = create;
@@ -180,15 +202,39 @@ JNIEXPORT jlong JNICALL Java_org_sibench_adapters_CloudRocksStore_open(
     ThrowIo(env, "rocksdb-cloud open: " + status.ToString());
     return 0;
   }
-  store->unlogged.disableWAL = true;
+  store->write.disableWAL = !wal;
+  store->write.sync = wal;
   return reinterpret_cast<jlong>(store.release());
 }
 
-JNIEXPORT void JNICALL Java_org_sibench_adapters_CloudRocksStore_put(
-    JNIEnv* env, jclass, jlong handle, jbyteArray key, jbyteArray value, jboolean wal) {
+JNIEXPORT void JNICALL Java_org_sibench_adapters_CloudRocksStore_write(
+    JNIEnv* env, jclass, jlong handle, jbyteArray key, jbyteArray value) {
   Store* store = AsStore(handle);
-  Status status =
-      store->db->Put(wal ? store->logged : store->unlogged, Bytes(env, key), Bytes(env, value));
+  Status status = store->db->Put(store->write, Bytes(env, key), Bytes(env, value));
+  if (!status.ok()) ThrowIo(env, status.ToString());
+}
+
+// One native write of the whole batch, with the store's WAL setting, matching SlateDB's single native batch.
+JNIEXPORT void JNICALL Java_org_sibench_adapters_CloudRocksStore_putAll(
+    JNIEnv* env, jclass, jlong handle, jobjectArray keys, jobjectArray values) {
+  jsize size = env->GetArrayLength(keys);
+  if (size != env->GetArrayLength(values)) {
+    ThrowIo(env, "Batch keys and values differ in length");
+    return;
+  }
+  WriteBatch batch;
+  for (jsize i = 0; i < size; i++) {
+    auto key = static_cast<jbyteArray>(env->GetObjectArrayElement(keys, i));
+    auto value = static_cast<jbyteArray>(env->GetObjectArrayElement(values, i));
+    Status added = batch.Put(Bytes(env, key), Bytes(env, value));
+    env->DeleteLocalRef(key);
+    env->DeleteLocalRef(value);
+    if (!added.ok()) {
+      ThrowIo(env, added.ToString());
+      return;
+    }
+  }
+  Status status = AsStore(handle)->db->Write(AsStore(handle)->write, &batch);
   if (!status.ok()) ThrowIo(env, status.ToString());
 }
 
@@ -229,11 +275,6 @@ JNIEXPORT void JNICALL Java_org_sibench_adapters_CloudRocksStore_seek(
 JNIEXPORT void JNICALL Java_org_sibench_adapters_CloudRocksStore_seekForPrev(
     JNIEnv* env, jclass, jlong handle, jbyteArray key) {
   AsCursor(handle)->it->SeekForPrev(Bytes(env, key));
-}
-
-JNIEXPORT void JNICALL Java_org_sibench_adapters_CloudRocksStore_seekToLast(JNIEnv*, jclass,
-                                                                            jlong handle) {
-  AsCursor(handle)->it->SeekToLast();
 }
 
 JNIEXPORT void JNICALL Java_org_sibench_adapters_CloudRocksStore_next(JNIEnv*, jclass,

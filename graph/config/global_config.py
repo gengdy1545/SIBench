@@ -1,0 +1,91 @@
+"""Shared paths, access-table processing settings and style for SIBench figures."""
+
+SIBENCH_JAR = "build/sibench/sibench.jar"
+RUNTIME_CONFIG = "config/sibench.yaml"
+ANALYSIS_DIRECTORY = "results/analysis/trace"
+PLOT_DIRECTORY = "results/plots/trace"
+
+# Insertion order gives display precedence to entries present in the runtime.
+TRACE_LABELS = {
+    "hybench-tp": "HyBench-TP",
+    "hybench-xp": "HyBench-XP (AT)",
+    "sysbench-read-write": "Sysbench RW",
+    "sysbench-no-selects": "Sysbench no SELECTs",
+    **{f"ycsb-{letter}": f"YCSB-{letter.upper()}" for letter in "abcdef"},
+}
+
+ACCESS_CHUNK_ROWS = 1_000_000
+SORT_MEMORY = "512M"
+SORT_PARALLELISM = 4
+
+# Figure widths in inches.
+SINGLE_COLUMN_WIDTH = 3.3374
+DOUBLE_COLUMN_WIDTH = 2 * SINGLE_COLUMN_WIDTH
+# Outer layout padding around labels and legends, in millimeters.
+FIGURE_MARGIN_MM = 1.0
+
+FONT_FAMILY = "Linux Libertine O"
+BASE_FONT_SIZE = 10
+FIGURE_TITLE_FONT_SIZE = 10
+FIGURE_LABEL_FONT_SIZE = 10
+AXES_TITLE_FONT_SIZE = 10
+AXES_LABEL_FONT_SIZE = 10
+X_TICK_FONT_SIZE = 10
+Y_TICK_FONT_SIZE = 10
+LEGEND_FONT_SIZE = 9
+LEGEND_TITLE_FONT_SIZE = 9
+ANNOTATION_FONT_SIZE = 9
+
+# Morandi-inspired blue, sand, sage, rose, mauve, taupe and warm gray.
+COLOR_PALETTE = ["#8FA3B0", "#C9B99D", "#A1AE98", "#B9908D",
+                 "#ABA0B2", "#AA9787", "#B7B5AD"]
+BACKGROUND_COLOR = "white"
+MUTED_TEXT_COLOR = "0.4"
+LINE_WIDTH = 1.8
+HEATMAP_COLOR_MAP = "magma"
+CURVE_COLOR_MAP = "tab10"
+CURVE_LINE_STYLES = ("-", "--", "-.", ":")
+FRACTION_LIMITS = (0, 1)
+OUTPUT_FORMATS = ("pdf", "png")
+SAVE_PARAMS = {"dpi": 300, "facecolor": BACKGROUND_COLOR}
+
+
+def apply_style():
+    import matplotlib as mpl
+
+    mpl.use("Agg")
+    mpl.rcParams.update({
+        "font.family": FONT_FAMILY,
+        "font.size": BASE_FONT_SIZE,
+        "figure.titlesize": FIGURE_TITLE_FONT_SIZE,
+        "figure.labelsize": FIGURE_LABEL_FONT_SIZE,
+        "axes.titlesize": AXES_TITLE_FONT_SIZE,
+        "axes.labelsize": AXES_LABEL_FONT_SIZE,
+        "xtick.labelsize": X_TICK_FONT_SIZE,
+        "ytick.labelsize": Y_TICK_FONT_SIZE,
+        "legend.fontsize": LEGEND_FONT_SIZE,
+        "legend.title_fontsize": LEGEND_TITLE_FONT_SIZE,
+        "legend.frameon": False,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.axisbelow": True,
+        "axes.prop_cycle": mpl.cycler(color=COLOR_PALETTE),
+        "lines.linewidth": LINE_WIDTH,
+        "figure.facecolor": BACKGROUND_COLOR,
+        "figure.constrained_layout.use": True,
+        "figure.constrained_layout.w_pad": FIGURE_MARGIN_MM / 25.4,
+        "figure.constrained_layout.h_pad": FIGURE_MARGIN_MM / 25.4,
+        "axes.facecolor": BACKGROUND_COLOR,
+        "image.cmap": HEATMAP_COLOR_MAP,
+        "savefig.bbox": None,
+        "pdf.fonttype": 42,
+        "ps.fonttype": 42,
+        "mathtext.fontset": "custom",
+        "mathtext.rm": FONT_FAMILY,
+        "mathtext.it": f"{FONT_FAMILY}:italic",
+        "mathtext.bf": f"{FONT_FAMILY}:bold",
+        "mathtext.bfit": f"{FONT_FAMILY}:italic:bold",
+        "mathtext.cal": f"{FONT_FAMILY}:italic",
+        "mathtext.sf": FONT_FAMILY,
+        "mathtext.tt": FONT_FAMILY,
+    })

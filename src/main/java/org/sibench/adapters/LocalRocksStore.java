@@ -1,5 +1,7 @@
 package org.sibench.adapters;
 
+import java.io.IOException;
+import java.nio.file.Path;
 import org.rocksdb.FlushOptions;
 import org.rocksdb.Options;
 import org.rocksdb.ReadOptions;
@@ -8,9 +10,6 @@ import org.rocksdb.RocksDBException;
 import org.rocksdb.RocksIterator;
 import org.rocksdb.Slice;
 import org.rocksdb.WriteOptions;
-
-import java.io.IOException;
-import java.nio.file.Path;
 
 /** A RocksDB instance in a local directory, through RocksJava. */
 final class LocalRocksStore implements OrderedStore {
@@ -21,8 +20,7 @@ final class LocalRocksStore implements OrderedStore {
     private final Options options;
     private final RocksDB db;
     private final Path path;
-    private final WriteOptions logged = new WriteOptions(),
-            unlogged = new WriteOptions().setDisableWAL(true);
+    private final WriteOptions logged = new WriteOptions();
 
     private LocalRocksStore(Options options, RocksDB db, Path path) {
         this.options = options;
@@ -66,9 +64,25 @@ final class LocalRocksStore implements OrderedStore {
     }
 
     @Override
-    public void put(byte[] key, byte[] value, boolean wal) throws IOException {
+    public boolean wal() {
+        return true;
+    }
+
+    @Override
+    public void put(byte[] key, byte[] value) throws IOException {
         try {
-            db.put(wal ? logged : unlogged, key, value);
+            db.put(logged, key, value);
+        } catch (RocksDBException error) {
+            throw new IOException(error);
+        }
+    }
+
+    @Override
+    public void putAll(java.util.List<byte[]> keys, java.util.List<byte[]> values)
+            throws IOException {
+        try (var batch = new org.rocksdb.WriteBatch()) {
+            for (int i = 0; i < keys.size(); i++) batch.put(keys.get(i), values.get(i));
+            db.write(logged, batch);
         } catch (RocksDBException error) {
             throw new IOException(error);
         }
@@ -100,11 +114,6 @@ final class LocalRocksStore implements OrderedStore {
             @Override
             public void seekForPrev(byte[] key) {
                 iterator.seekForPrev(key);
-            }
-
-            @Override
-            public void seekToLast() {
-                iterator.seekToLast();
             }
 
             @Override
@@ -159,12 +168,15 @@ final class LocalRocksStore implements OrderedStore {
     }
 
     @Override
-    public String property(String name) throws IOException {
-        try {
-            return db.getProperty(name);
-        } catch (RocksDBException error) {
-            return null;
-        }
+    public java.util.Map<String, String> properties() {
+        return RocksDbStatistics.read(
+                name -> {
+                    try {
+                        return db.getProperty(name);
+                    } catch (RocksDBException error) {
+                        return null;
+                    }
+                });
     }
 
     @Override
@@ -175,7 +187,6 @@ final class LocalRocksStore implements OrderedStore {
     @Override
     public void close() {
         logged.close();
-        unlogged.close();
         db.close();
         options.close();
     }

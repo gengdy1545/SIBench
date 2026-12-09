@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Extract exact Trace row-access distributions with the Java analyzer."""
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+
+from _common import ROOT, access_directory, load_inputs, parse_arguments, sha256
+from graph.config import analysis_config, global_config
+
+
+def main():
+    arguments = parse_arguments(__doc__, analysis=True)
+    config_bytes = {Path(module.__file__): Path(module.__file__).read_bytes()
+                    for module in (global_config, analysis_config)}
+    config = load_inputs(arguments)
+    runtime_bytes = config["runtime"].read_bytes()
+    jar = config["jar"]
+    identity = sha256(jar)
+    for trace in config["traces"]:
+        output = access_directory(config, trace)
+        output.mkdir(parents=True, exist_ok=True)
+        command = ["java", f"-Xmx{analysis_config.JAVA_HEAP}", "-jar", str(jar), "analyze-accesses",
+                   str(config["runtime"]), trace["name"], str(output)]
+        print(f"Analyzing {trace['label']} ...", flush=True)
+        (output / "summary.json").unlink(missing_ok=True)
+        (output / "preparation.json").unlink(missing_ok=True)
+        with (output / "analysis.log").open("w") as log:
+            subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
+        if sha256(jar) != identity:
+            raise RuntimeError("SIBench JAR changed during analysis")
+        if (any(path.read_bytes() != data for path, data in config_bytes.items())
+                or config["runtime"].read_bytes() != runtime_bytes):
+            raise RuntimeError("Trace configuration changed during analysis")
+        (output / "preparation.json").write_text(json.dumps({
+            "command": command, "jar_sha256": identity,
+            "config_sha256": {str(path.relative_to(ROOT)): hashlib.sha256(data).hexdigest()
+                              for path, data in config_bytes.items()},
+            "runtime_sha256": hashlib.sha256(runtime_bytes).hexdigest(),
+            "effective_config": config,
+        }, indent=2, default=str) + "\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -2,17 +2,6 @@ package org.sibench.analysis;
 
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
-
-import org.sibench.capture.IndexCatalog;
-import org.sibench.capture.IndexOperationTrace;
-import org.sibench.capture.IndexOperationTrace.Operation;
-import org.sibench.capture.RunTiming;
-import org.sibench.config.ConfigValues;
-import org.sibench.state.ExternalSort;
-import org.sibench.trace.IndexKey;
-import org.sibench.trace.KeyHash;
-import org.sibench.trace.TraceManifest;
-
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
@@ -28,6 +17,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.zip.GZIPOutputStream;
+import org.sibench.config.ConfigValues;
+import org.sibench.state.Directories;
+import org.sibench.state.ExternalSort;
+import org.sibench.timing.RunTiming;
+import org.sibench.trace.IndexCatalog;
+import org.sibench.trace.IndexKey;
+import org.sibench.trace.IndexOperationTrace;
+import org.sibench.trace.IndexOperationTrace.Operation;
+import org.sibench.trace.KeyHash;
+import org.sibench.trace.TraceManifest;
 
 /**
  * Static update-locality analysis over a trace. A baseline is placed in declared sorted runs of
@@ -35,10 +34,10 @@ import java.util.zip.GZIPOutputStream;
  * modifications are then mapped to those runs. The layout is an equal-entry-count approximation,
  * not a physical storage block or an SST byte layout.
  *
- * <p>Business row modifications and index maintenance are counted separately. A business row
- * change counts once, at its primary maintenance record; secondary entries are index maintenance.
- * Windows contain a fixed number of final committed row changes, keeping each row's primary and
- * secondary writes together. The analysis reads existing Trace / Baseline products, never capture.
+ * <p>Business row modifications and index maintenance are counted separately. A business row change
+ * counts once, at its primary maintenance record; secondary entries are index maintenance. Windows
+ * contain a fixed number of final committed row changes, keeping each row's primary and secondary
+ * writes together. The analysis reads existing Trace / Baseline products, never capture.
  */
 public final class UpdateLocality {
     public record Config(
@@ -48,8 +47,8 @@ public final class UpdateLocality {
             int heatmapBins,
             long sortBytes,
             int l0IndexModifications) {
-        public static Config read(Path path) throws IOException {
-            var document = ConfigValues.object(org.sibench.config.SibenchConfig.read(path), "analysis");
+        public static Config from(Map<String, Object> runtime) {
+            var document = ConfigValues.object(runtime, "analysis");
             var layout = ConfigValues.object(document, "layout");
             var window = ConfigValues.object(document, "window");
             int entries = Math.toIntExact(ConfigValues.positive(layout, "entries_per_block"));
@@ -78,8 +77,7 @@ public final class UpdateLocality {
 
     /** One index's baseline run: every block's first composite key, plus its bounds. */
     record IndexLayout(
-            int table, int index, String name, long entries, int blocks, int files,
-            byte[] min, byte[] max, byte[][] blockFirstKeys) {
+            long entries, int blocks, int files, byte[] min, byte[] max, byte[][] blockFirstKeys) {
         boolean empty() {
             return entries == 0;
         }
@@ -125,23 +123,25 @@ public final class UpdateLocality {
     private UpdateLocality() {}
 
     /** Builds the static layout and writes the analysis into a new output directory. */
-    public static void run(Path trace, Path configFile, Path output) throws IOException {
-        if (Files.exists(output)) throw new IOException("Locality output already exists: " + output);
+    public static void run(Path trace, Config config, Path output) throws IOException {
+        if (Files.exists(output))
+            throw new IOException("Locality output already exists: " + output);
         Files.createDirectories(output);
         Files.writeString(output.resolve("INCOMPLETE"), "analysis not committed\n");
-        var config = Config.read(configFile);
         var manifest = TraceManifest.read(trace);
         var catalog = IndexCatalog.fromManifest(manifest);
         long baselineRows = manifest.get("baseline_rows").getAsLong();
         long baselineOperations = manifest.get("baseline_operations").getAsLong();
         RunTiming.current().measure(output);
-        var layouts = buildLayout(trace, catalog, config, output.resolve("sort"), baselineOperations);
+        var layouts =
+                buildLayout(trace, catalog, config, output.resolve("sort"), baselineOperations);
         var analysis = analyze(trace, manifest, catalog, layouts, baselineRows, config, output);
         var summary = new LinkedHashMap<String, Object>();
         summary.put("status", "complete_for_declared_layout");
         summary.put("benchmark", manifest.get("benchmark").getAsString());
         summary.put("trace", trace.toAbsolutePath().normalize().toString());
-        summary.put("manifest_workload_operations", manifest.get("workload_operations").getAsLong());
+        summary.put(
+                "manifest_workload_operations", manifest.get("workload_operations").getAsLong());
         summary.put("manifest_baseline_operations", baselineOperations);
         summary.put("manifest_baseline_rows", baselineRows);
         summary.put("workload_trace_sha256", manifest.get("workload_trace_sha256").getAsString());
@@ -169,7 +169,7 @@ public final class UpdateLocality {
         RunTiming.current().phase("locality-layout");
         var builders = new TreeMap<Long, LayoutBuilder>();
         try (var sort = new ExternalSort(sortDirectory, config.sortBytes())) {
-            org.sibench.capture.ProtoTrace.source(trace, TraceManifest.read(trace), "baseline")
+            org.sibench.trace.ProtoTrace.source(trace, TraceManifest.read(trace), "baseline")
                     .read(
                             operation -> {
                                 if (operation.kind() != IndexOperationTrace.INSERT
@@ -202,7 +202,10 @@ public final class UpdateLocality {
                     long prefix = ((long) table << 32) | (index & 0xffffffffL);
                     if (prefix != current) {
                         current = prefix;
-                        builder = builders.computeIfAbsent(prefix, ignored -> new LayoutBuilder(config.entriesPerBlock()));
+                        builder =
+                                builders.computeIfAbsent(
+                                        prefix,
+                                        ignored -> new LayoutBuilder(config.entriesPerBlock()));
                     }
                     builder.add(Arrays.copyOfRange(record, 8, record.length));
                     sorted.advance();
@@ -220,17 +223,17 @@ public final class UpdateLocality {
             layouts.put(
                     prefix,
                     new IndexLayout(
-                            definition.tableId(),
-                            definition.indexId(),
-                            definition.name(),
                             entries,
                             blocks,
                             files,
                             builder == null ? null : builder.min,
                             builder == null ? null : builder.max,
-                            builder == null ? new byte[0][] : builder.firstKeys.toArray(new byte[0][])));
+                            builder == null
+                                    ? new byte[0][]
+                                    : builder.firstKeys.toArray(new byte[0][])));
         }
-        deleteTree(sortDirectory);
+        // Closing the sort may already have removed its directory.
+        if (Files.exists(sortDirectory)) Directories.deleteTree(sortDirectory);
         return layouts;
     }
 
@@ -250,13 +253,16 @@ public final class UpdateLocality {
                         layouts,
                         baselineRows,
                         config,
-                        committed(org.sibench.capture.ProtoTrace.source(trace, manifest, "workload")),
+                        committed(org.sibench.trace.ProtoTrace.source(trace, manifest, "workload")),
                         output);
-        long encoded = ((Number) report.get("encoded_records")).longValue();
+        long encoded = ((Number) report.get("read_operations")).longValue();
         long expected = manifest.get("workload_operations").getAsLong();
         if (encoded != expected)
             throw new IOException(
-                    "Workload operation count differs from manifest: " + encoded + " / " + expected);
+                    "Workload operation count differs from manifest: "
+                            + encoded
+                            + " / "
+                            + expected);
         report.put(
                 "indexes",
                 catalog.definitions().stream()
@@ -289,31 +295,48 @@ public final class UpdateLocality {
     static IndexOperationTrace.Source committed(IndexOperationTrace.Source source) {
         return consumer -> {
             var pending = new LinkedHashMap<RowKey, List<Operation>>();
-            try (var validation = new org.sibench.replay.ReplayProjection(
-                    new org.sibench.replay.ReplayConfig(true, 0, 0, 0, 0, "operation"), true, ignored -> {})) {
-                long records = source.read(operation -> {
-                    validation.accept(operation);
-                    if (IndexOperationTrace.isMutation(operation))
-                        pending.computeIfAbsent(new RowKey(operation.table(), operation.key()),
-                                ignored -> new ArrayList<>()).add(operation);
-                    else {
-                        if (operation.kind() == IndexOperationTrace.TRANSACTION_COMMIT) {
-                            for (var row : pending.values()) {
-                                Operation primary = null;
-                                for (var write : row) if (write.index() == 0) {
-                                    if (primary != null) throw new IOException("Repeated final primary write");
-                                    primary = write;
-                                }
-                                if (primary == null) throw new IOException("Final row writes lack a primary entry");
-                                consumer.accept(primary);
-                                for (var write : row) if (write.index() != 0) consumer.accept(write);
-                            }
-                        }
-                        if (operation.kind() == IndexOperationTrace.TRANSACTION_COMMIT
-                                || operation.kind() == IndexOperationTrace.TRANSACTION_ABORT) pending.clear();
-                        consumer.accept(operation);
-                    }
-                });
+            try (var validation =
+                    new org.sibench.replay.ReplayProjection(
+                            new org.sibench.replay.ReplayConfig(
+                                    true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                            true,
+                            ignored -> {})) {
+                long records =
+                        source.read(
+                                operation -> {
+                                    validation.accept(operation);
+                                    if (IndexOperationTrace.isMutation(operation))
+                                        pending.computeIfAbsent(
+                                                        new RowKey(
+                                                                operation.table(), operation.key()),
+                                                        ignored -> new ArrayList<>())
+                                                .add(operation);
+                                    else {
+                                        if (operation.kind()
+                                                == IndexOperationTrace.TRANSACTION_COMMIT) {
+                                            for (var row : pending.values()) {
+                                                Operation primary = null;
+                                                for (var write : row)
+                                                    if (write.index() == 0) {
+                                                        if (primary != null)
+                                                            throw new IOException(
+                                                                    "Repeated final primary write");
+                                                        primary = write;
+                                                    }
+                                                if (primary == null)
+                                                    throw new IOException(
+                                                            "Final row writes lack a primary entry");
+                                                consumer.accept(primary);
+                                                for (var write : row)
+                                                    if (write.index() != 0) consumer.accept(write);
+                                            }
+                                        }
+                                        if (operation.kind()
+                                                == IndexOperationTrace.TRANSACTION_COMMIT)
+                                            pending.clear();
+                                        consumer.accept(operation);
+                                    }
+                                });
                 validation.finish();
                 return records;
             }
@@ -332,8 +355,9 @@ public final class UpdateLocality {
         long encoded = workload.read(windows::accept);
         windows.finish();
         var report = new LinkedHashMap<String, Object>();
-        report.put("encoded_records", encoded);
-        Map<String, Object> business = windows.businessByKind(), secondary = windows.secondaryByKind();
+        report.put("read_operations", encoded);
+        Map<String, Object> business = windows.businessByKind(),
+                secondary = windows.secondaryByKind();
         report.put("business_changes", business);
         report.put("secondary_index_maintenance_operations", secondary);
         report.put(
@@ -346,10 +370,11 @@ public final class UpdateLocality {
                         "delete",
                         ((Long) business.get("delete")) + ((Long) secondary.get("delete"))));
         report.put("searched_accesses", windows.searches);
-        report.put("transaction_control_records", windows.controls);
+        report.put("committed_transactions", windows.transactions);
         report.put("windows", windows.windows);
         report.put("last_window_business_changes", windows.lastWindowBusiness);
-        report.put("l0_batch_rule",
+        report.put(
+                "l0_batch_rule",
                 "consecutive final row groups; a batch closes before the next row once the configured"
                         + " all-index operation count is reached; no additional deduplication");
         report.put("baseline_rows", baselineRows);
@@ -374,7 +399,12 @@ public final class UpdateLocality {
         private final Map<Long, BitSet> cumulativeBlocks = new LinkedHashMap<>();
         private final Map<Long, BitSet> cumulativeBlocksBusiness = new LinkedHashMap<>();
         private final long[] businessKinds = new long[3], secondaryKinds = new long[3];
-        private long searches, controls, businessCount, windows, lastWindowBusiness, cumulativeBusiness;
+        private long searches,
+                transactions,
+                businessCount,
+                windows,
+                lastWindowBusiness,
+                cumulativeBusiness;
         private Window current;
         private int currentWindow;
 
@@ -408,7 +438,7 @@ public final class UpdateLocality {
 
         void accept(Operation operation) throws IOException {
             if (IndexOperationTrace.isControl(operation)) {
-                controls++;
+                if (operation.kind() == IndexOperationTrace.TRANSACTION_COMMIT) transactions++;
                 return;
             }
             if (operation.kind() == IndexOperationTrace.SEARCH) {
@@ -506,10 +536,14 @@ public final class UpdateLocality {
                         reached == null
                                 ? Map.of("status", "N/A", "required_business_changes", required)
                                 : Map.of(
-                                        "status", "reached",
-                                        "window", reached.window,
-                                        "business_changes", reached.business,
-                                        "required_business_changes", required));
+                                        "status",
+                                        "reached",
+                                        "window",
+                                        reached.window,
+                                        "business_changes",
+                                        reached.business,
+                                        "required_business_changes",
+                                        required));
             }
             return result;
         }
@@ -543,7 +577,8 @@ public final class UpdateLocality {
         void add(Operation operation, int category) throws IOException {
             long key = ((long) operation.table() << 32) | operation.index();
             var index = indexes.get(key);
-            if (index == null) throw new IOException("Operation names an index outside the catalog");
+            if (index == null)
+                throw new IOException("Operation names an index outside the catalog");
             index.add(operation, category);
         }
 
@@ -592,13 +627,20 @@ public final class UpdateLocality {
     }
 
     private static final class IndexWindow {
-        private static final String[] CATEGORY =
-                {"business_insert", "business_update", "business_delete",
-                    "secondary_index_insert", "secondary_index_update", "secondary_index_delete"};
+        private static final String[] CATEGORY = {
+            "business_insert",
+            "business_update",
+            "business_delete",
+            "secondary_index_insert",
+            "secondary_index_update",
+            "secondary_index_delete"
+        };
         private final IndexLayout layout;
         private final TreeMap<Integer, long[]> counts = new TreeMap<>();
         private final LongSet businessKeys = new LongSet(), secondaryKeys = new LongSet();
-        private final long[] overflowLeft = new long[6], overflowRight = new long[6], empty = new long[6];
+        private final long[] overflowLeft = new long[6],
+                overflowRight = new long[6],
+                empty = new long[6];
 
         IndexWindow(IndexLayout layout) {
             this.layout = layout;
@@ -648,7 +690,8 @@ public final class UpdateLocality {
                 var blocks = new TreeMap<Integer, Long>();
                 for (var entry : counts.entrySet()) {
                     long sum = 0;
-                    for (int category = from; category < to; category++) sum += entry.getValue()[category];
+                    for (int category = from; category < to; category++)
+                        sum += entry.getValue()[category];
                     if (sum != 0) blocks.put(entry.getKey(), sum);
                 }
                 var bins = new TreeMap<Integer, Long>();
@@ -892,7 +935,8 @@ public final class UpdateLocality {
         return descending.size();
     }
 
-    private static double topShare(List<Long> descending, int totalBlocks, long total, double share) {
+    private static double topShare(
+            List<Long> descending, int totalBlocks, long total, double share) {
         if (total == 0 || totalBlocks == 0) return 0;
         long take = Math.max(1, (long) Math.ceil(totalBlocks * share));
         long seen = 0;
@@ -925,7 +969,10 @@ public final class UpdateLocality {
     }
 
     private static long hitFiles(Map<Integer, Long> blocks, int blocksPerFile) {
-        return blocks.keySet().stream().mapToLong(block -> block / blocksPerFile).distinct().count();
+        return blocks.keySet().stream()
+                .mapToLong(block -> block / blocksPerFile)
+                .distinct()
+                .count();
     }
 
     private static int bin(int block, int blocks, int bins) {
@@ -973,7 +1020,8 @@ public final class UpdateLocality {
         for (int i = 0; i < values.length; i++) {
             if (i > 0) line.append(',');
             Object value = values[i];
-            if (value instanceof Double number) line.append(String.format(java.util.Locale.ROOT, "%.6f", number));
+            if (value instanceof Double number)
+                line.append(String.format(java.util.Locale.ROOT, "%.6f", number));
             else line.append(value);
         }
         return line.append('\n').toString();
@@ -981,14 +1029,6 @@ public final class UpdateLocality {
 
     private static String hex(byte[] bytes) {
         return java.util.HexFormat.of().formatHex(bytes);
-    }
-
-    private static void deleteTree(Path root) throws IOException {
-        if (!Files.exists(root)) return;
-        try (var paths = Files.walk(root)) {
-            for (Path path : paths.sorted(Comparator.reverseOrder()).toList())
-                Files.deleteIfExists(path);
-        }
     }
 
     /** A small open-addressed set of 64-bit key fingerprints; enough for window-local counts. */
