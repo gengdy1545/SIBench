@@ -32,7 +32,11 @@ def load_results(results, traces, backends, metrics):
             if report.get("status") != "passed":
                 raise ValueError(f"Replay did not pass: {path}")
             manifest_path = path.with_name(path.name + ".index-manifest.json")
-            manifest = json.loads(manifest_path.read_text())
+            manifest_data = manifest_path.read_bytes()
+            # The report names its sidecar's digest; a sidecar from another replay must not pass.
+            if report.get("index_manifest_sha256") != hashlib.sha256(manifest_data).hexdigest():
+                raise ValueError(f"Index manifest does not belong to its report: {manifest_path}")
+            manifest = json.loads(manifest_data)
             # These are emitted by the common replay path, not inferred from directory labels.
             fields = ("index_binding", "workload_trace_sha256", "baseline_trace_sha256",
                       "last_source_version", "value_kind", "write_ack", "wal", "replay_configuration")

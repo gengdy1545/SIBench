@@ -155,7 +155,7 @@ acceptance](validation.md#service-values) for that.
 
 | Output | Meaning |
 | --- | --- |
-| `REPORT` | Workload status, preflight summary, measurements and replay configuration |
+| `REPORT` | Workload status, preflight summary, measurements, replay configuration and the SHA-256 of `REPORT.index-manifest.json` |
 | `REPORT.baseline.json` | Written after the baseline is validated and acknowledged; survives a later workload failure |
 | `REPORT.index-manifest.json` | Index binding, Trace digests, coverage, service description, build and replay configuration, for comparing services |
 

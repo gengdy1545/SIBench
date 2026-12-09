@@ -145,13 +145,16 @@ public final class ServiceReplay {
                             + " and order were not compared; single sending thread,"
                             + " concurrent data RPCs with globally ordered sends; not a sustained-rate, recovery or cross-client"
                             + " visibility test");
-            writeIndexManifest(
-                    report,
-                    session.manifest(),
-                    binding,
-                    description,
-                    lastVersion(preflight),
-                    config);
+            // Binds the report to its sidecar, so neither pairs with another replay's file.
+            output.put(
+                    "index_manifest_sha256",
+                    writeIndexManifest(
+                            report,
+                            session.manifest(),
+                            binding,
+                            description,
+                            lastVersion(preflight),
+                            config));
             Files.writeString(
                     report,
                     new GsonBuilder().setPrettyPrinting().create().toJson(output),
@@ -219,9 +222,9 @@ public final class ServiceReplay {
     /**
      * The minimal index manifest, next to the report: what the index holds (trace identity and
      * index definitions), up to which source version, where it lives, how it was checked, and with
-     * which build and configuration.
+     * which build and configuration. Returns the SHA-256 of the file it writes.
      */
-    private static void writeIndexManifest(
+    private static String writeIndexManifest(
             Path report,
             JsonObject trace,
             String binding,
@@ -253,10 +256,12 @@ public final class ServiceReplay {
                         config.secondaryIndexes()));
         manifest.put("build_sha256", buildIdentity());
         manifest.put("replay_configuration", config.describe());
+        Path sidecar = report.resolveSibling(report.getFileName() + ".index-manifest.json");
         Files.writeString(
-                report.resolveSibling(report.getFileName() + ".index-manifest.json"),
+                sidecar,
                 new GsonBuilder().setPrettyPrinting().create().toJson(manifest),
                 StandardOpenOption.CREATE_NEW);
+        return org.sibench.config.Digests.sha256(sidecar);
     }
 
     private static String buildIdentity() throws IOException {

@@ -84,8 +84,8 @@ python3 graph/scripts/replay/plot_replay_performance.py --results path/to/sweep
 Put each saved `report.json` and its `report.json.index-manifest.json` sidecar under
 `<entry>/<deployment>/` in the sweep. [Replay figure
 configuration](config/replay_performance_config.py) defines deployment directories and plotted
-metrics. The plotter checks report status, metric values and comparison identities across
-deployments for each Trace.
+metrics. The plotter checks that each sidecar matches its report's `index_manifest_sha256`, then
+report status, metric values and comparison identities across deployments for each Trace.
 
 The six panels show baseline and workload throughput and read and write RPC P50 and P99.
 Reads combine Get and Scan. Each WriteBatch contributes one write-latency sample. Latency axes

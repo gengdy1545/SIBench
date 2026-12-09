@@ -141,9 +141,15 @@ public class ServiceReplayTest {
             Path completed = input.resolve("replay.json.baseline.json");
             assertEquals(!outcome.equals("failed-write"), Files.exists(completed));
             assertEquals(outcome.equals("passed"), Files.exists(report));
-            assertEquals(
-                    outcome.equals("passed"),
-                    Files.exists(input.resolve("replay.json.index-manifest.json")));
+            Path indexManifest = input.resolve("replay.json.index-manifest.json");
+            assertEquals(outcome.equals("passed"), Files.exists(indexManifest));
+            if (outcome.equals("passed"))
+                assertEquals(
+                        org.sibench.config.Digests.sha256(indexManifest),
+                        com.google.gson.JsonParser.parseString(Files.readString(report))
+                                .getAsJsonObject()
+                                .get("index_manifest_sha256")
+                                .getAsString());
             if (Files.exists(completed)) {
                 var saved =
                         com.google.gson.JsonParser.parseString(Files.readString(completed))
