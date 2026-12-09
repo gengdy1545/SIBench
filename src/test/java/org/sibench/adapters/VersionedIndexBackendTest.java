@@ -424,7 +424,9 @@ public class VersionedIndexBackendTest {
         var error =
                 assertThrows(
                         java.io.IOException.class,
-                        () -> VersionedIndexBackend.open(path, ValueKind.ROW_ID));
+                        () ->
+                                VersionedIndexBackend.reopened(
+                                        LocalRocksStore.open(path), ValueKind.ROW_ID));
         assertTrue(error.getMessage(), error.getMessage().contains("Unsupported index metadata"));
     }
 
@@ -441,7 +443,8 @@ public class VersionedIndexBackendTest {
                         store.get(
                                 new byte[] {0, 'v', 'a', 'l', 'u', 'e', '_', 'k', 'i', 'n', 'd'}));
             }
-            try (var backend = VersionedIndexBackend.open(path, mode.getKey())) {
+            try (var backend =
+                    VersionedIndexBackend.reopened(LocalRocksStore.open(path), mode.getKey())) {
                 assertEquals(mode.getKey(), backend.describe().valueKind());
                 // The generation fixture keeps its WAL; its description says so.
                 assertTrue(backend.describe().wal());
@@ -465,7 +468,8 @@ public class VersionedIndexBackendTest {
             assertEquals("N/A", statistics.get("object_requests"));
             assertTrue(statistics.get("rocksdb.stats").toString().contains("Compaction Stats"));
         }
-        try (var backend = VersionedIndexBackend.open(path, ValueKind.ROW_ID)) {
+        try (var backend =
+                VersionedIndexBackend.reopened(LocalRocksStore.open(path), ValueKind.ROW_ID)) {
             same(
                     "retained old value",
                     List.of(row(7, 0, 70)),
@@ -483,12 +487,9 @@ public class VersionedIndexBackendTest {
         }
         assertThrows(
                 java.io.IOException.class,
-                () -> VersionedIndexBackend.open(path, ValueKind.LOCATOR));
-        assertThrows(
-                java.io.IOException.class,
                 () ->
-                        VersionedIndexBackend.open(
-                                temporary.getRoot().toPath().resolve("missing"), ValueKind.ROW_ID));
+                        VersionedIndexBackend.reopened(
+                                LocalRocksStore.open(path), ValueKind.LOCATOR));
         assertThrows(
                 java.io.IOException.class,
                 () -> VersionedIndexBackend.create(path, ValueKind.ROW_ID));

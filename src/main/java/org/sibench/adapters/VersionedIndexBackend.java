@@ -48,12 +48,6 @@ public final class VersionedIndexBackend implements IndexBackend {
         return created(CloudRocksStore.create(path, objects, wal, options), valueKind);
     }
 
-    /** An index this class created in {@code path}, reopened, e.g. after a restart. */
-    public static VersionedIndexBackend open(Path path, ValueKind valueKind) throws IOException {
-        if (!Files.isDirectory(path)) throw new IOException("No index directory: " + path);
-        return reopened(LocalRocksStore.open(path), valueKind);
-    }
-
     /**
      * A rocksdb-cloud index reopened from its local files, or, when {@code path} does not exist,
      * from the bucket alone (a cold start).
@@ -105,7 +99,8 @@ public final class VersionedIndexBackend implements IndexBackend {
         return new VersionedIndexBackend(store, valueKind);
     }
 
-    private static VersionedIndexBackend reopened(OrderedStore store, ValueKind valueKind)
+    /** An index this class created in {@code store}, checked before it serves requests. */
+    static VersionedIndexBackend reopened(OrderedStore store, ValueKind valueKind)
             throws IOException {
         try {
             byte[] stored = store.get(VALUE_KIND);
