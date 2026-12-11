@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import signal
+import shutil
 import socket
 import subprocess
 import sys
@@ -57,6 +58,48 @@ def unit_status(unit):
     return dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
 
 
+def environment_command(config, argv):
+    # A non-login shell must obtain dependencies from the explicit environment script.
+    # Do not put source in an if/|| condition: that disables errexit inside the script.
+    script = 'set +x; set -e; source "$1"; shift; exec "$@"'
+    return ['/bin/bash', '-c', script, '--', config['environment_script'], *argv]
+
+
+def environment_probe(runtime_path, java):
+    """Check the loaded child environment without exposing credentials or starting a backend."""
+    import yaml
+    aws = yaml.safe_load(Path(runtime_path).read_text())['object_storage']['aws']
+    for setting in ('access_key_env', 'secret_key_env'):
+        name = aws[setting]
+        if not os.environ.get(name):
+            raise ValueError('Required credential variable is unset: ' + name)
+    binary = shutil.which('aws')
+    if binary is None:
+        raise ValueError('AWS CLI is absent from the child PATH')
+    command([binary, '--version'], timeout=10)
+    command([java, '-version'], timeout=10)
+    return {'status': 'environment_preflight_passed', 'aws_binary': binary,
+            'java': java, 'credential_variables_present': True,
+            'scope': 'systemd child environment; no backend starts or storage authorization checks'}
+
+
+def check_environment(config):
+    """Use the same shell and user manager as launch, with an independent short lifetime."""
+    unit = 'sibench-environment-' + uuid.uuid4().hex[:12] + '.service'
+    argv = [sys.executable, str(Path(__file__).resolve()), '--environment-probe',
+            str(Path(config['runtime']).resolve()), config['java']]
+    args = ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect',
+            '--unit=' + unit, '--service-type=exec',
+            '--property=WorkingDirectory=' + config['repository'],
+            '--property=RuntimeMaxSec=45', '--property=TimeoutStopSec=5',
+            '--property=KillMode=control-group', *environment_command(config, argv)]
+    try:
+        return json.loads(command(args, timeout=55))
+    except subprocess.TimeoutExpired:
+        command(['systemctl', '--user', 'stop', unit], timeout=10)
+        raise
+
+
 def launch(config, role, output, argv):
     unit = 'sibench-' + role + '-' + uuid.uuid4().hex[:12] + '.service'
     resources = config['resources'][role]
@@ -70,12 +113,11 @@ def launch(config, role, output, argv):
                   'StandardError': 'append:' + str(output / (role + '.stderr.log'))}
     launcher = [sys.executable, str(Path(__file__).resolve()), '--child',
                 str(output / (role + '.exit.json')), '--', *argv]
-    # Only the environment-script PATH is passed to systemd, never credential values.
-    script = 'set +x; source "$1"; shift; exec "$@"'
+    # Only the environment-script filename is passed to systemd, never credential values.
     slice_args = ['--slice=' + config['service_slice']] if role == 'service' and config.get('service_slice') else []
     command(['systemd-run', '--user', '--quiet', '--unit=' + unit, '--service-type=exec', *slice_args,
              *['--property=' + key + '=' + value for key, value in properties.items()],
-             '/bin/bash', '-c', script, '--', config['environment_script'], *launcher])
+             *environment_command(config, launcher)])
     return unit
 
 
@@ -175,7 +217,7 @@ def validate(config, require_budget):
             raise ValueError('Cloud database needs a fresh path on the intended EFS mount')
         metadata['efs'] = identity
     metadata['files_sha256'] = {}
-    for key in ('runtime', 'service', 'jar', 'native_library'):
+    for key in ('runtime', 'service', 'jar', 'native_library', 'environment_script'):
         path = (root / config[key]).resolve()
         with path.open('rb') as stream:
             metadata['files_sha256'][str(path)] = hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -268,6 +310,7 @@ def cloudwatch(config, start, end):
 
 def run(config):
     metadata = validate(config, True)
+    metadata['environment_check'] = check_environment(config)
     verify_fresh_storage(config)
     report = Path(config['report']).resolve()
     output = report.parent / 'observations'
@@ -473,12 +516,20 @@ def run(config):
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == '--child':
         return child(sys.argv[2], sys.argv[4:])
+    if len(sys.argv) > 1 and sys.argv[1] == '--environment-probe':
+        print(json.dumps(environment_probe(sys.argv[2], sys.argv[3])))
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('configuration', type=Path)
-    parser.add_argument('--check', action='store_true', help='local read-only preflight, no service starts')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--check', action='store_true', help='local read-only preflight, no service starts')
+    mode.add_argument('--check-environment', action='store_true',
+                      help='bounded systemd environment check; no backend starts, allowed with STOP present')
     args = parser.parse_args()
     config = json.loads(args.configuration.read_text())
-    if args.check:
+    if args.check_environment:
+        print(json.dumps(check_environment(config)))
+    elif args.check:
         metadata = validate(config, False)
         print(json.dumps({'status': 'local_preflight_passed', 'backend': metadata['backend'],
                           'budget_filled': config.get('approved_budget_usd') is not None}))

@@ -10,6 +10,12 @@ PyYAML, JDK 17, AWS CLI, and the pinned SIBench/JNI builds. Install `ethtool` to
 counters. EFS helper placement requires noninteractive sudo for cgroup and affinity operations.
 The runner inherits AWS credentials for its own CLI calls; its children source the configured
 environment script. Never put credentials in the JSON, command arguments, or shell tracing.
+Systemd user services do not inherit the invoking terminal's `PATH` or shell startup files.
+Use absolute executable paths in the environment script, and add the AWS CLI directory to its
+exported `PATH` for child tools. The script must return nonzero when credential loading fails.
+Capture and check a credential-export command's status **before** evaluating its output:
+`eval "$(command)"` can hide a failed command behind a successful empty `eval`. The runner sources
+the script with shell error checking enabled; keep credential loading free of shell tracing.
 
 ## Configure and run
 
@@ -71,12 +77,24 @@ cannot be attributed fully to a process group.
 ```bash
 source /experiments/env.sh
 python3 scripts/run-index-experiment.py /experiments/run/experiment.json --check
+python3 scripts/run-index-experiment.py /experiments/run/experiment.json --check-environment
 python3 scripts/run-index-experiment.py /experiments/run/experiment.json
 ```
 
-`--check` performs local read-only validation and does not require a filled budget. Actual
-execution requires a clean commit, a positive budget acknowledgement, fresh local outputs and
-an unused S3 prefix. It creates `observations/` beside the report and refuses reuse. All matrix
+`--check` performs local read-only validation and does not require a filled budget. It does not
+source the environment script or certify the systemd child environment. `--check-environment`
+starts a short-lived systemd user service using the same shell/environment path as the service
+and replay. It checks the configured AWS credential variables, AWS CLI execution and Java
+execution, without printing credential values or starting an index service. It is allowed with
+STOP present and existing outputs, so a failed startup can be diagnosed without reopening the
+matrix. The probe is limited to 45 seconds, with a five-second stop timeout; sourcing the script
+may invoke its configured credential provider. This checks environment readiness, not storage
+permissions, credential expiry during a long run, or native backend initialization.
+
+Actual execution requires a clean commit, a positive budget acknowledgement, fresh local outputs and
+an unused S3 prefix. It automatically checks the systemd environment before S3 preflight or EFS
+helper placement. Environment-script hashes and the passing probe report are recorded with run
+configuration. It creates `observations/` beside the report and refuses reuse. All matrix
 entries must share `lock_file` to enforce serial execution. The runner does not estimate or
 enforce cloud spend: the authorized operator/supervisor owns the matrix budget and can create
 `stop_file` to stop admission. Preserve that stop file and the first failure before considering

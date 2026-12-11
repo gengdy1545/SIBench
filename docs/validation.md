@@ -309,3 +309,10 @@ a bounded local process check of systemd limits and helper restoration on the ex
 This check uses disposable local processes; it does not need to move a live storage helper or run
 a performance workload. Native binding changes require rebuilding both JNI libraries before
 reusing protocol checks.
+
+The same Python suite checks that environment-script failures prevent child launch, missing
+credential variables/tools fail preflight, and a timed-out environment probe is stopped. On the
+execution host, run `python3 scripts/run-index-experiment.py EXPERIMENT.json --check-environment`
+with the actual environment script and configured Python interpreter. This bounded systemd
+check starts no backend, leaves STOP and existing evidence intact, and emits no credential
+values. It covers the child environment that the local read-only `--check` does not exercise.

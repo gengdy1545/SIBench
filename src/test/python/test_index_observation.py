@@ -20,6 +20,88 @@ spec.loader.exec_module(runner)
 
 
 class IndexObservationTest(unittest.TestCase):
+    def test_launch_stops_before_child_when_environment_loading_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for i, source in enumerate(('return 23\n', 'false\nexport AFTER_FAILURE=yes\n',
+                                        '/missing-sibench-credential-tool\nexport AFTER_FAILURE=yes\n')):
+                with self.subTest(source=source):
+                    root = Path(directory) / str(i)
+                    root.mkdir()
+                    environment = root / 'environment with spaces.sh'
+                    marker = root / 'child-started'
+                    config = {'environment_script': str(environment), 'repository': str(root),
+                              'limits': {'shutdown_seconds': 5}, 'resources': {'service': {
+                                  'cpus': '0', 'cpu_quota': '100%', 'memory_max': '128M'}}}
+                    environment.write_text(source)
+                    with patch.object(runner, 'command') as command:
+                        runner.launch(config, 'service', root,
+                                      [sys.executable, '-c',
+                                       'from pathlib import Path; Path(__import__("sys").argv[1]).touch()',
+                                       str(marker)])
+                    args = command.call_args.args[0]
+                    result = subprocess.run(args[args.index('/bin/bash'):],
+                                            env={'PATH': '/usr/bin:/bin', 'HOME': directory},
+                                            capture_output=True, timeout=10)
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertFalse(marker.exists(), 'Environment failure started the child')
+                    self.assertFalse((root / 'service.exit.json').exists())
+
+    def test_environment_command_preserves_arguments_and_loaded_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            environment = Path(directory) / "environment ' with spaces.sh"
+            environment.write_text('export SIBENCH_FIXTURE_VALUE=loaded\n')
+            argument = 'literal $(exit 17) $HOME ; value'
+            args = runner.environment_command({'environment_script': str(environment)},
+                      [sys.executable, '-c',
+                       'import os,sys,json; print(json.dumps([os.environ["SIBENCH_FIXTURE_VALUE"],sys.argv[1]]))',
+                       argument])
+            result = subprocess.run(args, env={'PATH': '/usr/bin:/bin'},
+                                    capture_output=True, text=True, check=True, timeout=10)
+            self.assertEqual(['loaded', argument], json.loads(result.stdout))
+
+    def test_environment_probe_rejects_missing_credentials_or_tools_without_exposing_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory) / 'runtime.yaml'
+            runtime.write_text(json.dumps({'object_storage': {'aws': {
+                'access_key_env': 'FIXTURE_KEY', 'secret_key_env': 'FIXTURE_SECRET'}}}))
+            with patch.dict(os.environ, {}, clear=True), patch.object(runner, 'command') as command:
+                with self.assertRaisesRegex(ValueError, 'FIXTURE_KEY'):
+                    runner.environment_probe(runtime, '/java')
+                command.assert_not_called()
+            with patch.dict(os.environ, {'FIXTURE_KEY': 'private-key', 'FIXTURE_SECRET': 'private-secret'},
+                            clear=True), patch.object(runner.shutil, 'which', return_value=None):
+                with self.assertRaisesRegex(ValueError, 'AWS CLI'):
+                    runner.environment_probe(runtime, '/java')
+            with patch.dict(os.environ, {'FIXTURE_KEY': 'private-key', 'FIXTURE_SECRET': 'private-secret'},
+                            clear=True), patch.object(runner.shutil, 'which', return_value='/tools/aws'), \
+                 patch.object(runner, 'command', return_value='version') as command:
+                report = runner.environment_probe(runtime, '/java')
+                self.assertEqual('environment_preflight_passed', report['status'])
+                self.assertNotIn('private-', json.dumps(report) + str(command.call_args_list))
+                self.assertEqual([['/tools/aws', '--version'], ['/java', '-version']],
+                                 [c.args[0] for c in command.call_args_list])
+
+    def test_failed_environment_check_prevents_cloud_calls_and_helper_changes(self):
+        with patch.object(runner, 'validate', return_value={}), \
+             patch.object(runner, 'check_environment', side_effect=RuntimeError('environment failure')), \
+             patch.object(runner, 'verify_fresh_storage') as storage, \
+             patch.object(runner, 'ServiceBudget') as budget:
+            with self.assertRaisesRegex(RuntimeError, 'environment failure'):
+                runner.run({})
+            storage.assert_not_called()
+            budget.assert_not_called()
+
+    def test_environment_check_timeout_stops_its_unit(self):
+        config = {'runtime': '/runtime.yaml', 'java': '/java',
+                  'repository': '/repository', 'environment_script': '/environment.sh'}
+        with patch.object(runner, 'command', side_effect=[subprocess.TimeoutExpired('probe', 55), '']) as command:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                runner.check_environment(config)
+        start, stop = [c.args[0] for c in command.call_args_list]
+        unit = next(a.split('=', 1)[1] for a in start if a.startswith('--unit='))
+        self.assertIn('--property=RuntimeMaxSec=45', start)
+        self.assertEqual(['systemctl', '--user', 'stop', unit], stop)
+
     def test_unset_boolean_and_nonfinite_budgets_fail_before_setup(self):
         for budget in (None, True, False, -1, 0, float('inf'), float('nan')):
             with self.subTest(budget=budget), self.assertRaisesRegex(ValueError, 'approved_budget_usd'):
@@ -152,6 +234,7 @@ class IndexObservationTest(unittest.TestCase):
                 return ''
             status = {'ControlGroup': '', 'SubState': 'exited'}
             with patch.object(runner, 'validate', return_value=metadata), \
+                 patch.object(runner, 'check_environment', return_value={'status': 'environment_preflight_passed'}), \
                  patch.object(runner, 'verify_fresh_storage'), \
                  patch.object(runner, 'ServiceBudget', Budget), \
                  patch.object(runner, 'launch', side_effect=launch), \
