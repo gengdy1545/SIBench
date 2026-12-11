@@ -4,6 +4,7 @@ import static org.junit.Assert.*;
 import static org.sibench.config.ConfigValues.object;
 import static org.sibench.config.ConfigValues.parse;
 
+import java.util.List;
 import java.util.Map;
 import org.junit.Test;
 
@@ -122,6 +123,27 @@ public class ReplayConfigTest {
         assertThrows(
                 ArithmeticException.class,
                 () -> new ReplayConfig(true, 1, Long.MAX_VALUE, 0, 100, 1, 4096, 60, 1, 1 << 20));
+    }
+
+    @Test
+    public void runtimeLimitIsExplicitSeparateFromSupplyAndRejectsExcludedWarmup()
+            throws Exception {
+        assertNull(ReplayConfig.from(parse(TEMPLATE)).workloadLimit());
+        String timed =
+                TEMPLATE
+                        + "  workload_limit: {duration_seconds: 1800, drain_timeout_seconds: 600}\n";
+        var config = ReplayConfig.from(parse(timed));
+        assertEquals(1800, config.workloadLimit().durationSeconds());
+        assertEquals(600, config.workloadLimit().drainTimeoutSeconds());
+        assertEquals(0, config.requiredOperations());
+        for (String invalid :
+                List.of(
+                        timed.replace("duration_seconds: 1800", "duration_seconds: 0"),
+                        timed.replace("drain_timeout_seconds: 600", "drain_timeout_seconds: 86401"),
+                        timed.replace(", drain_timeout_seconds: 600", ""),
+                        timed
+                                + "  trace_budget: {duration_seconds: 2, planned_operations_per_second: 3, warmup_operations: 1, reserve_percent: 0}\n"))
+            assertThrows(IllegalArgumentException.class, () -> ReplayConfig.from(parse(invalid)));
     }
 
     @Test

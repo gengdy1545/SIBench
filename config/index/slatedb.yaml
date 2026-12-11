@@ -16,14 +16,14 @@ service:
   wal: true
 engine:
   compression: lz4
-  # Native default: scans do not admit blocks to the cache.
-  cache_scan_blocks: false
+  # Versioned Gets use bounded cursors; admit their SST data blocks to the cache.
+  cache_scan_blocks: true
   # Independent data and metadata cache budgets; both are included in process RSS.
   block_cache_bytes: 1073741824
   metadata_cache_bytes: 134217728
   block_size_bytes: 4096
-  # WAL upload cadence; durable acknowledgement still waits for object storage.
-  flush_interval_millis: 100
+  # WAL upload cadence, independent of compaction polling; ACK waits for durable object storage.
+  flush_interval_millis: 10
   l0_sst_size_bytes: 67108864
   max_unflushed_bytes: 1073741824
   # Limits both coordinator jobs and claims by the embedded compaction worker.

@@ -66,10 +66,15 @@ public final class ServiceReplay {
                 long rpcRequestsBefore = requests.rpcRequests();
                 long resultBytesBefore = requests.resultBytes();
                 var kindsBefore = requests.rpcKinds();
-                try (var projection = ReplayProjection.withClients(config, runtime, factory)) {
-                    ReplayInput.read(runtime ? input.workload() : input.baseline(), projection);
+                var window =
+                        runtime && config.workloadLimit() != null
+                                ? new ReplayWindow(config.workloadLimit(), System::nanoTime)
+                                : null;
+                try (var projection =
+                        new ReplayProjection(config, runtime, factory, false, window)) {
+                    projection.read(runtime ? input.workload() : input.baseline());
                     projection.finish();
-                    if (runtime) projection.requireClientCoverage();
+                    if (runtime && window == null) projection.requireClientCoverage();
                     double seconds = (System.nanoTime() - start) / 1e9;
                     description = remote.description();
                     var phaseReport = new LinkedHashMap<String, Object>();
@@ -90,7 +95,16 @@ public final class ServiceReplay {
                             "operations_per_second", projection.effectiveRequests() / seconds);
                     phaseReport.put("request_bytes", requests.requestBytes() - requestBytesBefore);
                     phaseReport.put("result_bytes", requests.resultBytes() - resultBytesBefore);
-                    phaseReport.put("dispatch", projection.describe());
+                    var dispatchReport = projection.describe();
+                    phaseReport.put("dispatch", dispatchReport);
+                    if (window != null) {
+                        var measured = (Map<?, ?>) dispatchReport.get("workload_window");
+                        phaseReport.put(
+                                "operations_per_second", measured.get("operations_per_second"));
+                        phaseReport.put(
+                                "throughput_scope",
+                                "successful_completions_inside_workload_window");
+                    }
                     phaseReport.put("transport", remote.transport());
                     // Cumulative over the session at the end of this phase.
                     result.put(phase, phaseReport);
@@ -153,7 +167,7 @@ public final class ServiceReplay {
                             session.manifest(),
                             binding,
                             description,
-                            lastVersion(preflight),
+                            ((Number) dispatch.get("last_resolved_version")).longValue(),
                             config));
             Files.writeString(
                     report,

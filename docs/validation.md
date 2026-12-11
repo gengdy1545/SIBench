@@ -20,8 +20,9 @@ fixes it. Use JDK 17 and local socket access. While editing, run the affected cl
 properties listed in [Build](build.md). After deleting or renaming tests, use a fresh output
 directory or `mvn clean test`, or Maven may run stale compiled tests.
 
-Plots have no test suite: run the affected scripts on bounded input and inspect the figures
-([Plotting](../graph/README.md#validate-a-plot-change)).
+Plot report-comparison checks run with the Python suite. Also run affected plot scripts on bounded
+input and inspect the figures ([Plotting](../graph/README.md#validate-a-plot-change)). Install
+`graph/requirements.txt` in the Python environment used for these checks.
 
 ## How tests are organized
 

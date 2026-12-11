@@ -125,6 +125,29 @@ public class TracePrefetchTest {
         assertFalse(reader.get().isAlive());
     }
 
+    @Test(timeout = 5000)
+    public void admissionStopCancelsAReaderEvenWhenNoRecordIsReady() throws Exception {
+        var exited = new AtomicBoolean();
+        var started = new AtomicBoolean();
+        long count =
+                TracePrefetch.read(
+                        consumer -> {
+                            started.set(true);
+                            try {
+                                new CountDownLatch(1).await();
+                            } catch (InterruptedException error) {
+                                Thread.currentThread().interrupt();
+                            } finally {
+                                exited.set(true);
+                            }
+                            return 0;
+                        },
+                        operation -> fail("No record is ready"),
+                        () -> !started.get());
+        assertEquals(-1, count);
+        assertTrue(exited.get());
+    }
+
     @Test(timeout = 10000)
     public void interruptedConsumerCancelsAndJoinsItsReaderBeforeReturning() throws Exception {
         var started = new CountDownLatch(1);

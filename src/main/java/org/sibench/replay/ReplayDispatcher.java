@@ -147,6 +147,16 @@ public final class ReplayDispatcher implements AutoCloseable {
     private final ReplayConfig config;
     private final ReplayTarget.Factory factory;
     private final long warmup;
+    private final ReplayWindow window;
+    private long windowSentOperations,
+            windowSentRpcs,
+            windowCompletedOperations,
+            windowCompletedRpcs,
+            windowCompletedTransactions,
+            windowLastCompletedVersion;
+    private final Map<String, Long> windowSentKinds = new TreeMap<>(),
+            windowCompletedKinds = new TreeMap<>();
+    private final Latency tailWriteLatency = new Latency(), tailSearchLatency = new Latency();
     private final Map<Integer, ReplayTarget> clients = new LinkedHashMap<>();
     private final Map<Integer, long[]> counts = new TreeMap<>();
     private final BitSet workUnits = new BitSet();
@@ -197,9 +207,34 @@ public final class ReplayDispatcher implements AutoCloseable {
     private Thread owner;
 
     public ReplayDispatcher(ReplayConfig config, ReplayTarget.Factory factory, long warmup) {
+        this(config, factory, warmup, null);
+    }
+
+    ReplayDispatcher(
+            ReplayConfig config, ReplayTarget.Factory factory, long warmup, ReplayWindow window) {
         this.config = config;
         this.factory = Objects.requireNonNull(factory);
         this.warmup = warmup;
+        this.window = window;
+    }
+
+    private long now() {
+        return window == null ? System.nanoTime() : window.now();
+    }
+
+    void inputFinished(boolean exhausted) {
+        synchronized (inFlight) {
+            window.inputFinished(exhausted);
+        }
+    }
+
+    boolean continueInput(boolean boundary) throws IOException {
+        synchronized (inFlight) {
+            checkFailure();
+            if (window == null || !boundary || window.contains(now())) return true;
+            window.inputFinished(false);
+            return false;
+        }
     }
 
     private synchronized void checkSender() throws IOException {
@@ -219,9 +254,10 @@ public final class ReplayDispatcher implements AutoCloseable {
 
     private void checkFailure() throws IOException {
         if (failure != null) throw failure;
+        if (window != null) window.check();
         if (!inFlight.isEmpty()) {
             var first = inFlight.entrySet().iterator().next();
-            if (first.getValue().deadline <= System.nanoTime()) {
+            if (first.getValue().deadline <= now()) {
                 recordFailure(first.getValue(), true);
                 throw fail(
                         new IOException(
@@ -252,6 +288,7 @@ public final class ReplayDispatcher implements AutoCloseable {
             throw new IOException("Invalid replay transaction boundary");
         flushWrites();
         transaction = new Transaction(version, lastTransactionVersion);
+        if (window != null) transaction.started = now();
     }
 
     /** Sends the transaction's final partial batch without waiting for unrelated ACKs. */
@@ -281,8 +318,13 @@ public final class ReplayDispatcher implements AutoCloseable {
         if (tx.pendingOperations == 0 && !tx.complete) {
             tx.complete = true;
             completedTransactions++;
-            if (tx.started != 0 && !tx.warmup)
-                transactionLatency.add(System.nanoTime() - tx.started);
+            long completedAt = now();
+            if (window != null && window.contains(completedAt)) {
+                windowCompletedTransactions++;
+                windowLastCompletedVersion = Math.max(windowLastCompletedVersion, tx.version);
+            }
+            if (tx.started != 0 && !tx.warmup && (window == null || window.contains(tx.started)))
+                transactionLatency.add(completedAt - tx.started);
         }
         writeCompletionVersion =
                 unfinishedWrites.isEmpty()
@@ -304,7 +346,7 @@ public final class ReplayDispatcher implements AutoCloseable {
     }
 
     private void accept(Operation operation, TraceOperation stored) throws IOException {
-        long arrived = System.nanoTime();
+        long arrived = now();
         checkSender();
         requireWorkUnit(operation);
         var entry =
@@ -386,12 +428,12 @@ public final class ReplayDispatcher implements AutoCloseable {
         synchronized (inFlight) {
             checkFailure();
             if (!blocked.getAsBoolean()) return;
-            long start = System.nanoTime();
+            long start = now();
             while (blocked.getAsBoolean()) {
                 checkFailure();
                 waitForResponse();
             }
-            dependencyWaitNanos += System.nanoTime() - start;
+            dependencyWaitNanos += now() - start;
             checkFailure();
         }
     }
@@ -403,13 +445,12 @@ public final class ReplayDispatcher implements AutoCloseable {
     private void dispatch(List<Entry> entries, int clientId, int admissionSize, boolean unitHead)
             throws IOException {
         synchronized (inFlight) {
-            long wait =
-                    inFlightMembers > config.maxInFlight() - admissionSize ? System.nanoTime() : 0;
+            long wait = inFlightMembers > config.maxInFlight() - admissionSize ? now() : 0;
             while (inFlightMembers > config.maxInFlight() - admissionSize) {
                 checkFailure();
                 waitForResponse();
             }
-            if (wait != 0) backpressureNanos += System.nanoTime() - wait;
+            if (wait != 0) backpressureNanos += now() - wait;
             checkFailure();
         }
         try {
@@ -419,9 +460,10 @@ public final class ReplayDispatcher implements AutoCloseable {
                 clients.put(clientId, client);
             }
             long sequence = sent + 1;
-            long started = System.nanoTime();
+            long started = now();
             long deadline = started + TimeUnit.SECONDS.toNanos(config.requestTimeoutSeconds());
-            boolean measured = entries.get(0).measured();
+            boolean measured =
+                    entries.get(0).measured() && (window == null || window.contains(started));
             if (operationsSent == 0) firstSend = started;
             synchronized (inFlight) {
                 if (measured && !measurementStarted) {
@@ -445,6 +487,15 @@ public final class ReplayDispatcher implements AutoCloseable {
             var response = handle.response().toCompletableFuture();
             var pending = new Pending(deadline, started, response, clientId, entries, transaction);
             synchronized (inFlight) {
+                if (window != null && window.contains(started)) {
+                    windowSentOperations += entries.size();
+                    windowSentRpcs++;
+                    for (var entry : entries)
+                        windowSentKinds.merge(
+                                IndexOperationTrace.kindName(entry.operation().kind()),
+                                1L,
+                                Long::sum);
+                }
                 inFlight.put(sequence, pending);
                 inFlightMembers += entries.size();
                 peakInFlight = Math.max(peakInFlight, inFlightMembers);
@@ -469,7 +520,7 @@ public final class ReplayDispatcher implements AutoCloseable {
                                 .handle(
                                         (unused, error) -> {
                                             synchronized (inFlight) {
-                                                pending.businessCompleted = System.nanoTime();
+                                                pending.businessCompleted = now();
                                             }
                                             return null;
                                         });
@@ -497,7 +548,7 @@ public final class ReplayDispatcher implements AutoCloseable {
                                                         + clientId,
                                                 error));
                             } else if (!closed) {
-                                if (deadline <= System.nanoTime()) {
+                                if (deadline <= now()) {
                                     recordFailure(pending, true);
                                     fail(
                                             new IOException(
@@ -506,18 +557,25 @@ public final class ReplayDispatcher implements AutoCloseable {
                                                             + ", client "
                                                             + clientId));
                                 } else {
-                                    long now = System.nanoTime();
+                                    long now = now();
                                     if (pending.businessCompleted < 0)
                                         pending.businessCompleted = now;
                                     completed++;
                                     completedOperations += pending.members();
+                                    if (window != null && window.contains(now)) {
+                                        windowCompletedOperations += pending.members();
+                                        windowCompletedRpcs++;
+                                        for (var entry : entries)
+                                            windowCompletedKinds.merge(
+                                                    IndexOperationTrace.kindName(
+                                                            entry.operation().kind()),
+                                                    1L,
+                                                    Long::sum);
+                                    }
                                     lastCompletion = now;
                                     // Writes are cut at warmup; every read RPC has exactly one
                                     // entry.
-                                    long measuredMembers =
-                                            pending.entries.get(0).measured()
-                                                    ? pending.members()
-                                                    : 0;
+                                    long measuredMembers = measured ? pending.members() : 0;
                                     measuredCompleted += measuredMembers;
                                     if (measuredMembers != 0) {
                                         measuredLastCompletion = now;
@@ -528,6 +586,9 @@ public final class ReplayDispatcher implements AutoCloseable {
                                                     pending.businessCompleted
                                                             - entries.get(0).arrived());
                                     }
+                                    if (window != null && !measured)
+                                        (pending.write ? tailWriteLatency : tailSearchLatency)
+                                                .add(pending.businessCompleted - started);
                                     if (pending.transaction != null) {
                                         pending.transaction.pendingOperations -= pending.members();
                                         if (pending.write)
@@ -539,13 +600,14 @@ public final class ReplayDispatcher implements AutoCloseable {
                             inFlight.notifyAll();
                         }
                     });
-            long remaining = deadline - System.nanoTime();
+            long remaining = deadline - now();
+            if (window != null) remaining = Math.min(remaining, window.remaining());
             if (remaining <= 0) throw new TimeoutException("Local send timeout");
             localSend.get(remaining, TimeUnit.NANOSECONDS);
             localSend = null;
             sent++;
             operationsSent += entries.size();
-            lastSend = System.nanoTime();
+            lastSend = now();
             if (measured) measuredLastSend = lastSend;
             long[] clientCounts = counts.computeIfAbsent(clientId, key -> new long[4]);
             if (unitHead) clientCounts[3]++;
@@ -581,7 +643,8 @@ public final class ReplayDispatcher implements AutoCloseable {
     private void waitForResponse() throws IOException {
         if (inFlight.isEmpty())
             throw new IOException("Unresolved replay dependency without a pending response");
-        long nanos = inFlight.values().iterator().next().deadline - System.nanoTime();
+        long nanos = inFlight.values().iterator().next().deadline - now();
+        if (window != null) nanos = Math.min(nanos, window.remaining());
         if (nanos <= 0) {
             checkFailure();
             return;
@@ -598,7 +661,7 @@ public final class ReplayDispatcher implements AutoCloseable {
         checkSender();
         if (groupRemaining != 0 || transaction != null)
             throw new IOException("Incomplete replay group or transaction");
-        long start = System.nanoTime();
+        long start = now();
         flushWrites();
         synchronized (inFlight) {
             while (!inFlight.isEmpty()) {
@@ -607,7 +670,8 @@ public final class ReplayDispatcher implements AutoCloseable {
             }
             checkFailure();
         }
-        drainNanos += System.nanoTime() - start;
+        drainNanos += now() - start;
+        if (window != null) window.finished();
     }
 
     public void requireClientCoverage() throws IOException {
@@ -660,6 +724,7 @@ public final class ReplayDispatcher implements AutoCloseable {
             report.put("peak_completion_groups", peakCompletionGroups);
             report.put("peak_in_flight", peakInFlight);
             report.put("measurement", measurement());
+            if (window != null) report.put("workload_window", windowReport());
             report.put("search_latency", searchLatency.describe());
             report.put("search_latency_including_replay_waits", searchArrivalLatency.describe());
             report.put("write_latency", writeLatency.describe());
@@ -726,11 +791,45 @@ public final class ReplayDispatcher implements AutoCloseable {
         if (error != null) throw error;
     }
 
+    private Map<String, Object> windowReport() {
+        var report = window.describe();
+        report.put("sent_operations", windowSentOperations);
+        report.put("sent_rpcs", windowSentRpcs);
+        report.put("completed_operations", windowCompletedOperations);
+        report.put("completed_rpcs", windowCompletedRpcs);
+        report.put("completed_transactions", windowCompletedTransactions);
+        report.put("sent_after_window_operations", operationsSent - windowSentOperations);
+        report.put("sent_after_window_rpcs", sent - windowSentRpcs);
+        report.put(
+                "completed_after_window_operations",
+                completedOperations - windowCompletedOperations);
+        report.put("completed_after_window_rpcs", completed - windowCompletedRpcs);
+        report.put(
+                "completed_after_window_transactions",
+                completedTransactions - windowCompletedTransactions);
+        report.put("highest_completed_version_in_window", windowLastCompletedVersion);
+        report.put("sent_by_kind", new TreeMap<>(windowSentKinds));
+        report.put("completed_by_kind", new TreeMap<>(windowCompletedKinds));
+        report.put(
+                "operations_per_second",
+                window.seconds() > 0 ? windowCompletedOperations / window.seconds() : 0.0);
+        report.put(
+                "rpcs_per_second",
+                window.seconds() > 0 ? windowCompletedRpcs / window.seconds() : 0.0);
+        report.put(
+                "transactions_per_second",
+                window.seconds() > 0 ? windowCompletedTransactions / window.seconds() : 0.0);
+        report.put("tail_write_latency", tailWriteLatency.describe());
+        report.put("tail_search_latency", tailSearchLatency.describe());
+        return report;
+    }
+
     private Map<String, Object> measurement() {
         var report = new LinkedHashMap<String, Object>();
         report.put("unit", "basic_index_operation");
         report.put("warmup_operations", Math.min(warmup, operationsSent));
-        long calls = Math.max(0, operationsSent - warmup);
+        long calls = window == null ? Math.max(0, operationsSent - warmup) : windowSentOperations;
+        if (window != null) report.put("population", "RPCs started inside workload window");
         report.put("measured_operations", calls);
         report.put("completed_operations", measuredCompleted);
         report.put("target_arrival_rate", "N/A");

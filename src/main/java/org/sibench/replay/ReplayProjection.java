@@ -39,7 +39,9 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
 
     private Thread owner;
     private boolean failed;
+    private final ReplayWindow window;
     private long skippedWrites;
+    private long lastCompletedTransactionId;
     private long privateReads, privateWriteEntries;
 
     public ReplayProjection(
@@ -68,12 +70,22 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
             boolean sourceTransactions,
             ReplayTarget.Factory target,
             boolean snapshotOnly) {
+        this(config, sourceTransactions, target, snapshotOnly, null);
+    }
+
+    ReplayProjection(
+            ReplayConfig config,
+            boolean sourceTransactions,
+            ReplayTarget.Factory target,
+            boolean snapshotOnly,
+            ReplayWindow window) {
+        this.window = window;
         this.snapshotOnly = snapshotOnly;
         this.secondaryIndexes = config.secondaryIndexes();
         this.sourceTransactions = sourceTransactions;
         this.dispatcher =
                 new ReplayDispatcher(
-                        config, target, sourceTransactions ? config.warmupOperations() : 0);
+                        config, target, sourceTransactions ? config.warmupOperations() : 0, window);
     }
 
     public boolean includes(Operation operation) {
@@ -269,12 +281,29 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
         }
     }
 
+    /** Read a complete input, or a timed prefix ending between whole source transactions. */
+    public void read(IndexOperationTrace.Source source) throws IOException {
+        if (window == null) {
+            ReplayInput.read(source, this);
+            return;
+        }
+        long count =
+                TracePrefetch.read(
+                        source,
+                        this,
+                        () ->
+                                dispatcher.continueInput(
+                                        activeTransaction == 0 && searchGroup.isEmpty()));
+        if (count >= 0) dispatcher.inputFinished(true);
+    }
+
     public void finish() throws IOException {
         checkThread();
         if (!searchGroup.isEmpty()) throw new IOException("Truncated search group");
         if (activeTransaction != 0)
             throw new IOException("Truncated source transaction without commit");
         dispatcher.drain();
+        lastCompletedTransactionId = lastTransactionId;
     }
 
     public void requireClientCoverage() throws IOException {
@@ -302,6 +331,8 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
         report.put("private_context_reads", privateReads);
         report.put("private_context_entries", privateWriteEntries);
         report.put("last_resolved_version", lastVersion);
+        report.put("last_admitted_transaction_id", lastTransactionId);
+        report.put("last_completed_transaction_id", lastCompletedTransactionId);
         report.put("change_delivery", sourceTransactions ? "committed_transactions" : "baseline");
         report.put("peak_pending_operations", peakPending);
         report.put("peak_search_group_members", peakSearchGroup);

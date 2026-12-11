@@ -15,6 +15,10 @@ replay:
   write_batch_operations: 256
   write_batch_bytes: 1048576
   request_timeout_seconds: 600
+  # Optional workload-only cutoff, after all baseline ACKs; omit to replay the whole input.
+  # workload_limit:
+  #   duration_seconds: 1800
+  #   drain_timeout_seconds: 600
 # SIBench's object-storage connections: artifact transfer, RocksDB-Cloud, SlateDB and Pixels storage
 # (Relive uses its client YAML). s3:// selects aws, cos:// selects cos; see docs/generate.md.
 object_storage:

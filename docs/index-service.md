@@ -101,6 +101,32 @@ Independently, a Trace must have enough sending units to reach every configured 
 neither paces nor time-limits replay: the input is consumed once, warmup covers the first operations
 in input order, and there is no resume.
 
+### Workload duration
+
+Replay consumes the full baseline and workload unless `replay.workload_limit` is present:
+
+```yaml
+replay:
+  # Retain the required dispatch settings.
+  workload_limit:
+    duration_seconds: 1800
+    drain_timeout_seconds: 600
+```
+
+Both values must be between 1 and 86,400 seconds. The monotonic workload clock starts after all
+baseline ACKs and its sidecar, before reading the first workload transaction. At the deadline,
+stop admitting transactions; finish the current transaction and whole read groups, then drain
+outstanding ACKs. Prefetched records are not admitted work. The drain deadline covers this entire
+tail, starting at the cutoff; individual RPC deadlines still apply. Early EOF stops the window
+at input exhaustion and starts the same drain allowance. It is reported as `input_exhausted`,
+without looping or idle padding. A failed tail fails replay. Baseline and service lifecycle
+limits remain the supervisor's responsibility.
+
+Timed mode rejects nonzero warmup exclusion. `trace_budget` remains an independent full-input
+supply check; `check-replay` still validates every input record and full client coverage. A timed
+prefix need not reach every configured client: report its actual client usage. Snapshot verification
+of an already built index still requires complete trace coverage and does not apply this cutoff.
+
 ### Sending rules
 
 All backends get the same schedule:
@@ -143,13 +169,16 @@ included; a WriteBatch is one sample. Waiting for dependencies, admission and ba
 in elapsed time but not in RPC latency. A Scan ends at normal stream completion; partial results
 followed by a failure are a failure. Warmup and failed requests have no latency samples. Transaction
 latency runs from a transaction's first call until every response is checked, including replay
-waits; empty transactions and those touching warmup have none. Means and maxima keep nanoseconds;
+waits; empty transactions and those touching warmup have none. In timed mode it starts at
+transaction admission, includes empty transactions, and retains full completion latency for
+transactions admitted inside the window. Means and maxima keep nanoseconds;
 p50, p95 and p99 are nearest-rank upper bounds, exact below 2048 ns and within 1/1024 relative error
 above.
 
 ### Results
 
-Replay checks integrity, complete consumption, binding and value encoding, completion and each
+Replay checks integrity, full consumption or a timed transaction-complete prefix, binding and
+value encoding, completion and each
 read's expected result count. **Matching counts do not prove values or order**; run [independent
 acceptance](validation.md#service-values) for that.
 
@@ -161,6 +190,18 @@ acceptance](validation.md#service-values) for that.
 
 Use fresh report paths; a report never authorizes resuming a replay. A baseline report proves
 neither stored values nor workload completion.
+
+
+For timed workloads, `result.workload.dispatch.workload_window` records the stop reason, UTC
+start, monotonic window/total/tail seconds, actual admission-stop time, sent/completed primitive
+operations and RPCs inside and after the cutoff, completed transactions and per-kind counts.
+`result.workload.operations_per_second` divides successful in-window completions by window seconds;
+`operations` and `seconds` still describe the complete drained prefix. `source_operations`,
+`committed_transactions`, private-context counts and last admitted/completed transaction IDs describe
+that prefix. The sidecar's `last_source_version` is its actual completed version, not the full
+input's terminal version. Ordinary RPC latency fields retain full latency for window-started calls,
+even when they complete during the tail; `tail_write_latency` and `tail_search_latency` separately
+measure calls first started after the cutoff. Early EOF is not a complete-duration experiment.
 
 | Report field | Meaning |
 | --- | --- |
@@ -269,7 +310,8 @@ override `max_background_jobs`. SlateDB's compaction setting limits both coordin
 `runtime_worker_threads` sets the Tokio workers that run its WAL, flush, compaction and scan reads
 (`-1` uses every visible core); `object_store_max_retries` retries whole storage operations,
 separate from native HTTP retries and unrelated to business RPCs. Version lookups use bounded
-cursors, so point-lookup Bloom filter gains cannot be assumed.
+cursors, so point-lookup Bloom filter gains cannot be assumed. The SlateDB template enables
+`cache_scan_blocks` so these cursors can admit SST data blocks to the cache.
 
 ### Relive
 
@@ -290,6 +332,9 @@ validation](validation.md#relive).
 
 ## Compare services fairly
 
+For a staged RocksDB-Cloud/EFS and SlateDB/S3 comparison on the published HyBench and Sysbench
+inputs, use the [primary-index performance evaluation protocol](index-evaluation.md).
+
 Use one Trace, value encoding, index selection, replay configuration and outer CPU and memory budget
 for every service. The templates use one AWS region: RocksDB-Cloud on EFS and S3, SlateDB on S3,
 Relive on EFS, S3 and DynamoDB. RocksDB-Cloud on local disk is a different deployment, and equal
@@ -303,8 +348,10 @@ worker or cache settings alone do not make resources equal.
   throttling in sustained measurements; label foreground-only runs.
 - Align cache conditions and repeat independent runs. Measure ACK latency, remote durability and
   cross-instance visibility separately, even when every service reports `ACK_WAL`.
-- Run the [value and order oracle](validation.md#service-values) on every actual configuration, and
-  include PostgreSQL or YCSB Traces: Pixels Traces contain no Scans.
+- Run the [value and order oracle](validation.md#service-values) on every actual configuration.
+  Scan-performance claims need Traces containing Scans, such as PostgreSQL or YCSB captures.
+  PK-to-RowID Put/Get comparisons can use the Pixels primary-index projection without additional
+  workloads.
 
 [Replay plots](../graph/README.md) reject reports with mismatched Trace identities, value encodings,
 version coverage, replay settings or ACK and WAL policies. Resource parity and recovery still need

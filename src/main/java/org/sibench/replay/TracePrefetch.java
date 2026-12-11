@@ -58,23 +58,42 @@ final class TracePrefetch implements IndexOperationTrace.Consumer, AutoCloseable
 
     static long read(IndexOperationTrace.Source source, IndexOperationTrace.Consumer consumer)
             throws IOException {
+        return read(source, consumer, () -> true);
+    }
+
+    @FunctionalInterface
+    interface Admission {
+        boolean continueReading() throws IOException;
+    }
+
+    /** Returns -1 for an intentional prefix stop, otherwise the source's complete count. */
+    static long read(
+            IndexOperationTrace.Source source,
+            IndexOperationTrace.Consumer consumer,
+            Admission admission)
+            throws IOException {
         try (var input = new TracePrefetch(source)) {
             while (true) {
+                if (!admission.continueReading()) return -1;
                 Batch next;
                 try {
-                    next = input.ready.take();
+                    next = input.ready.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS);
                 } catch (InterruptedException error) {
                     Thread.currentThread().interrupt();
                     throw new IOException(
                             "Replay interrupted while waiting for Trace input", error);
                 }
+                if (next == null) continue;
                 if (next.events() == null) {
                     if (next.failure() instanceof IOException io) throw io;
                     if (next.failure() instanceof RuntimeException runtime) throw runtime;
                     if (next.failure() instanceof Error error) throw error;
                     return next.count();
                 }
-                for (var event : next.events()) event.deliver(consumer);
+                for (var event : next.events()) {
+                    if (!admission.continueReading()) return -1;
+                    event.deliver(consumer);
+                }
             }
         }
     }

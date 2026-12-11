@@ -43,6 +43,27 @@ def load_results(results, traces, backends, metrics):
             identity = {key: manifest[key] for key in fields}
             if any(identity[key] is None for key in fields):
                 raise ValueError(f"Incomplete comparison identity: {manifest_path}")
+            limit = identity["replay_configuration"].get("workload_limit")
+            window = report["result"]["workload"]["dispatch"].get("workload_window")
+            if limit is not None:
+                if (not window or window.get("stop_reason") != "duration_limit"
+                        or window.get("window_seconds") != limit["duration_seconds"]
+                        or window.get("duration_seconds") != limit["duration_seconds"]
+                        or window.get("drain_timeout_seconds") != limit["drain_timeout_seconds"]):
+                    raise ValueError(f"Incomplete or inconsistent timed workload: {path}")
+                workload = report["result"]["workload"]
+                dispatch = workload["dispatch"]
+                if (identity["last_source_version"] != dispatch["last_resolved_version"]
+                        or window["completed_operations"] + window["completed_after_window_operations"]
+                        != dispatch["completed_operations"]
+                        or dispatch["completed_operations"] != workload["operations"]
+                        or workload["operations_per_second"]
+                        != window["completed_operations"] / window["window_seconds"]):
+                    raise ValueError(f"Inconsistent timed coverage or throughput: {path}")
+                # A faster backend consumes a later prefix of the same immutable input.
+                del identity["last_source_version"]
+            elif window is not None:
+                raise ValueError(f"Timed metrics without a runtime limit: {path}")
             if comparable is not None and identity != comparable:
                 raise ValueError(f"Incomparable Trace, replay configuration or ACK policy: {manifest_path}")
             comparable = identity

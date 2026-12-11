@@ -86,6 +86,10 @@ Put each saved `report.json` and its `report.json.index-manifest.json` sidecar u
 configuration](config/replay_performance_config.py) defines deployment directories and plotted
 metrics. The plotter checks that each sidecar matches its report's `index_manifest_sha256`, then
 report status, metric values and comparison identities across deployments for each Trace.
+Full replay requires equal final version coverage. Timed replay requires equal workload limits
+and complete duration windows, but permits different consumed prefixes of the same input. Early
+EOF and inconsistent window/tail accounting are rejected. Timed workload throughput counts only
+successful in-window completions; latency retains late ACKs for calls started in that window.
 
 The six panels show baseline and workload throughput and read and write RPC P50 and P99.
 Reads combine Get and Scan. Each WriteBatch contributes one write-latency sample. Latency axes

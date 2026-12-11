@@ -181,6 +181,135 @@ public class ServiceReplayTest {
         }
     }
 
+    @Test(timeout = 20000)
+    public void slowBaselineDoesNotConsumeWorkloadWindowAndSidecarRecordsOnlyDrainedPrefix()
+            throws Exception {
+        var operations = new java.util.ArrayList<org.sibench.trace.IndexOperationTrace.Operation>();
+        for (int version = 1; version <= 2; version++) {
+            operations.add(
+                    org.sibench.trace.IndexOperationTrace.transaction(
+                            version, 6, version, version, 0));
+            operations.add(
+                    org.sibench.trace.IndexOperationTrace.search(
+                                    version,
+                                    1,
+                                    0,
+                                    org.sibench.trace.IndexOperationTrace.Range.equal(
+                                            org.sibench.trace.IndexKey.ofInt(1)),
+                                    version - 1,
+                                    1,
+                                    0)
+                            .withTransaction(version, 0)
+                            .withWorkUnitId(version));
+            operations.add(
+                    org.sibench.trace.IndexOperationTrace.write(
+                                    version,
+                                    3,
+                                    1,
+                                    0,
+                                    org.sibench.trace.IndexKey.ofInt(1),
+                                    version,
+                                    0,
+                                    0,
+                                    1)
+                            .withTransaction(version, 1)
+                            .withWorkUnitId(version)
+                            .withExpansion(0, 1));
+            operations.add(
+                    org.sibench.trace.IndexOperationTrace.transaction(
+                            version, 7, version, version, 1));
+        }
+        Path input = IndexTestSupport.trace(temporary.newFolder().toPath(), 2, 2, operations);
+        Path report = input.resolve("timed.json");
+        var backend =
+                new IndexTestSupport.BlockingBackend() {
+                    int writes;
+
+                    public IndexDescription describe() {
+                        return new IndexDescription(
+                                "test",
+                                ValueKind.ROW_ID,
+                                Acknowledgement.ACK_MEMORY,
+                                false,
+                                "test memory",
+                                "test");
+                    }
+
+                    private void delay(long millis) throws IOException {
+                        try {
+                            Thread.sleep(millis);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException(e);
+                        }
+                    }
+
+                    public void write(Mutation mutation) throws IOException {
+                        if (++writes <= 2) delay(600);
+                    }
+
+                    public ByteString get(GetRequest request) throws IOException {
+                        delay(1100);
+                        return org.sibench.trace.IndexEntry.rowId(1);
+                    }
+
+                    public void scan(ScanRequest request, ValueSink sink) {
+                        throw new AssertionError();
+                    }
+
+                    public void bind(String binding) {}
+
+                    public void flush() {}
+
+                    public void close() {}
+                };
+        try (var server = IndexTestSupport.start(0, backend)) {
+            var config =
+                    new ReplayConfig(
+                            false,
+                            0,
+                            0,
+                            0,
+                            0,
+                            1,
+                            1,
+                            5,
+                            1,
+                            1 << 20,
+                            new ReplayConfig.WorkloadLimit(1, 5));
+            ServiceReplay.run(
+                    input,
+                    config,
+                    new ServiceTarget("127.0.0.1:" + server.port(), ValueKind.ROW_ID),
+                    report);
+        }
+        var saved =
+                com.google.gson.JsonParser.parseString(Files.readString(report)).getAsJsonObject();
+        var baseline = saved.getAsJsonObject("result").getAsJsonObject("baseline");
+        assertEquals(2, baseline.get("operations").getAsInt());
+        assertTrue(baseline.get("seconds").getAsDouble() >= 1.2);
+        var workload = saved.getAsJsonObject("result").getAsJsonObject("workload");
+        var dispatch = workload.getAsJsonObject("dispatch");
+        assertEquals(1, dispatch.get("last_resolved_version").getAsInt());
+        assertEquals(2, dispatch.get("completed_operations").getAsInt());
+        assertEquals(
+                "duration_limit",
+                dispatch.getAsJsonObject("workload_window").get("stop_reason").getAsString());
+        assertEquals(0.0, workload.get("operations_per_second").getAsDouble(), 0);
+        assertEquals(1, dispatch.getAsJsonObject("search_latency").get("count").getAsInt());
+        var manifest =
+                com.google.gson.JsonParser.parseString(
+                                Files.readString(input.resolve("timed.json.index-manifest.json")))
+                        .getAsJsonObject();
+        assertEquals(1, manifest.get("last_source_version").getAsInt());
+        assertEquals(
+                2,
+                saved.getAsJsonObject("preflight")
+                        .getAsJsonObject("workload")
+                        .get("last_resolved_version")
+                        .getAsInt());
+    }
+
     @Test
     public void existingBaselineReportRejectsReplayBeforeReadingTheTrace() throws Exception {
         Path root = temporary.getRoot().toPath(), report = root.resolve("replay.json");
