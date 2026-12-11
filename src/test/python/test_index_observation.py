@@ -102,10 +102,31 @@ class IndexObservationTest(unittest.TestCase):
         self.assertIn('--property=RuntimeMaxSec=45', start)
         self.assertEqual(['systemctl', '--user', 'stop', unit], stop)
 
-    def test_unset_boolean_and_nonfinite_budgets_fail_before_setup(self):
-        for budget in (None, True, False, -1, 0, float('inf'), float('nan')):
-            with self.subTest(budget=budget), self.assertRaisesRegex(ValueError, 'approved_budget_usd'):
-                runner.validate({'approved_budget_usd': budget}, True)
+    def test_preflight_needs_no_spend_acknowledgement_and_preserves_stop_gate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = root / 'runtime.yaml'
+            runtime.write_text(json.dumps({'replay': {'workload_limit': {
+                'duration_seconds': 1800, 'drain_timeout_seconds': 600}},
+                'object_storage': {'aws': {'region': 'fixture'}}}))
+            service = root / 'service.yaml'
+            service.write_text(json.dumps({'service': {'backend': 'slatedb', 'wal': True,
+                'storage': 's3://fixture/run/', 'port': 50551},
+                'execution': {'statistics': str(root / 'stats.jsonl')}}))
+            config = {'repository': directory, 'runtime': str(runtime), 'service': str(service),
+                      'jar': str(runtime), 'native_library': str(runtime),
+                      'environment_script': str(runtime), 'region': 'fixture',
+                      'storage': 's3://fixture/run/', 'report': str(root / 'report.json'),
+                      'stop_file': str(root / 'STOP'), 'limits': {'startup_seconds': 1,
+                          'baseline_seconds': 1, 'shutdown_seconds': 1, 'overall_seconds': 10,
+                          'maintenance_seconds': 0},
+                      'resources': {'service': {'cpus': '0'}, 'replay': {'cpus': '1'}}}
+            with patch.object(runner, 'topology', return_value={0: (0, 0), 1: (0, 1)}), \
+                 patch.object(runner, 'command', side_effect=['fixture-commit', '']):
+                self.assertEqual('slatedb', runner.validate(config)['backend'])
+            Path(config['stop_file']).touch()
+            with self.assertRaisesRegex(ValueError, 'STOP'):
+                runner.validate(config)
 
     def test_smt_overlap_is_rejected_without_reducing_the_requested_vcpu_count(self):
         topology = {cpu: (0, cpu % 4) for cpu in range(8)}

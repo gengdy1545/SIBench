@@ -573,7 +573,8 @@ supervisor kill for transaction-aware stopping. The main implementation owners a
 Use the [observed single-run executor](index-observability.md) to collect the metrics below and
 enforce process/resource limits. It also accounts for the EFS TLS helper and preserves post-close
 object counters. Its raw observations and derived intervals retain unavailable data and crossing
-phase boundaries explicitly. Matrix scheduling and incremental-spend enforcement remain external.
+phase boundaries explicitly. Matrix scheduling remains external. Optional cost observations are
+described with the executor.
 
 Retain the [ordinary replay reports](index-service.md#results), including timed-window and tail evidence.
 Retain the baseline sidecar, actual-prefix index-manifest sidecar and approximately five-second
@@ -624,10 +625,10 @@ aggregation, specialized read-path/maintenance figures and cost panels need addi
 
 ## Budgets and completion
 
-Before executing paid runs, bind the selected stages to explicit resources, incremental spend,
+Before executing paid runs, bind the selected stages to explicit resources, spending authorization,
 wall-time limits and retention limits. A proposal is not authorization to launch the full matrix.
 Do not reuse a prior microbenchmark's spending authorization. The pilot determines whether the
-large inputs fit; it must have its own bounded budget.
+large inputs fit; authorize its scope separately.
 
 Estimate each run using measured pilot rates, separately for each backend:
 
@@ -644,9 +645,9 @@ Use current regional prices at execution time and preserve their source/date wit
 
 The supervisor must stop admission and preserve evidence on the first correctness failure,
 unknown write outcome, OOM, loss of the intended mount, conflicting ownership, configured
-time/space limit, or approach to the authorized spend cap. Reserve a cleanup and shutdown margin;
-report a safety-deadline-aborted or budget-aborted pass as incomplete. Reaching the planned
-1,800-second workload cutoff and successfully draining its prefix is normal completion, not an
+time/space limit. Reserve time for cleanup and shutdown, and report a safety-deadline-aborted pass
+as incomplete. Cost estimates remain observational, including when they are unavailable. Reaching
+the planned 1,800-second workload cutoff and successfully draining its prefix is normal completion, not an
 abort. The 600-second RPC timeout is not an overall job deadline. Hard-mounted NFS calls may
 remain blocked despite process signals, so a teardown deadline must report unresolved I/O and
 prohibit another writer on that namespace.
@@ -660,7 +661,7 @@ files and unfinished multipart uploads before estimating ongoing storage costs.
 
 | Available now | Additional work before the corresponding claim |
 | --- | --- |
-| Full/timed replay, bounded single-run execution, phase events, cgroup/process/NFS/network sampling and client/service intervals | Matrix-wide scheduling, external spend guard and retention policy |
+| Full/timed replay, bounded single-run execution, phase events, cgroup/process/NFS/network sampling and client/service intervals | Matrix-wide scheduling and retention policy |
 | Verified inputs, EFS identity/SMT checks, serial lock, resource/configuration snapshots and post-close object counters | Independent CloudWatch attribution and complete billing/retention inventory |
 | Protocol/value checks on a selected input | Retain their reports separately from uninstrumented performance runs |
 | Service metrics and full/timed replay figures | Repetition aggregation, phase-aware storage accounting, private/engine read panels and maintenance reports |

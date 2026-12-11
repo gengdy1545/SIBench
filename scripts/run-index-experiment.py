@@ -5,7 +5,6 @@ import fcntl
 import datetime
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import signal
@@ -164,10 +163,7 @@ def efs_identity(mount, filesystem_id):
     return {'mount': entry, 'filesystem_id': filesystem_id, 'proxy_pids': sorted(set(states))}
 
 
-def validate(config, require_budget):
-    budget = config.get('approved_budget_usd')
-    if require_budget and not (type(budget) in (float, int) and math.isfinite(budget) and budget > 0):
-        raise ValueError('Fill approved_budget_usd before running; --check is read-only')
+def validate(config):
     if Path(config['stop_file']).exists():
         raise ValueError('External STOP file exists; do not start another experiment')
     import yaml
@@ -207,7 +203,7 @@ def validate(config, require_budget):
                 'statistics': str(stats), 'service_port': int(service['service']['port']),
                 'workload_limit': workload_limit,
                 'configuration': config,
-                'scope': 'resource observations and bounded execution; spend enforcement is external'}
+                'scope': 'resource observations and bounded execution'}
     if backend == 'rocksdb_cloud':
         identity = efs_identity(config['efs_mount'], config['efs_filesystem_id'])
         database = (root / service['service']['path']).resolve()
@@ -309,7 +305,7 @@ def cloudwatch(config, start, end):
 
 
 def run(config):
-    metadata = validate(config, True)
+    metadata = validate(config)
     metadata['environment_check'] = check_environment(config)
     verify_fresh_storage(config)
     report = Path(config['report']).resolve()
@@ -368,7 +364,7 @@ def run(config):
         if free.f_bavail * free.f_frsize < config.get('minimum_free_bytes', 10 * 1024**3):
             raise RuntimeError('Free disk limit')
         if Path(config['stop_file']).exists():
-            raise RuntimeError('External stop requested (including budget guard)')
+            raise RuntimeError('External stop requested')
         if 'efs' in metadata and efs_identity(config['efs_mount'], config['efs_filesystem_id']) != metadata['efs']:
             raise RuntimeError('EFS mount or TLS proxy identity changed')
         for group in groups.values():
@@ -508,7 +504,7 @@ def run(config):
             failed = str(error)
     write_json(output / 'outcome.json', {'status': 'failed' if failed else 'passed',
                'error': failed, 'finished_at_utc': utc(), 'units': terminal,
-               'scope': 'one observed run; request costs are estimates and external spend guard remains required'})
+               'scope': 'one observed run; resource and request measurements retain their recorded scope'})
     if failed:
         raise RuntimeError(failed)
 
@@ -530,9 +526,8 @@ def main():
     if args.check_environment:
         print(json.dumps(check_environment(config)))
     elif args.check:
-        metadata = validate(config, False)
-        print(json.dumps({'status': 'local_preflight_passed', 'backend': metadata['backend'],
-                          'budget_filled': config.get('approved_budget_usd') is not None}))
+        metadata = validate(config)
+        print(json.dumps({'status': 'local_preflight_passed', 'backend': metadata['backend']}))
     else:
         with Path(config['lock_file']).open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

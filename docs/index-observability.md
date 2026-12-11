@@ -41,7 +41,6 @@ the fresh output, database and object-storage locations for every run.
   "efs_filesystem_id": "fs-REPLACE",
   "interfaces": ["REPLACE_WITH_NETWORK_INTERFACE", "lo"],
   "s3_metrics_filter_id": null,
-  "approved_budget_usd": null,
   "lock_file": "/experiments/index-experiment.lock",
   "stop_file": "/experiments/STOP",
   "sample_seconds": 1,
@@ -81,22 +80,20 @@ python3 scripts/run-index-experiment.py /experiments/run/experiment.json --check
 python3 scripts/run-index-experiment.py /experiments/run/experiment.json
 ```
 
-`--check` performs local read-only validation and does not require a filled budget. It does not
-source the environment script or certify the systemd child environment. `--check-environment`
-starts a short-lived systemd user service using the same shell/environment path as the service
-and replay. It checks the configured AWS credential variables, AWS CLI execution and Java
+`--check` performs local read-only validation. `--check-environment` validates the systemd child
+environment by starting a short-lived user service with the same shell/environment path as the
+service and replay. It checks the configured AWS credential variables, AWS CLI execution and Java
 execution, without printing credential values or starting an index service. It is allowed with
 STOP present and existing outputs, so a failed startup can be diagnosed without reopening the
 matrix. The probe is limited to 45 seconds, with a five-second stop timeout; sourcing the script
 may invoke its configured credential provider. This checks environment readiness, not storage
 permissions, credential expiry during a long run, or native backend initialization.
 
-Actual execution requires a clean commit, a positive budget acknowledgement, fresh local outputs and
-an unused S3 prefix. It automatically checks the systemd environment before S3 preflight or EFS
+Actual execution requires a clean commit, fresh local outputs and an unused S3 prefix.
+It automatically checks the systemd environment before S3 preflight or EFS
 helper placement. Environment-script hashes and the passing probe report are recorded with run
 configuration. It creates `observations/` beside the report and refuses reuse. All matrix
-entries must share `lock_file` to enforce serial execution. The runner does not estimate or
-enforce cloud spend: the authorized operator/supervisor owns the matrix budget and can create
+entries must share `lock_file` to enforce serial execution. An operator or supervisor can create
 `stop_file` to stop admission. Preserve that stop file and the first failure before considering
 another run. A shutdown deadline never authorizes starting another writer while I/O remains live.
 
@@ -106,6 +103,21 @@ maintenance for the configured fixed duration, without forcing compaction or cla
 Early EOF, failed replay, OOM, lost EFS identity, low disk space, missing required live cgroup
 metrics, sampling gaps beyond `maximum_sample_gap_seconds`, missing final statistics and
 incomplete helper restoration fail the run. No recovery or automatic retry is performed.
+
+## Optional cost monitoring
+
+Run-local supervisors can use `scripts/index_costs.py` to observe costs with recorded regional
+prices. The module reads the latest complete JSONL record across chunk boundaries, waits for a
+newline on an unfinished record, and reports malformed complete records as unavailable.
+Final observations use the native post-close counters. Cost totals require all component estimates.
+Missing evidence yields a null total and an explicit reason. Cost availability and estimated amounts
+have no effect on experiment execution or the STOP file. The single-run runner accepts
+configurations without `approved_budget_usd`. Existing copies may retain it as historical metadata.
+
+The estimate uses an assumed factor of two on SDK/logical request counts, NFS wire bytes plus
+per-operation minimums, EC2 elapsed time and seven days of Standard storage on cumulative written
+bytes. Record these assumptions with the prices. This is an approximate accounting model.
+Prices, request scopes, retained objects and actual billing need independent reconciliation.
 
 ## Evidence
 

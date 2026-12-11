@@ -297,6 +297,10 @@ The other diagnostics also run with `java -cp "$CHECK_CP" CLASS ARGUMENTS`:
 
 ## Observation checks
 
+Run `python3 -m unittest discover -s src/test/python -p test_index_costs.py -v` for large and
+partially written JSONL records, damaged records, unavailable cost inputs, post-close request counts
+and estimates above former spending limits. These fixtures run locally without cloud API calls.
+
 `ReplayWindowTest` checks full latency for transactions that send tail RPCs. `ServiceReplayTest`
 reconciles phase events with final reports. `RequestStatisticsTest`, `IndexExecutorTest` and
 `IndexServerLifecycleTest` cover precise call histograms, initial/pre-close samples, final native
