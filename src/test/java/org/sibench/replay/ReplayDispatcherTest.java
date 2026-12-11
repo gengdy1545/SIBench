@@ -121,7 +121,7 @@ public class ReplayDispatcherTest {
 
     @Test
     public void subMillisecondQuantilesAreUpperBoundsWithoutClippingLongSamples() {
-        var latency = new ReplayDispatcher.Latency();
+        var latency = new org.sibench.timing.LatencyHistogram();
         for (int i = 0; i < 99; i++) latency.add(100_000);
         latency.add(900_000);
         var report = latency.describe();
@@ -133,10 +133,10 @@ public class ReplayDispatcherTest {
             assertTrue(actual < 0.1 * (1 + 1.0 / 1024));
         }
         assertEquals("upper", report.get("percentile_bound"));
-        var exact = new ReplayDispatcher.Latency();
+        var exact = new org.sibench.timing.LatencyHistogram();
         exact.add(137);
         assertEquals(0.000137, (double) exact.describe().get("p99_ms"), 0);
-        var longSamples = new ReplayDispatcher.Latency();
+        var longSamples = new org.sibench.timing.LatencyHistogram();
         longSamples.add(Long.MAX_VALUE);
         longSamples.add(Long.MAX_VALUE);
         assertEquals(Long.MAX_VALUE / 1e6, (double) longSamples.describe().get("mean_ms"), 0);

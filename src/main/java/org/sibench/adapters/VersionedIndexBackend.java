@@ -315,7 +315,12 @@ public final class VersionedIndexBackend implements IndexBackend {
         var line = new java.util.LinkedHashMap<String, Object>();
         line.put("engine", store.name());
         line.putAll(store.properties());
-        var requests = store.objectRequests();
+        addRequests(line, store.objectRequests());
+        return line;
+    }
+
+    private void addRequests(
+            java.util.Map<String, Object> line, java.util.Map<String, long[]> requests) {
         line.put("object_request_measurement", store.objectRequestMeasurement());
         if (requests == null) line.put("object_requests", "N/A");
         else {
@@ -323,6 +328,16 @@ public final class VersionedIndexBackend implements IndexBackend {
             requests.forEach((type, counts) -> byType.put(type, CallTimes.describe(counts)));
             line.put("object_requests", byType);
         }
+    }
+
+    @Override
+    public java.util.Map<String, Object> closedStatistics() {
+        var line = new java.util.LinkedHashMap<String, Object>();
+        line.put("engine", store.name());
+        line.put(
+                "scope",
+                "object counters captured after native close; engine gauges end at pre-close sample");
+        addRequests(line, store.closedObjectRequests());
         return line;
     }
 

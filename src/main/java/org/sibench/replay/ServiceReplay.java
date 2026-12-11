@@ -50,130 +50,139 @@ public final class ServiceReplay {
         if (Files.exists(baselineReport))
             throw new IOException("Baseline report already exists: " + baselineReport);
         var session = prepare(directory, config, service);
-        var input = session.input();
-        var preflight = input.preflight();
-        String binding = session.binding();
-        var requests = session.requests();
-        try (var remote = session.connect(service, config)) {
-            var factory = remote.factory();
-            var result = new LinkedHashMap<String, Object>();
-            IndexDescription description = null;
-            for (boolean runtime : new boolean[] {false, true}) {
-                String phase = runtime ? "workload" : "baseline";
-                RunTiming.current().phase(phase);
-                long start = System.nanoTime();
-                long requestBytesBefore = requests.requestBytes();
-                long rpcRequestsBefore = requests.rpcRequests();
-                long resultBytesBefore = requests.resultBytes();
-                var kindsBefore = requests.rpcKinds();
-                var window =
-                        runtime && config.workloadLimit() != null
-                                ? new ReplayWindow(config.workloadLimit(), System::nanoTime)
-                                : null;
-                try (var projection =
-                        new ReplayProjection(config, runtime, factory, false, window)) {
-                    projection.read(runtime ? input.workload() : input.baseline());
-                    projection.finish();
-                    if (runtime && window == null) projection.requireClientCoverage();
-                    double seconds = (System.nanoTime() - start) / 1e9;
-                    description = remote.description();
-                    var phaseReport = new LinkedHashMap<String, Object>();
-                    phaseReport.put("operations", projection.effectiveRequests());
-                    phaseReport.put("rpc_requests", requests.rpcRequests() - rpcRequestsBefore);
-                    phaseReport.put("write_batch_operations", config.writeBatchOperations());
-                    phaseReport.put("write_batch_bytes", config.writeBatchBytes());
-                    var kinds = new java.util.TreeMap<String, Long>();
-                    requests.rpcKinds()
-                            .forEach(
-                                    (kind, count) -> {
-                                        long calls = count - kindsBefore.getOrDefault(kind, 0L);
-                                        if (calls > 0) kinds.put(kind, calls);
-                                    });
-                    phaseReport.put("rpc_by_kind", kinds);
-                    phaseReport.put("seconds", seconds);
-                    phaseReport.put(
-                            "operations_per_second", projection.effectiveRequests() / seconds);
-                    phaseReport.put("request_bytes", requests.requestBytes() - requestBytesBefore);
-                    phaseReport.put("result_bytes", requests.resultBytes() - resultBytesBefore);
-                    var dispatchReport = projection.describe();
-                    phaseReport.put("dispatch", dispatchReport);
-                    if (window != null) {
-                        var measured = (Map<?, ?>) dispatchReport.get("workload_window");
+        try (var telemetry = new ReplayTelemetry(report)) {
+            var input = session.input();
+            var preflight = input.preflight();
+            String binding = session.binding();
+            var requests = session.requests();
+            try (var remote = session.connect(service, config)) {
+                var factory = remote.factory();
+                var result = new LinkedHashMap<String, Object>();
+                IndexDescription description = null;
+                for (boolean runtime : new boolean[] {false, true}) {
+                    String phase = runtime ? "workload" : "baseline";
+                    RunTiming.current().phase(phase);
+                    long start = System.nanoTime();
+                    long requestBytesBefore = requests.requestBytes();
+                    long rpcRequestsBefore = requests.rpcRequests();
+                    long resultBytesBefore = requests.resultBytes();
+                    var kindsBefore = requests.rpcKinds();
+                    var window =
+                            runtime && config.workloadLimit() != null
+                                    ? new ReplayWindow(config.workloadLimit(), System::nanoTime)
+                                    : null;
+                    try (var projection =
+                            new ReplayProjection(config, runtime, factory, false, window)) {
+                        telemetry.start(phase, projection);
+                        projection.read(runtime ? input.workload() : input.baseline());
+                        telemetry.event("admission_stopped");
+                        projection.finish();
+                        telemetry.end();
+                        if (runtime && window == null) projection.requireClientCoverage();
+                        double seconds = (System.nanoTime() - start) / 1e9;
+                        description = remote.description();
+                        var phaseReport = new LinkedHashMap<String, Object>();
+                        phaseReport.put("operations", projection.effectiveRequests());
+                        phaseReport.put("rpc_requests", requests.rpcRequests() - rpcRequestsBefore);
+                        phaseReport.put("write_batch_operations", config.writeBatchOperations());
+                        phaseReport.put("write_batch_bytes", config.writeBatchBytes());
+                        var kinds = new java.util.TreeMap<String, Long>();
+                        requests.rpcKinds()
+                                .forEach(
+                                        (kind, count) -> {
+                                            long calls = count - kindsBefore.getOrDefault(kind, 0L);
+                                            if (calls > 0) kinds.put(kind, calls);
+                                        });
+                        phaseReport.put("rpc_by_kind", kinds);
+                        phaseReport.put("seconds", seconds);
                         phaseReport.put(
-                                "operations_per_second", measured.get("operations_per_second"));
+                                "operations_per_second", projection.effectiveRequests() / seconds);
                         phaseReport.put(
-                                "throughput_scope",
-                                "successful_completions_inside_workload_window");
+                                "request_bytes", requests.requestBytes() - requestBytesBefore);
+                        phaseReport.put("result_bytes", requests.resultBytes() - resultBytesBefore);
+                        var dispatchReport = projection.describe();
+                        phaseReport.put("dispatch", dispatchReport);
+                        if (window != null) {
+                            var measured = (Map<?, ?>) dispatchReport.get("workload_window");
+                            phaseReport.put(
+                                    "operations_per_second", measured.get("operations_per_second"));
+                            phaseReport.put(
+                                    "throughput_scope",
+                                    "successful_completions_inside_workload_window");
+                        }
+                        phaseReport.put("transport", remote.transport());
+                        // Cumulative over the session at the end of this phase.
+                        result.put(phase, phaseReport);
                     }
-                    phaseReport.put("transport", remote.transport());
-                    // Cumulative over the session at the end of this phase.
-                    result.put(phase, phaseReport);
+                    if (!runtime) {
+                        var completed = new LinkedHashMap<String, Object>();
+                        completed.put("status", "baseline_passed");
+                        completed.put("finished_at_utc", java.time.Instant.now().toString());
+                        completed.put(
+                                "scope",
+                                "complete baseline integrity checks and all write ACKs passed;"
+                                        + " workload, maintenance drain and independent stored-value verification are not certified");
+                        completed.put("index_binding", binding);
+                        completed.put("build_sha256", buildIdentity());
+                        completed.put("service", description);
+                        completed.put("preflight", preflight);
+                        completed.put("result", result.get("baseline"));
+                        Files.writeString(
+                                baselineReport,
+                                new GsonBuilder().setPrettyPrinting().create().toJson(completed),
+                                StandardOpenOption.CREATE_NEW);
+                    }
                 }
-                if (!runtime) {
-                    var completed = new LinkedHashMap<String, Object>();
-                    completed.put("status", "baseline_passed");
-                    completed.put("finished_at_utc", java.time.Instant.now().toString());
-                    completed.put(
-                            "scope",
-                            "complete baseline integrity checks and all write ACKs passed;"
-                                    + " workload, maintenance drain and independent stored-value verification are not certified");
-                    completed.put("index_binding", binding);
-                    completed.put("build_sha256", buildIdentity());
-                    completed.put("service", description);
-                    completed.put("preflight", preflight);
-                    completed.put("result", result.get("baseline"));
-                    Files.writeString(
-                            baselineReport,
-                            new GsonBuilder().setPrettyPrinting().create().toJson(completed),
-                            StandardOpenOption.CREATE_NEW);
-                }
+                result.put("service", description);
+                result.put("rpc_by_kind", requests.rpcKinds());
+                result.put("queries", requests.queries());
+                result.put(
+                        "search_requests",
+                        requests.rpcKinds().getOrDefault("Get", 0L)
+                                + requests.rpcKinds().getOrDefault("Scan", 0L));
+                var workload = (Map<?, ?>) result.get("workload");
+                var dispatch = (Map<?, ?>) workload.get("dispatch");
+                var byKind = (Map<?, ?>) dispatch.get("dispatched_by_kind");
+                result.put(
+                        "trace_search_operations",
+                        byKind.containsKey("search")
+                                ? ((Number) byKind.get("search")).longValue()
+                                : 0L);
+                result.put("checked_result_items", requests.checkedResults());
+                result.put("returned_result_items", requests.returnedResults());
+                result.put("request_bytes", requests.requestBytes());
+                result.put("result_bytes", requests.resultBytes());
+                result.put("max_results_per_query", requests.maxResults());
+                result.put("max_group_members", requests.maxGroupMembers());
+                var output = new LinkedHashMap<String, Object>();
+                output.put("status", "passed");
+                output.put("preflight", preflight);
+                output.put("result", result);
+                output.put(
+                        "scope",
+                        "every search returned its native expected count; result identities, versions"
+                                + " and order were not compared; single sending thread,"
+                                + " concurrent data RPCs with globally ordered sends; not a sustained-rate, recovery or cross-client"
+                                + " visibility test");
+                // Binds the report to its sidecar, so neither pairs with another replay's file.
+                output.put(
+                        "index_manifest_sha256",
+                        writeIndexManifest(
+                                report,
+                                session.manifest(),
+                                binding,
+                                description,
+                                ((Number) dispatch.get("last_resolved_version")).longValue(),
+                                config));
+                telemetry.event("replay_complete");
+                telemetry.close();
+                output.put("events", report.getFileName() + ".events.jsonl");
+                Files.writeString(
+                        report,
+                        new GsonBuilder().setPrettyPrinting().create().toJson(output),
+                        StandardOpenOption.CREATE_NEW);
+                return output;
             }
-            result.put("service", description);
-            result.put("rpc_by_kind", requests.rpcKinds());
-            result.put("queries", requests.queries());
-            result.put(
-                    "search_requests",
-                    requests.rpcKinds().getOrDefault("Get", 0L)
-                            + requests.rpcKinds().getOrDefault("Scan", 0L));
-            var workload = (Map<?, ?>) result.get("workload");
-            var dispatch = (Map<?, ?>) workload.get("dispatch");
-            var byKind = (Map<?, ?>) dispatch.get("dispatched_by_kind");
-            result.put(
-                    "trace_search_operations",
-                    byKind.containsKey("search")
-                            ? ((Number) byKind.get("search")).longValue()
-                            : 0L);
-            result.put("checked_result_items", requests.checkedResults());
-            result.put("returned_result_items", requests.returnedResults());
-            result.put("request_bytes", requests.requestBytes());
-            result.put("result_bytes", requests.resultBytes());
-            result.put("max_results_per_query", requests.maxResults());
-            result.put("max_group_members", requests.maxGroupMembers());
-            var output = new LinkedHashMap<String, Object>();
-            output.put("status", "passed");
-            output.put("preflight", preflight);
-            output.put("result", result);
-            output.put(
-                    "scope",
-                    "every search returned its native expected count; result identities, versions"
-                            + " and order were not compared; single sending thread,"
-                            + " concurrent data RPCs with globally ordered sends; not a sustained-rate, recovery or cross-client"
-                            + " visibility test");
-            // Binds the report to its sidecar, so neither pairs with another replay's file.
-            output.put(
-                    "index_manifest_sha256",
-                    writeIndexManifest(
-                            report,
-                            session.manifest(),
-                            binding,
-                            description,
-                            ((Number) dispatch.get("last_resolved_version")).longValue(),
-                            config));
-            Files.writeString(
-                    report,
-                    new GsonBuilder().setPrettyPrinting().create().toJson(output),
-                    StandardOpenOption.CREATE_NEW);
-            return output;
         }
     }
 

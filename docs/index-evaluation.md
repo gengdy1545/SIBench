@@ -99,7 +99,8 @@ space determined by the pilot, not by the compressed input size.
 ## Freeze a common deployment
 
 Use the same host class, availability zone, network path and CPU/memory allocation for paired
-runs. A starting allocation on an 8-vCPU, 32-GiB host is 6 CPUs and 20 GiB for the service process
+runs. Allocate complete physical cores to each role; do not split SMT siblings between replay and
+service. A starting allocation on an 8-vCPU, 32-GiB host is 6 CPUs and 20 GiB for the service process
 group, 2 CPUs and 8 GiB for replay, with 4 GiB left for the OS and monitoring. Start with a 4-GiB
 Java heap in each process. Enforce the group limits, including native allocations and charged page
 cache, with cgroups or containers; `-Xmx` alone is insufficient. Validate this allocation during
@@ -569,6 +570,11 @@ supervisor kill for transaction-aware stopping. The main implementation owners a
 
 ## Measurements and evidence
 
+Use the [observed single-run executor](index-observability.md) to collect the metrics below and
+enforce process/resource limits. It also accounts for the EFS TLS helper and preserves post-close
+object counters. Its raw observations and derived intervals retain unavailable data and crossing
+phase boundaries explicitly. Matrix scheduling and incremental-spend enforcement remain external.
+
 Retain the [ordinary replay reports](index-service.md#results), including timed-window and tail evidence.
 Retain the baseline sidecar, actual-prefix index-manifest sidecar and approximately five-second
 service JSONL samples. Preserve stdout/stderr, process
@@ -602,9 +608,10 @@ billable S3 requests or equate their operation counts. Record billing/monitoring
 available, or label request costs as estimates with their counting assumptions. Shared EFS/bucket
 CloudWatch totals need background-traffic attribution; they are not automatically per-run costs.
 
-Service counters are cumulative. Align deltas to phase timestamps and disclose the roughly
-five-second boundary uncertainty; do not subtract percentiles. Exact per-phase engine histograms
-would require phase-boundary instrumentation. Treat unavailable engine metrics as N/A, not zero.
+Service counters are cumulative. The observed runner differences counters and histogram buckets,
+aligns them to phase timestamps, and labels intervals crossing boundaries as mixed. Disclose the
+roughly five-second boundary uncertainty; do not subtract percentiles. These are sampled service
+intervals, not exact per-phase engine histograms. Treat unavailable engine metrics as N/A, not zero.
 Reconcile the successful read counts with the private and engine paths, and reconcile primitive
 operations, RPCs and completed transactions before plotting.
 
@@ -612,8 +619,8 @@ The [replay plotter](../graph/README.md#replay-performance) accepts completed ti
 with matching original input hashes, value encoding, duration, ACK/WAL policy and replay controls,
 while allowing recorded differences in consumed prefixes and final versions. It rejects early
 input exhaustion in a full-duration comparison and retains equal-coverage checks for full replay.
-Repetition aggregation, read-path splits, time series, maintenance and cost panels need additional
-analysis. Never average p99s and present the result as a pooled percentile.
+The observed runner emits client/service time series and resource summaries. Repetition
+aggregation, specialized read-path/maintenance figures and cost panels need additional analysis. Never average p99s and present the result as a pooled percentile.
 
 ## Budgets and completion
 
@@ -653,8 +660,8 @@ files and unfinished multipart uploads before estimating ongoing storage costs.
 
 | Available now | Additional work before the corresponding claim |
 | --- | --- |
-| Full replay and optional timed workload with complete transaction boundaries, bounded drain, window/tail metrics and actual-prefix coverage | External baseline, startup and teardown time limits; workload limits do not bound those phases |
-| Verified input transfer, `check-replay`, WAL-enabled backends, common replay and reports | Bounded experiment supervisor: configuration snapshots, EFS identity check, exclusive ownership, limits, phase markers and resource/cost sampling |
+| Full/timed replay, bounded single-run execution, phase events, cgroup/process/NFS/network sampling and client/service intervals | Matrix-wide scheduling, external spend guard and retention policy |
+| Verified inputs, EFS identity/SMT checks, serial lock, resource/configuration snapshots and post-close object counters | Independent CloudWatch attribution and complete billing/retention inventory |
 | Protocol/value checks on a selected input | Retain their reports separately from uninstrumented performance runs |
 | Service metrics and full/timed replay figures | Repetition aggregation, phase-aware storage accounting, private/engine read panels and maintenance reports |
 

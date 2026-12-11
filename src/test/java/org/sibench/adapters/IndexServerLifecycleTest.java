@@ -38,6 +38,13 @@ public class IndexServerLifecycleTest {
                                         if (statisticsFail) throw new IOException("sample failed");
                                         yield Map.of();
                                     }
+                                    case "closedStatistics" -> {
+                                        assertEquals(
+                                                "Post-close counters require a close attempt",
+                                                1,
+                                                closes.get());
+                                        yield Map.of("close_attempts", closes.get());
+                                    }
                                     case "writeAsync" -> {
                                         entered.countDown();
                                         yield write;

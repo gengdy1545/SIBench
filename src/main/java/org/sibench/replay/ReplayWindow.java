@@ -67,9 +67,11 @@ final class ReplayWindow {
         report.put("stop_reason", stopReason);
         report.put("window_seconds", seconds());
         report.put("cutoff_at_utc", Instant.parse(startedAtUtc).plusNanos(end - start).toString());
-        report.put("admission_stopped_at_seconds", (admissionStopped - start) / 1e9);
-        report.put("tail_seconds", (finished - end) / 1e9);
-        report.put("total_seconds", (finished - start) / 1e9);
+        report.put(
+                "admission_stopped_at_seconds",
+                stopReason == null ? null : (admissionStopped - start) / 1e9);
+        report.put("tail_seconds", finished == 0 ? null : (finished - end) / 1e9);
+        report.put("total_seconds", finished == 0 ? null : (finished - start) / 1e9);
         report.put("completion_boundary", "validated_successful_response");
         report.put(
                 "latency_population",

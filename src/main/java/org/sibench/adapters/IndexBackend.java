@@ -64,4 +64,9 @@ public interface IndexBackend extends AutoCloseable {
 
     @Override
     void close() throws IOException;
+
+    /** Post-close observations, without accessing released handles. */
+    default java.util.Map<String, Object> closedStatistics() {
+        return java.util.Map.of();
+    }
 }

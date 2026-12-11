@@ -387,7 +387,6 @@ public final class Sibench {
         var service =
                 ServiceConfig.ofServer(
                         root, Path.of(a.get(1)), SibenchConfig.read(root.resolve(a.get(0))));
-        RunTiming.current().measure(service.path());
         var backend = service.backend();
         IndexServer server;
         try {

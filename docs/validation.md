@@ -294,3 +294,18 @@ The other diagnostics also run with `java -cp "$CHECK_CP" CLASS ARGUMENTS`:
 | `org.sibench.replay.ReplayMatrixValidation TRACE OUTPUT` | Compares replay variants of a Trace offline |
 | `org.sibench.trace.ProtoTraceBenchmark create DIRECTORY ROWS TRANSACTIONS` | Writes a synthetic Trace |
 | `org.sibench.trace.ProtoTraceBenchmark read-trace TRACE PASSES REPORT` | Times decoding a Trace over 1 to 10 passes |
+
+## Observation checks
+
+`ReplayWindowTest` checks full latency for transactions that send tail RPCs. `ServiceReplayTest`
+reconciles phase events with final reports. `RequestStatisticsTest`, `IndexExecutorTest` and
+`IndexServerLifecycleTest` cover precise call histograms, initial/pre-close samples, final native
+close counters and persistence/measurement failure priority.
+
+Run `python3 -m unittest discover -s src/test/python -p test_index_observation.py -v` for histogram
+differencing, phase-crossing classification, SMT separation, incremental event reading, Linux raw
+observations and final launcher counters. The [observed runner](index-observability.md) also needs
+a bounded local process check of systemd limits and helper restoration on the execution host.
+This check uses disposable local processes; it does not need to move a live storage helper or run
+a performance workload. Native binding changes require rebuilding both JNI libraries before
+reusing protocol checks.

@@ -67,7 +67,7 @@ See [Validation](docs/validation.md) for native and deployment checks, and
 - [Build](docs/build.md)
 - [Generate a Trace](docs/generate.md)
 - [Trace format and semantics](docs/trace.md)
-- [Index Service](docs/index-service.md)
+- [Index Service](docs/index-service.md) and [experiment observations](docs/index-observability.md)
 - [Primary-index performance evaluation](docs/index-evaluation.md)
 - [Pixels experiments](docs/pixels-experiment.md)
 - [Validation](docs/validation.md)

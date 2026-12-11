@@ -319,6 +319,10 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
         return effectiveRequests;
     }
 
+    Map<String, Object> telemetry() {
+        return dispatcher.telemetry();
+    }
+
     public Map<String, Object> describe() {
         Map<String, Object> report = new LinkedHashMap<>();
         report.put("source_operations", source);

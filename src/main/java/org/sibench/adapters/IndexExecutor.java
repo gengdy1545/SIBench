@@ -21,7 +21,7 @@ public final class IndexExecutor implements AutoCloseable {
     private final java.io.BufferedWriter statistics;
     private final ExecutorService writers, readers;
     private final java.util.concurrent.ScheduledExecutorService maintenance;
-    private long changes, persisted;
+    private long changes, persisted, sampleSequence;
     private IOException persistenceFailure;
     private StatisticsFailure statisticsFailure;
     private long statisticsFailures;
@@ -60,6 +60,7 @@ public final class IndexExecutor implements AutoCloseable {
                             thread.setDaemon(true);
                             return thread;
                         });
+        writeStatistics("initial");
         maintenance.scheduleWithFixedDelay(this::sampleStatistics, 5, 5, TimeUnit.SECONDS);
     }
 
@@ -143,7 +144,7 @@ public final class IndexExecutor implements AutoCloseable {
 
     /** The engine owns runtime flush scheduling; periodic sampling does not persist writes. */
     private void sampleStatistics() {
-        writeStatistics();
+        writeStatistics("sample");
     }
 
     /** Final persistence on the maintenance thread, after accepted storage calls have drained. */
@@ -169,7 +170,7 @@ public final class IndexExecutor implements AutoCloseable {
         } catch (IOException | RuntimeException error) {
             persistenceFailure = new IOException("Shutdown persistence failed", error);
         }
-        writeStatistics();
+        writeStatistics("pre_close");
     }
 
     private void recordStatisticsFailure(IOException error) {
@@ -184,11 +185,13 @@ public final class IndexExecutor implements AutoCloseable {
         }
     }
 
-    private void writeStatistics() {
+    private void writeStatistics(String event) {
         // A failed writer may contain a partial JSON line. Do not append misleading samples after
         // it.
         if (statisticsOutputFailed) return;
         try {
+            long sampleStarted = System.nanoTime();
+            long epochMillis = System.currentTimeMillis();
             var service = new java.util.LinkedHashMap<String, Object>();
             for (var entry :
                     java.util.Map.of(
@@ -208,10 +211,11 @@ public final class IndexExecutor implements AutoCloseable {
                                     engineGet,
                                     "scan_execute",
                                     scan)
-                            .entrySet())
-                service.put(entry.getKey(), CallTimes.describe(entry.getValue().snapshot()));
+                            .entrySet()) service.put(entry.getKey(), entry.getValue().describe());
             var line = new java.util.LinkedHashMap<String, Object>();
-            line.put("time_millis", System.currentTimeMillis());
+            line.put("time_millis", epochMillis);
+            line.put("sequence", sampleSequence++);
+            line.put("event", event);
             line.put("backend", backend.describe());
             line.put(
                     "execution",
@@ -221,6 +225,11 @@ public final class IndexExecutor implements AutoCloseable {
                             "write_threads",
                             execution.writeThreads()));
             line.put("service", service);
+            line.put("monotonic_nanos", sampleStarted);
+            line.put("jvm", org.sibench.timing.JvmMetrics.sample());
+            line.put(
+                    "counter_scope",
+                    "cumulative; service histograms include successful and failed completed calls");
             try {
                 line.put("engine", backend.statistics());
             } catch (IOException | RuntimeException error) {
@@ -237,12 +246,56 @@ public final class IndexExecutor implements AutoCloseable {
                         statisticsFailure.toString() + ": " + statisticsFailure.getCause());
             line.put("statistics", health);
             if (persistenceFailure != null) line.put("error", persistenceFailure.toString());
+            line.put("capture_seconds", (System.nanoTime() - sampleStarted) / 1e9);
             statistics.write(new com.google.gson.Gson().toJson(line));
             statistics.newLine();
             statistics.flush();
         } catch (IOException | RuntimeException error) {
             statisticsOutputFailed = true;
             recordStatisticsFailure(new IOException("Statistics output failed", error));
+        }
+    }
+
+    /**
+     * Called by the server owner only after transport/executor drain; native close is measured too.
+     */
+    void closeBackend() throws IOException {
+        long started = System.nanoTime();
+        String utc = java.time.Instant.now().toString();
+        Throwable failure = null;
+        try {
+            backend.close();
+        } catch (IOException | RuntimeException | Error error) {
+            failure = error;
+            throw error;
+        } finally {
+            try {
+                var result = new java.util.LinkedHashMap<String, Object>();
+                result.put("started_at_utc", utc);
+                result.put("finished_at_utc", java.time.Instant.now().toString());
+                result.put("started_monotonic_nanos", started);
+                result.put("finished_monotonic_nanos", System.nanoTime());
+                result.put(
+                        "complete",
+                        failure == null && statisticsFailure == null && persistenceFailure == null);
+                if (failure != null) result.put("error", failure.toString());
+                if (persistenceFailure != null)
+                    result.put("persistence_error", persistenceFailure.toString());
+                result.put("engine", backend.closedStatistics());
+                var path = execution.statistics();
+                java.nio.file.Files.writeString(
+                        path.resolveSibling(path.getFileName() + ".closed.json"),
+                        new com.google.gson.GsonBuilder()
+                                .setPrettyPrinting()
+                                .create()
+                                .toJson(result),
+                        java.nio.file.StandardOpenOption.CREATE_NEW);
+            } catch (IOException | RuntimeException measurement) {
+                if (failure != null) failure.addSuppressed(measurement);
+                else
+                    throw new StatisticsFailure(
+                            new IOException("Post-close statistics failed", measurement));
+            }
         }
     }
 

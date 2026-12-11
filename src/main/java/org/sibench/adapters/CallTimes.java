@@ -1,27 +1,28 @@
 package org.sibench.adapters;
 
-import java.util.concurrent.atomic.AtomicLongArray;
-
-/**
- * Cumulative call durations in the object-request statistics layout (count, failed, bytes,
- * microseconds, then 32 power-of-two microsecond buckets), so {@link #describe} renders it.
- */
+/** Service durations; native object-request histograms retain their separate coarse layout. */
 final class CallTimes {
-    private final AtomicLongArray counts = new AtomicLongArray(36);
+    private final org.sibench.timing.LatencyHistogram latency =
+            new org.sibench.timing.LatencyHistogram();
+    private long failures, micros;
 
-    void record(long nanos, boolean ok) {
-        long micros = Math.max(0, nanos) / 1000;
-        counts.incrementAndGet(0);
-        if (!ok) counts.incrementAndGet(1);
-        counts.addAndGet(3, micros);
-        counts.incrementAndGet(
-                4 + Math.min(31, micros == 0 ? 0 : 64 - Long.numberOfLeadingZeros(micros - 1)));
+    synchronized void record(long nanos, boolean ok) {
+        latency.add(Math.max(0, nanos));
+        if (!ok) failures++;
+        micros += Math.max(0, nanos) / 1000;
     }
 
-    long[] snapshot() {
-        long[] copy = new long[36];
-        for (int i = 0; i < copy.length; i++) copy[i] = counts.get(i);
-        return copy;
+    synchronized java.util.Map<String, Object> describe() {
+        var histogram = latency.describe();
+        return java.util.Map.of(
+                "requests",
+                histogram.get("count"),
+                "failed",
+                failures,
+                "micros",
+                micros,
+                "latency",
+                histogram);
     }
 
     static java.util.Map<String, Object> describe(long[] counts) {

@@ -18,6 +18,7 @@ final class CloudRocksStore implements OrderedStore {
     private final String bucket, objectPath, location;
     private final boolean wal;
     private boolean closed;
+    private java.util.Map<String, long[]> finalRequests;
 
     private CloudRocksStore(
             long handle, String bucket, String objectPath, String location, boolean wal) {
@@ -231,10 +232,15 @@ final class CloudRocksStore implements OrderedStore {
     }
 
     @Override
+    public java.util.Map<String, long[]> closedObjectRequests() {
+        return finalRequests;
+    }
+
+    @Override
     public synchronized void close() throws IOException {
         if (closed) return;
         closed = true;
-        close(handle);
+        finalRequests = OrderedStore.parseRequests(closeAndReport(handle));
     }
 
     private void requireOpen() throws IOException {
@@ -301,5 +307,5 @@ final class CloudRocksStore implements OrderedStore {
 
     private static native String requests(long handle);
 
-    private static native void close(long handle) throws IOException;
+    private static native String closeAndReport(long handle) throws IOException;
 }

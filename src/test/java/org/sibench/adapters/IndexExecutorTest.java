@@ -17,6 +17,72 @@ import org.sibench.trace.IndexOperationTrace;
 public class IndexExecutorTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test
+    public void postCloseCountersAreTakenAfterBackendClose() throws Exception {
+        var closed = new java.util.concurrent.atomic.AtomicBoolean();
+        var path = temporary.getRoot().toPath().resolve("close.stats.jsonl");
+        var backend =
+                (IndexBackend)
+                        java.lang.reflect.Proxy.newProxyInstance(
+                                IndexBackend.class.getClassLoader(),
+                                new Class<?>[] {IndexBackend.class},
+                                (proxy, method, args) ->
+                                        switch (method.getName()) {
+                                            case "describe" -> description();
+                                            case "statistics" -> java.util.Map.of("requests", 2);
+                                            case "close" -> {
+                                                closed.set(true);
+                                                yield null;
+                                            }
+                                            case "closedStatistics" -> {
+                                                assertTrue(closed.get());
+                                                yield java.util.Map.of("requests", 3);
+                                            }
+                                            default -> throw new AssertionError(method.getName());
+                                        });
+        var executor = new IndexExecutor(backend, new ServiceConfig.Execution(1, 1, path));
+        executor.close();
+        assertFalse(closed.get());
+        executor.closeBackend();
+        var finalReport =
+                com.google.gson.JsonParser.parseString(
+                                java.nio.file.Files.readString(
+                                        path.resolveSibling(path.getFileName() + ".closed.json")))
+                        .getAsJsonObject();
+        assertTrue(finalReport.get("complete").getAsBoolean());
+        assertEquals(3, finalReport.getAsJsonObject("engine").get("requests").getAsInt());
+    }
+
+    @Test
+    public void nativeLinkageFailureCannotPublishSuccessfulCloseEvidence() throws Exception {
+        var path = temporary.getRoot().toPath().resolve("linkage.stats.jsonl");
+        var backend =
+                (IndexBackend)
+                        java.lang.reflect.Proxy.newProxyInstance(
+                                IndexBackend.class.getClassLoader(),
+                                new Class<?>[] {IndexBackend.class},
+                                (proxy, method, args) ->
+                                        switch (method.getName()) {
+                                            case "describe" -> description();
+                                            case "statistics", "closedStatistics" ->
+                                                    java.util.Map.of();
+                                            case "close" ->
+                                                    throw new UnsatisfiedLinkError(
+                                                            "stale JNI library");
+                                            default -> throw new AssertionError(method.getName());
+                                        });
+        var executor = new IndexExecutor(backend, new ServiceConfig.Execution(1, 1, path));
+        executor.close();
+        assertThrows(UnsatisfiedLinkError.class, executor::closeBackend);
+        var result =
+                com.google.gson.JsonParser.parseString(
+                                java.nio.file.Files.readString(
+                                        path.resolveSibling(path.getFileName() + ".closed.json")))
+                        .getAsJsonObject();
+        assertFalse(result.get("complete").getAsBoolean());
+        assertTrue(result.get("error").getAsString().contains("stale JNI library"));
+    }
+
     @Test(timeout = 10000)
     public void readersHonorTheConfiguredExecutionBudget() throws Exception {
         var admitted = new java.util.concurrent.CountDownLatch(4);
@@ -166,8 +232,17 @@ public class IndexExecutorTest {
         }
         // Shutdown persists once and samples; one reader means the second Get waited for the first.
         var lines = java.nio.file.Files.readAllLines(execution.statistics());
-        assertEquals(1, lines.size());
-        var line = com.google.gson.JsonParser.parseString(lines.get(0)).getAsJsonObject();
+        assertEquals(2, lines.size());
+        var initial = com.google.gson.JsonParser.parseString(lines.get(0)).getAsJsonObject();
+        assertEquals("initial", initial.get("event").getAsString());
+        assertEquals(
+                0L,
+                initial.getAsJsonObject("service")
+                        .getAsJsonObject("read_execute")
+                        .get("requests")
+                        .getAsLong());
+        var line = com.google.gson.JsonParser.parseString(lines.get(1)).getAsJsonObject();
+        assertEquals("pre_close", line.get("event").getAsString());
         var service = line.getAsJsonObject("service");
         java.util.function.Function<String, com.google.gson.JsonObject> stat =
                 service::getAsJsonObject;
@@ -259,6 +334,8 @@ public class IndexExecutorTest {
                                                         .completedFuture(null);
                                         case "flush" ->
                                                 throw new IOException("original persistence error");
+                                        case "close" -> null;
+                                        case "closedStatistics" -> java.util.Map.of();
                                         default -> throw new AssertionError(method.getName());
                                     };
                                 });
@@ -268,9 +345,9 @@ public class IndexExecutorTest {
                 executor.submit(IndexTestSupport.put(1, 1, 1)).get(2, TimeUnit.SECONDS).status());
         var error = assertThrows(IOException.class, executor::close);
         assertEquals("original persistence error", error.getCause().getMessage());
+        var recorded = java.nio.file.Files.readAllLines(execution.statistics());
         var sample =
-                com.google.gson.JsonParser.parseString(
-                                java.nio.file.Files.readString(execution.statistics()))
+                com.google.gson.JsonParser.parseString(recorded.get(recorded.size() - 1))
                         .getAsJsonObject();
         assertEquals(
                 1L,
@@ -279,6 +356,23 @@ public class IndexExecutorTest {
                         .get("failed")
                         .getAsLong());
         assertTrue(sample.get("error").getAsString().contains("Shutdown persistence failed"));
+        executor.closeBackend();
+        var closed =
+                com.google.gson.JsonParser.parseString(
+                                java.nio.file.Files.readString(
+                                        execution
+                                                .statistics()
+                                                .resolveSibling(
+                                                        execution.statistics().getFileName()
+                                                                + ".closed.json")))
+                        .getAsJsonObject();
+        assertFalse(
+                "Native close cannot erase a failed persistence",
+                closed.get("complete").getAsBoolean());
+        assertTrue(
+                closed.get("persistence_error")
+                        .getAsString()
+                        .contains("Shutdown persistence failed"));
     }
 
     private static IndexBackend asynchronousBackend(
@@ -322,10 +416,10 @@ public class IndexExecutorTest {
                             .status());
             // Observe the real scheduled task, including a second cycle after the input goes idle.
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(14);
-            while (java.nio.file.Files.readAllLines(execution.statistics()).size() < 2
+            while (java.nio.file.Files.readAllLines(execution.statistics()).size() < 3
                     && System.nanoTime() < deadline) Thread.sleep(20);
             var lines = java.nio.file.Files.readAllLines(execution.statistics());
-            assertTrue("Two periodic samples must be published", lines.size() >= 2);
+            assertTrue("Initial and two periodic samples must be published", lines.size() >= 3);
             assertEquals(
                     "Periodic sampling must leave flush scheduling to the engine",
                     0,
@@ -339,7 +433,7 @@ public class IndexExecutorTest {
                                 .get("requests")
                                 .getAsLong());
                 assertEquals(
-                        1L,
+                        sample.get("event").getAsString().equals("initial") ? 0L : 1L,
                         sample.getAsJsonObject("service")
                                 .getAsJsonObject("write_execute")
                                 .get("requests")
@@ -394,7 +488,10 @@ public class IndexExecutorTest {
         try {
             assertEquals(IndexStatus.OK, executor.submit(write).get(2, TimeUnit.SECONDS).status());
             assertTrue(sampled.await(8, TimeUnit.SECONDS));
-            awaitSample(execution.statistics());
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+            while (java.nio.file.Files.readAllLines(execution.statistics()).size() < 2
+                    && System.nanoTime() < deadline) Thread.sleep(20);
+            assertTrue(java.nio.file.Files.readAllLines(execution.statistics()).size() >= 2);
             executor.requireHealthy();
             assertEquals(IndexStatus.OK, executor.submit(write).get(2, TimeUnit.SECONDS).status());
             assertEquals(
@@ -405,7 +502,7 @@ public class IndexExecutorTest {
             assertEquals(0, flushes.get());
             var sample =
                     com.google.gson.JsonParser.parseString(
-                                    java.nio.file.Files.readAllLines(execution.statistics()).get(0))
+                                    java.nio.file.Files.readAllLines(execution.statistics()).get(1))
                             .getAsJsonObject();
             assertFalse(sample.getAsJsonObject("statistics").get("complete").getAsBoolean());
             assertTrue(

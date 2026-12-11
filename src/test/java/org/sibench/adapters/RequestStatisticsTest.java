@@ -27,13 +27,6 @@ public class RequestStatisticsTest {
                                 .mapToObj(Long::toString)
                                 .collect(Collectors.joining(" "));
         assertArrayEquals(counts, OrderedStore.parseRequests(text + "\n").get("write"));
-        // Service call timing uses the same bucket rule as the native request counters.
-        var times = new CallTimes();
-        for (long micros : new long[] {0, 1, 2, 5, 6, 7, 8, 17, 32})
-            times.record(micros * 1000, micros != 2);
-        long[] recorded = times.snapshot();
-        recorded[2] = counts[2];
-        assertArrayEquals(counts, recorded);
         var stats = CallTimes.describe(counts);
         assertEquals(9L, stats.get("requests"));
         assertEquals(1L, stats.get("failed"));
@@ -49,6 +42,20 @@ public class RequestStatisticsTest {
         counts[35] = 1;
         histogram = (java.util.Map<?, ?>) CallTimes.describe(counts).get("latency_micros");
         assertEquals(Long.MAX_VALUE, histogram.get("p99_upper_bound"));
+    }
+
+    @Test
+    public void serviceDurationsRetainPrecisionAndFailurePopulation() {
+        var times = new CallTimes();
+        times.record(10_000_000, true);
+        times.record(10_000_001, false);
+        var stats = times.describe();
+        assertEquals(2L, stats.get("requests"));
+        assertEquals(1L, stats.get("failed"));
+        var histogram = (java.util.Map<?, ?>) stats.get("latency");
+        assertEquals(2L, histogram.get("count"));
+        assertEquals(10.0000005, (Double) histogram.get("mean_ms"), 1e-9);
+        assertTrue((Double) histogram.get("p99_ms") < 10.01);
     }
 
     @Test

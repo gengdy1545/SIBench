@@ -186,6 +186,7 @@ acceptance](validation.md#service-values) for that.
 | --- | --- |
 | `REPORT` | Workload status, preflight summary, measurements, replay configuration and the SHA-256 of `REPORT.index-manifest.json` |
 | `REPORT.baseline.json` | Written after the baseline is validated and acknowledged; survives a later workload failure |
+| `REPORT.events.jsonl` | Phase events and cumulative client/JVM samples; see [collection and interpretation](index-observability.md) |
 | `REPORT.index-manifest.json` | Index binding, Trace digests, coverage, service description, build and replay configuration, for comparing services |
 
 Use fresh report paths; a report never authorizes resuming a replay. A baseline report proves
@@ -230,9 +231,12 @@ replay clients. A synchronous call holds a worker until it completes; an asynchr
 it after submission and acknowledges when its future succeeds. Replay's `max_in_flight` bounds its
 own requests; the service has no admission limit for other clients.
 
-About every five seconds, and once more after a drained shutdown, the service appends a sample with
-`time_millis`, `backend`, `execution`, `service`, `engine` and `statistics`. Sampling never flushes
-the engine; use the final drained sample for complete counters.
+The service appends an initial sample, samples about every five seconds, and a pre-close sample
+following drained persistence. Samples contain UTC milliseconds, monotonic timestamps, capture
+duration, sequence, event, `backend`, `execution`, `service`, `engine`, `jvm` and `statistics`.
+Sampling never flushes the engine. After native close, `STATISTICS.closed.json` records its outcome
+and final object-operation counters for RocksDB-Cloud and SlateDB. Engine gauges end at pre-close.
+See [observability](index-observability.md) for whole-process resources and phase attribution.
 
 | Timing | Scope |
 | --- | --- |
@@ -243,8 +247,10 @@ the engine; use the final drained sample for complete counters.
 | `scan_execute` | A valid Scan, including the private and engine merge |
 | `flush_call` | Explicit persistence at shutdown, failures included |
 
-Timings hold counts, failures, cumulative microseconds and percentile upper bounds. Parallel
-durations overlap, so they are neither wall time nor CPU time. Invalid requests count only in the
+Service timings hold request/failure counts, cumulative microseconds and a `latency` histogram
+using the same precision and fields as replay latency. Raw sparse buckets support interval
+reconstruction; do not subtract percentiles. Parallel durations overlap, so they are neither wall
+time nor CPU time. Invalid requests count only in the
 queue and execute timings.
 
 Engine measurements may be N/A. RocksDB-Cloud reports engine properties and SDK callback scopes;
@@ -257,7 +263,9 @@ Measurement failures never change business responses. An engine sampling error k
 timings, logs the first error and retries; the cumulative `statistics.complete: false`, `failures`
 and `first_error` record it. A JSONL write failure stops sampling. Shutdown still persists dirty
 writes before reporting a measurement failure, and persistence errors take priority. Complete
-measurements need a successful shutdown and a final `statistics.complete: true`.
+measurements need successful persistence/close, a final `statistics.complete: true`, and
+`STATISTICS.closed.json` with `complete: true`. Measurement errors in either artifact invalidate
+complete accounting even when foreground replay passed.
 
 ## Persistence and reopening
 

@@ -13,6 +13,7 @@ final class SlateDbStore implements OrderedStore {
     private final String location;
     private final boolean wal;
     private volatile boolean closed;
+    private java.util.Map<String, long[]> finalRequests;
 
     private SlateDbStore(long handle, ObjectStore store, boolean wal) {
         this.handle = handle;
@@ -218,10 +219,15 @@ final class SlateDbStore implements OrderedStore {
     }
 
     @Override
+    public java.util.Map<String, long[]> closedObjectRequests() {
+        return finalRequests;
+    }
+
+    @Override
     public synchronized void close() throws IOException {
         if (closed) return;
         closed = true;
-        nativeClose(handle);
+        finalRequests = OrderedStore.parseRequests(nativeCloseAndReport(handle));
     }
 
     private void requireOpen() throws IOException {
@@ -267,7 +273,7 @@ final class SlateDbStore implements OrderedStore {
 
     private static native void nativeFlush(long handle) throws IOException;
 
-    private static native void nativeClose(long handle) throws IOException;
+    private static native String nativeCloseAndReport(long handle) throws IOException;
 
     private static native long nativeCursor(long handle, byte[] lower, byte[] upper)
             throws IOException;

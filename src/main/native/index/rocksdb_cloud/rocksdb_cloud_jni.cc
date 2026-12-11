@@ -54,6 +54,17 @@ void RecordRequest(Requests* requests, CloudRequestOpType type, uint64_t size,
   requests->latency[i][bucket].fetch_add(1, std::memory_order_relaxed);
 }
 
+std::string RequestText(const Requests& requests) {
+  std::ostringstream out;
+  for (int i = 0; i < kRequestTypes; i++) {
+    out << kRequestNames[i] << ' ' << requests.count[i] << ' ' << requests.failed[i] << ' '
+        << requests.bytes[i] << ' ' << requests.micros[i];
+    for (const auto& bucket : requests.latency[i]) out << ' ' << bucket.load(std::memory_order_relaxed);
+    out << '\n';
+  }
+  return out.str();
+}
+
 struct Store {
   Requests requests;
   std::shared_ptr<FileSystem> fs;
@@ -320,16 +331,8 @@ JNIEXPORT jstring JNICALL Java_org_sibench_adapters_CloudRocksStore_property(JNI
 
 // One line per type: name, requests, failed, bytes, microseconds, 32 latency buckets.
 JNIEXPORT jstring JNICALL Java_org_sibench_adapters_CloudRocksStore_requests(JNIEnv* env, jclass,
-                                                                             jlong handle) {
-  const Requests& requests = AsStore(handle)->requests;
-  std::ostringstream out;
-  for (int i = 0; i < kRequestTypes; i++) {
-    out << kRequestNames[i] << ' ' << requests.count[i] << ' ' << requests.failed[i] << ' '
-        << requests.bytes[i] << ' ' << requests.micros[i];
-    for (const auto& bucket : requests.latency[i]) out << ' ' << bucket.load(std::memory_order_relaxed);
-    out << '\n';
-  }
-  return env->NewStringUTF(out.str().c_str());
+                                                                          jlong handle) {
+  return env->NewStringUTF(RequestText(AsStore(handle)->requests).c_str());
 }
 
 // Returns once the memtables are SST files, which rocksdb-cloud uploads when they close, and the
@@ -344,15 +347,17 @@ JNIEXPORT void JNICALL Java_org_sibench_adapters_CloudRocksStore_flush(JNIEnv* e
   if (!status.ok()) ThrowIo(env, status.ToString());
 }
 
-JNIEXPORT void JNICALL Java_org_sibench_adapters_CloudRocksStore_close(JNIEnv* env, jclass,
+JNIEXPORT jstring JNICALL Java_org_sibench_adapters_CloudRocksStore_closeAndReport(JNIEnv* env, jclass,
                                                                        jlong handle) {
   Store* store = AsStore(handle);
   Status status = store->db->Close();
   delete store->db;
   store->env.reset();
   store->fs.reset();
+  const std::string final_requests = RequestText(store->requests);
   delete store;
-  if (!status.ok()) ThrowIo(env, status.ToString());
+  if (!status.ok()) { ThrowIo(env, status.ToString()); return nullptr; }
+  return env->NewStringUTF(final_requests.c_str());
 }
 
 }  // extern "C"

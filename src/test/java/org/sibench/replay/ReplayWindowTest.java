@@ -92,6 +92,10 @@ public class ReplayWindowTest {
             assertTrue(readerExited.get());
             assertEquals(operations.subList(1, 4), received);
             var report = replay.describe();
+            var transactions = (Map<?, ?>) report.get("transactions");
+            var latency = (Map<?, ?>) transactions.get("latency");
+            assertEquals(1L, latency.get("count"));
+            assertEquals(2000.0, (Double) latency.get("mean_ms"), 0);
             assertEquals(1L, report.get("last_resolved_version"));
             assertEquals(1L, report.get("last_completed_transaction_id"));
             assertEquals(2L, report.get("private_context_reads"));

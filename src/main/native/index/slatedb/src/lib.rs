@@ -929,20 +929,18 @@ pub extern "system" fn Java_org_sibench_adapters_SlateDbStore_nativeRequests(
     })
 }
 #[no_mangle]
-pub extern "system" fn Java_org_sibench_adapters_SlateDbStore_nativeClose(
+pub extern "system" fn Java_org_sibench_adapters_SlateDbStore_nativeCloseAndReport(
     env: JNIEnv,
     _: JClass,
     id: jlong,
-) {
-    call(env, |_| {
+) -> jstring {
+    call(env, |env| {
         let value = stores()
             .write()
             .map_err(|_| "Native state lock poisoned")?
-            .remove(&id);
-        if let Some(value) = value {
-            value.close()?;
-        }
-        Ok(())
+            .remove(&id).ok_or("Unknown native store")?;
+        value.close()?;
+        env.new_string(value.requests.text()).map(|s| s.into_raw()).map_err(error)
     })
 }
 #[no_mangle]

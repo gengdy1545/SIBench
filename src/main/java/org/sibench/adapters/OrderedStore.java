@@ -54,6 +54,11 @@ interface OrderedStore extends AutoCloseable {
      */
     java.util.Map<String, long[]> objectRequests() throws IOException;
 
+    /** Final counters captured after native close; null when the backend cannot expose them. */
+    default java.util.Map<String, long[]> closedObjectRequests() {
+        return null;
+    }
+
     /**
      * Scope and unavailable quantities for the object-request counters; no network work is
      * performed.

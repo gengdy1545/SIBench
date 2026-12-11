@@ -296,6 +296,24 @@ public class ServiceReplayTest {
                 "duration_limit",
                 dispatch.getAsJsonObject("workload_window").get("stop_reason").getAsString());
         assertEquals(0.0, workload.get("operations_per_second").getAsDouble(), 0);
+        var events =
+                Files.readAllLines(report.resolveSibling(report.getFileName() + ".events.jsonl"))
+                        .stream()
+                        .map(line -> com.google.gson.JsonParser.parseString(line).getAsJsonObject())
+                        .toList();
+        assertEquals("replay_complete", events.get(events.size() - 1).get("event").getAsString());
+        long previous = -1;
+        int phaseEnds = 0;
+        for (var event : events) {
+            assertTrue(event.get("sequence").getAsLong() > previous);
+            previous = event.get("sequence").getAsLong();
+            if (event.get("event").getAsString().equals("phase_end")) {
+                phaseEnds++;
+                assertEquals(
+                        2, event.getAsJsonObject("client").get("completed_operations").getAsInt());
+            }
+        }
+        assertEquals(2, phaseEnds);
         assertEquals(1, dispatch.getAsJsonObject("search_latency").get("count").getAsInt());
         var manifest =
                 com.google.gson.JsonParser.parseString(

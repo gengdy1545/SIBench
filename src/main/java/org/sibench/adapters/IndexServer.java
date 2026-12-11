@@ -252,7 +252,7 @@ public final class IndexServer implements AutoCloseable {
         if (server.isTerminated() && executor.backendMayClose()) {
             backendClosed = true;
             try {
-                backend.close();
+                executor.closeBackend();
             } catch (IOException | RuntimeException error) {
                 if (failure == null) throw error;
                 if (failure instanceof IndexExecutor.StatisticsFailure) {
