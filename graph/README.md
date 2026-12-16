@@ -86,6 +86,10 @@ Put each saved `report.json` and its `report.json.index-manifest.json` sidecar u
 configuration](config/replay_performance_config.py) defines deployment directories and plotted
 metrics. The plotter checks that each sidecar matches its report's `index_manifest_sha256`, then
 report status, metric values and comparison identities across deployments for each Trace.
+The index manifest must identify the replay as `standalone` or `observed`. For an observed
+run, copy the published report with `observations/outcome.json` at the same relative path.
+The plotter requires a passing outcome with the same observation ID and report SHA-256.
+Missing or unrelated outcomes invalidate the comparison.
 Full replay requires equal final version coverage. Timed replay requires equal workload limits
 and complete duration windows, but permits different consumed prefixes of the same input. Early
 EOF and inconsistent window/tail accounting are rejected. Timed workload throughput counts only

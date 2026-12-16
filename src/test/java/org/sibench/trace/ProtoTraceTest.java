@@ -16,6 +16,56 @@ public class ProtoTraceTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
     @Test
+    public void prefixReadRejectsAReplacedBlockBeforeDeliveringOperations() throws Exception {
+        Path directory = temporary.getRoot().toPath();
+        Path workload = directory.resolve("workload.pb.zst");
+        var original = writeSearch(workload, 42);
+        var manifest =
+                new com.google.gson.Gson()
+                        .toJsonTree(
+                                Map.of(
+                                        "proto_files",
+                                                Map.of("workload", ProtoTrace.file(original)),
+                                        "workload_trace_sha256",
+                                                ProtoTrace.identity(original.logicalSha256(), 1)))
+                        .getAsJsonObject();
+        var source = ProtoTrace.source(directory, manifest, "workload", true);
+        assertEquals(1, source.read(operation -> {}));
+        assertEquals(1, source.read(operation -> {}));
+
+        Path replacement = directory.resolve("replacement.pb.zst");
+        var changed = writeSearch(replacement, 43);
+        ProtoTrace.read(replacement, changed.sha256(), changed.logicalSha256(), operation -> {});
+        Files.move(replacement, workload, StandardCopyOption.REPLACE_EXISTING);
+        var failure =
+                assertThrows(
+                        IOException.class,
+                        () ->
+                                source.read(
+                                        operation ->
+                                                fail(
+                                                        "An unchecked block reached the prefix consumer")));
+        assertTrue(failure.getMessage().contains("block differs from preflight"));
+    }
+
+    private static ProtoTrace.Writer writeSearch(Path path, int key) throws IOException {
+        var writer = new ProtoTrace.Writer(path, true);
+        try (writer) {
+            writer.accept(
+                    IndexOperationTrace.search(
+                                    1,
+                                    1,
+                                    0,
+                                    IndexOperationTrace.Range.equal(IndexKey.ofInt(key)),
+                                    0,
+                                    1,
+                                    IndexOperationTrace.SNAPSHOT_SEARCH)
+                            .withWorkUnitId(1));
+        }
+        return writer;
+    }
+
+    @Test
     public void closeFailureCannotReplaceTheUnfinishedSourceError() throws Exception {
         var writer =
                 new ProtoTrace.Writer(

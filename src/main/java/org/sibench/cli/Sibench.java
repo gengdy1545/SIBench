@@ -216,7 +216,7 @@ public final class Sibench {
                             }),
                     new Command(
                             "replay-service",
-                            "REPLAY_CONFIG BENCHMARK REPORT",
+                            "REPLAY_CONFIG BENCHMARK REPORT [OBSERVATION_ID]",
                             "Replay a Trace against the gRPC index service in target.service",
                             (root, a, out, err) -> {
                                 var document = SibenchConfig.read(root.resolve(a.get(0)));
@@ -225,7 +225,11 @@ public final class Sibench {
                                                         root, document, a.get(1)),
                                                 ReplayConfig.from(document),
                                                 ServiceTarget.of(document),
-                                                root.resolve(a.get(2)))
+                                                root.resolve(a.get(2)),
+                                                a.size() == 4
+                                                        ? java.util.Optional.of(
+                                                                java.util.UUID.fromString(a.get(3)))
+                                                        : java.util.Optional.empty())
                                         .get("result");
                             }),
                     new Command(

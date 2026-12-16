@@ -42,20 +42,25 @@ final class ReplayTelemetry implements AutoCloseable {
             output.close();
             throw error;
         }
-        sampler.scheduleWithFixedDelay(
-                () -> {
-                    try {
-                        event("sample");
-                    } catch (IOException | RuntimeException error) {
-                        synchronized (this) {
-                            if (failure == null)
-                                failure = new IOException("Replay sampling failed", error);
-                        }
-                    }
-                },
-                5,
-                5,
-                TimeUnit.SECONDS);
+        sampler.scheduleWithFixedDelay(this::sample, 5, 5, TimeUnit.SECONDS);
+    }
+
+    synchronized void sample() {
+        if (closed || failure != null) return;
+        try {
+            event("sample");
+        } catch (IOException | RuntimeException error) {
+            if (failure == null) failure = new IOException("Replay sampling failed", error);
+        }
+    }
+
+    synchronized void admissionStopped() throws IOException {
+        event("admission_stopped");
+    }
+
+    synchronized void complete() throws IOException {
+        event("replay_complete");
+        close();
     }
 
     synchronized void start(String name, ReplayProjection source) throws IOException {
@@ -70,7 +75,7 @@ final class ReplayTelemetry implements AutoCloseable {
         phase = "between_phases";
     }
 
-    synchronized void event(String kind) throws IOException {
+    private void event(String kind) throws IOException {
         if (failure != null) throw failure;
         if (closed) throw new IOException("Replay telemetry is closed");
         long started = System.nanoTime();
@@ -82,7 +87,7 @@ final class ReplayTelemetry implements AutoCloseable {
         line.put("monotonic_nanos", started);
         line.put("elapsed_seconds", (started - origin) / 1e9);
         if (projection != null) line.put("client", projection.telemetry());
-        line.put("jvm", org.sibench.timing.JvmMetrics.sample());
+        line.put("jvm", org.sibench.state.JvmMetrics.sample());
         line.put("capture_seconds", (System.nanoTime() - started) / 1e9);
         try {
             output.write(new GsonBuilder().serializeNulls().create().toJson(line));
@@ -95,18 +100,11 @@ final class ReplayTelemetry implements AutoCloseable {
     }
 
     @Override
-    public void close() throws IOException {
-        sampler.shutdownNow();
-        synchronized (this) {
-            if (closed) return;
-            closed = true;
-            try {
-                output.close();
-            } catch (IOException error) {
-                if (failure == null) failure = error;
-                else failure.addSuppressed(error);
-            }
-            if (failure != null) throw failure;
-        }
+    public synchronized void close() throws IOException {
+        if (closed) return;
+        closed = true;
+        // A sampling task already waiting for this monitor will observe closed before writing.
+        sampler.shutdown();
+        output.close();
     }
 }

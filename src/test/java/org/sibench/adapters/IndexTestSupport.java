@@ -10,6 +10,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
@@ -212,7 +213,11 @@ public final class IndexTestSupport {
         try (var backend = VersionedIndexBackend.create(index, value);
                 var server = start(0, backend)) {
             return ServiceReplay.run(
-                    trace, config, new ServiceTarget("127.0.0.1:" + server.port(), value), report);
+                    trace,
+                    config,
+                    new ServiceTarget("127.0.0.1:" + server.port(), value),
+                    report,
+                    Optional.empty());
         }
     }
 

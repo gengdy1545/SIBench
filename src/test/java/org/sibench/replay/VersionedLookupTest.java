@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import org.junit.Test;
 import org.sibench.trace.IndexKey;
 import org.sibench.trace.IndexOperationTrace;
@@ -77,9 +78,19 @@ public class VersionedLookupTest {
                 var replay =
                         new ReplayProjection(
                                 new ReplayConfig(
-                                        false, 0, 0, 0, 0, 1, 4096, 60, batchSize, 1 << 20),
-                                true,
-                                model::acceptCommitted);
+                                        false,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        1,
+                                        4096,
+                                        60,
+                                        batchSize,
+                                        1 << 20,
+                                        Optional.empty()),
+                                ReplayProjection.Phase.WORKLOAD,
+                                ReplayTarget.immediate(model::acceptCommitted));
                 model.accept(TestOps.op(0, 1, 3, 0, 0, 2, 0, 3, 0, 52, 0, 0, 0));
                 commit(replay, 100, row(3, 1, 100, 0, 50, 3, 1));
                 commit(replay, 110, row(3, 1, 110, 1, 50, 3, 1));
@@ -154,9 +165,9 @@ public class VersionedLookupTest {
             var model = new IndexReferenceReplay(rowIds, true);
             var replay =
                     new ReplayProjection(
-                            new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
-                            true,
-                            model::acceptCommitted);
+                            ReplayTestSupport.fullReplay(true),
+                            ReplayProjection.Phase.WORKLOAD,
+                            ReplayTarget.immediate(model::acceptCommitted));
             org.sibench.trace.TransferIndexFixtures.expandRow(
                     TestOps.op(0, 1, 5, 0, 0, 1, 0, 5, 0, 50, 10, 20, 0), model::accept);
             commit(replay, 100, row(5, 1, 100, 1, 50, 3, 1), row(5, 2, 100, 2, 51, 3, 2));
@@ -192,17 +203,17 @@ public class VersionedLookupTest {
                                 0, 5, 1, Range.equal(IndexKey.ofInt(10)), 99, 0, 0))) {
             var rejected =
                     new ReplayProjection(
-                            new ReplayConfig(false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
-                            true,
-                            o -> {});
+                            ReplayTestSupport.fullReplay(false),
+                            ReplayProjection.Phase.WORKLOAD,
+                            ReplayTarget.immediate(o -> {}));
             commit(rejected, 100);
             assertThrows(IOException.class, () -> rejected.accept(invalid));
         }
         var replay =
                 new ReplayProjection(
-                        new ReplayConfig(false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
-                        true,
-                        o -> {});
+                        ReplayTestSupport.fullReplay(false),
+                        ReplayProjection.Phase.WORKLOAD,
+                        ReplayTarget.immediate(o -> {}));
         commit(replay, 100);
         replay.accept(snapshot(5, 1, 10, 99, 0));
         replay.accept(
@@ -247,7 +258,17 @@ public class VersionedLookupTest {
                                     baseline,
                                     workload,
                                     new ReplayConfig(
-                                            secondary, 0, 0, 0, 0, 1, 4096, 60, batchSize, 1 << 20),
+                                            secondary,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                            1,
+                                            4096,
+                                            60,
+                                            batchSize,
+                                            1 << 20,
+                                            Optional.empty()),
                                     directory.resolve(
                                             "report-" + secondary + "-" + batchSize + ".json"));
                     var modes = (List<?>) result.get("results");

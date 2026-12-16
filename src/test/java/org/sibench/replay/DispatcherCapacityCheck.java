@@ -4,6 +4,7 @@ import com.google.gson.GsonBuilder;
 import java.io.IOException;
 import java.nio.file.*;
 import java.util.Map;
+import java.util.Optional;
 import org.sibench.trace.IndexKey;
 import org.sibench.trace.IndexOperationTrace;
 
@@ -12,13 +13,14 @@ public final class DispatcherCapacityCheck {
     public static void main(String[] args) throws Exception {
         long count = Long.parseLong(args[0]);
         Path report = Path.of(args[1]);
-        var config = new ReplayConfig(true, 0, 0, 0, 0, 64, 4096, 60, 1, 1 << 20);
+        var config = new ReplayConfig(true, 0, 0, 0, 0, 64, 4096, 60, 1, 1 << 20, Optional.empty());
         long[] received = {0};
         long start = System.nanoTime();
         Map<String, Object> result;
         try (var dispatcher =
                 new ReplayDispatcher(
                         config,
+                        ReplayProjection.Phase.BASELINE,
                         client ->
                                 (sequence, operation, stored) -> {
                                     if (sequence != ++received[0]
@@ -29,7 +31,7 @@ public final class DispatcherCapacityCheck {
                                                 "Generated operation was lost, reordered or changed");
                                     return ReplayTarget.SendHandle.completed();
                                 },
-                        0)) {
+                        System::nanoTime)) {
             for (long i = 1; i <= count; i++) {
                 var operation =
                         new IndexOperationTrace.Operation(

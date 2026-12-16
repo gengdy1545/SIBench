@@ -18,6 +18,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.TreeMap;
 import java.util.zip.GZIPOutputStream;
 import org.sibench.adapters.IndexBackend;
@@ -75,7 +76,8 @@ public final class TraceAccesses {
                                 4096,
                                 60,
                                 1,
-                                1 << 20));
+                                1 << 20,
+                                Optional.empty()));
         Files.createDirectories(output);
         Files.deleteIfExists(output.resolve("summary.json"));
         var workingRoot = Path.of("build/sibench/analysis");

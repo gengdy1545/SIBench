@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.Optional;
 import org.junit.Test;
 import org.sibench.trace.IndexOperationTrace;
 import org.sibench.trace.IndexOperationTrace.Operation;
@@ -48,10 +49,22 @@ public class ReferenceReplayTest {
                             ReferenceReplayFixture.run(
                                     baseline,
                                     workload,
-                                    new ReplayConfig(false, 1, 3, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                                    new ReplayConfig(
+                                            false,
+                                            1,
+                                            3,
+                                            0,
+                                            0,
+                                            1,
+                                            4096,
+                                            60,
+                                            1,
+                                            1 << 20,
+                                            Optional.empty()),
                                     report));
             assertFalse(Files.exists(report));
-            var config = new ReplayConfig(false, 1, 2, 0, 0, 1, 4096, 60, 1, 1 << 20);
+            var config =
+                    new ReplayConfig(false, 1, 2, 0, 0, 1, 4096, 60, 1, 1 << 20, Optional.empty());
             var checked = ReferenceReplayFixture.check(baseline, workload, config);
             assertEquals("trace_integrity_and_supply_valid", checked.get("status"));
             assertEquals(7L, ((Map<?, ?>) checked.get("workload")).get("last_resolved_version"));
@@ -106,8 +119,9 @@ public class ReferenceReplayTest {
             }
             for (boolean secondary : new boolean[] {true, false}) {
                 var groupedConfig =
-                        new ReplayConfig(secondary, 0, 0, 0, 0, 2, 4096, 60, 3, 1 << 20);
-                var rawConfig = new ReplayConfig(secondary, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20);
+                        new ReplayConfig(
+                                secondary, 0, 0, 0, 0, 2, 4096, 60, 3, 1 << 20, Optional.empty());
+                var rawConfig = ReplayTestSupport.fullReplay(secondary);
                 var grouped =
                         ReferenceReplayFixture.run(
                                 baseline,
@@ -148,7 +162,8 @@ public class ReferenceReplayTest {
                                                 4096,
                                                 60,
                                                 1,
-                                                1 << 20)));
+                                                1 << 20,
+                                                Optional.empty())));
             }
         } finally {
             try (var paths = Files.walk(directory)) {

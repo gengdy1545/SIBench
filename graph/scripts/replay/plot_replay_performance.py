@@ -2,8 +2,6 @@
 """Plot load and workload throughput and read/write RPC latency per Trace and backend from replay reports."""
 
 import csv
-import hashlib
-import json
 import math
 from pathlib import Path
 import sys
@@ -16,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "trace"))
 from _common import resolve_path, save_figure, trace_argument_parser, trace_entries
 from graph.config import global_config
 from graph.config import replay_performance_config as style
+from scripts.replay_report import load_published
 
 
 def load_results(results, traces, backends, metrics):
@@ -27,49 +26,10 @@ def load_results(results, traces, backends, metrics):
             path = results / trace["name"] / backend["name"] / "report.json"
             if not path.is_file():
                 raise FileNotFoundError(f"Missing replay report: {path}")
-            data = path.read_bytes()
-            report = json.loads(data)
-            if report.get("status") != "passed":
-                raise ValueError(f"Replay did not pass: {path}")
-            manifest_path = path.with_name(path.name + ".index-manifest.json")
-            manifest_data = manifest_path.read_bytes()
-            # The report names its sidecar's digest; a sidecar from another replay must not pass.
-            if report.get("index_manifest_sha256") != hashlib.sha256(manifest_data).hexdigest():
-                raise ValueError(f"Index manifest does not belong to its report: {manifest_path}")
-            manifest = json.loads(manifest_data)
-            # These are emitted by the common replay path, not inferred from directory labels.
-            fields = ("index_binding", "workload_trace_sha256", "baseline_trace_sha256",
-                      "last_source_version", "value_kind", "write_ack", "wal", "replay_configuration")
-            identity = {key: manifest[key] for key in fields}
-            if any(identity[key] is None for key in fields):
-                raise ValueError(f"Incomplete comparison identity: {manifest_path}")
-            limit = identity["replay_configuration"].get("workload_limit")
-            window = report["result"]["workload"]["dispatch"].get("workload_window")
-            if limit is not None:
-                if (not window or window.get("stop_reason") != "duration_limit"
-                        or window.get("window_seconds") != limit["duration_seconds"]
-                        or window.get("duration_seconds") != limit["duration_seconds"]
-                        or window.get("drain_timeout_seconds") != limit["drain_timeout_seconds"]):
-                    raise ValueError(f"Incomplete or inconsistent timed workload: {path}")
-                workload = report["result"]["workload"]
-                dispatch = workload["dispatch"]
-                if (identity["last_source_version"] != dispatch["last_resolved_version"]
-                        or window["completed_operations"] + window["completed_after_window_operations"]
-                        != dispatch["completed_operations"]
-                        or dispatch["completed_operations"] != workload["operations"]
-                        or workload["operations_per_second"]
-                        != window["completed_operations"] / window["window_seconds"]):
-                    raise ValueError(f"Inconsistent timed coverage or throughput: {path}")
-                # A faster backend consumes a later prefix of the same immutable input.
-                del identity["last_source_version"]
-            elif window is not None:
-                raise ValueError(f"Timed metrics without a runtime limit: {path}")
+            report, identity, digest = load_published(path)
             if comparable is not None and identity != comparable:
-                raise ValueError(f"Incomparable Trace, replay configuration or ACK policy: {manifest_path}")
+                raise ValueError(f"Incomparable Trace, replay configuration or ACK policy: {path}")
             comparable = identity
-            for phase in ("baseline", "workload"):
-                if report["result"][phase]["dispatch"].get("latency_unit") != "rpc":
-                    raise ValueError(f"Replay latency must be measured per RPC: {path}")
             values = {}
             for metric in metrics:
                 node = report["result"]
@@ -88,7 +48,7 @@ def load_results(results, traces, backends, metrics):
                         or (metric["scale"] == "log" and value == 0)):
                     raise ValueError(f"Invalid replay metric {metric['name']}: {path}")
                 values[metric["name"]] = value
-            table[(trace["name"], backend["name"])] = (values, hashlib.sha256(data).hexdigest())
+            table[(trace["name"], backend["name"])] = (values, digest)
     return table
 
 

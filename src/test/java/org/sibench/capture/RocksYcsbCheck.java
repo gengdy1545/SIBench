@@ -7,6 +7,7 @@ import java.nio.file.*;
 import java.util.*;
 import org.junit.Test;
 import org.sibench.generation.*;
+import org.sibench.replay.ReplayTestSupport;
 import org.sibench.schema.SourceSchema;
 
 /** API counterexamples independent of the upstream workload's random choices. */
@@ -184,7 +185,7 @@ public class RocksYcsbCheck {
         }
         org.sibench.replay.ReferenceReplay.run(
                 root.resolve("trace"),
-                new org.sibench.replay.ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                ReplayTestSupport.fullReplay(true),
                 root.resolve("reference.json"));
     }
 }

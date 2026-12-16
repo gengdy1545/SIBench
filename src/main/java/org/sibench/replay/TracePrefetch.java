@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import org.sibench.adapters.proto.TraceRecord;
 import org.sibench.trace.IndexOperationTrace;
 import org.sibench.trace.IndexOperationTrace.Operation;
@@ -23,11 +24,13 @@ final class TracePrefetch implements IndexOperationTrace.Consumer, AutoCloseable
 
     private final ArrayBlockingQueue<Batch> ready = new ArrayBlockingQueue<>(2);
     private final Thread reader;
+    private final ReplayWindow window;
     private final List<Event> batch = new ArrayList<>(BATCH_RECORDS);
     private long bytes, operations;
     private volatile boolean cancelled;
 
-    private TracePrefetch(IndexOperationTrace.Source source) {
+    private TracePrefetch(IndexOperationTrace.Source source, ReplayWindow window) {
+        this.window = window;
         reader =
                 new Thread(
                         () -> {
@@ -53,12 +56,15 @@ final class TracePrefetch implements IndexOperationTrace.Consumer, AutoCloseable
                             }
                         },
                         "sibench-trace-reader");
+        // A timed-out read owns only its source and queue. It cannot call the dispatcher
+        // or keep a failed replay JVM alive if the underlying I/O ignores interruption.
+        if (window != null) reader.setDaemon(true);
         reader.start();
     }
 
     static long read(IndexOperationTrace.Source source, IndexOperationTrace.Consumer consumer)
             throws IOException {
-        return read(source, consumer, () -> true);
+        return read(source, consumer, () -> true, null);
     }
 
     @FunctionalInterface
@@ -70,14 +76,15 @@ final class TracePrefetch implements IndexOperationTrace.Consumer, AutoCloseable
     static long read(
             IndexOperationTrace.Source source,
             IndexOperationTrace.Consumer consumer,
-            Admission admission)
+            Admission admission,
+            ReplayWindow window)
             throws IOException {
-        try (var input = new TracePrefetch(source)) {
+        try (var input = new TracePrefetch(source, window)) {
             while (true) {
                 if (!admission.continueReading()) return -1;
                 Batch next;
                 try {
-                    next = input.ready.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    next = input.ready.poll(100, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException error) {
                     Thread.currentThread().interrupt();
                     throw new IOException(
@@ -144,17 +151,27 @@ final class TracePrefetch implements IndexOperationTrace.Consumer, AutoCloseable
     }
 
     @Override
-    public void close() {
+    public void close() throws IOException {
         cancelled = true;
         reader.interrupt();
         boolean interrupted = false;
-        while (reader.isAlive()) {
-            try {
-                reader.join();
-            } catch (InterruptedException error) {
-                interrupted = true;
+        try {
+            while (reader.isAlive()) {
+                try {
+                    if (window == null) reader.join();
+                    else {
+                        long remaining = window.remaining();
+                        if (remaining <= 0)
+                            throw new IOException(
+                                    "Workload drain timeout: Trace reader did not exit");
+                        TimeUnit.NANOSECONDS.timedJoin(reader, remaining);
+                    }
+                } catch (InterruptedException error) {
+                    interrupted = true;
+                }
             }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
         }
-        if (interrupted) Thread.currentThread().interrupt();
     }
 }

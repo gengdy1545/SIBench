@@ -4,11 +4,13 @@ import static org.junit.Assert.*;
 
 import java.sql.Connection;
 import java.util.List;
+import java.util.Optional;
 import org.junit.Test;
 import org.sibench.generation.NativeHistory;
 import org.sibench.generation.PostgresFixture;
 import org.sibench.replay.ReplayConfig;
 import org.sibench.replay.ReplayProjection;
+import org.sibench.replay.ReplayTarget;
 import org.sibench.trace.IndexCatalog;
 
 public class NativeBaselineTest extends PostgresFixture {
@@ -41,16 +43,18 @@ public class NativeBaselineTest extends PostgresFixture {
                             new IndexCatalog.Definition(
                                     2, "second", 0, "second_primary", "id", "int"));
             long[] counts = new long[2];
-            var config = new ReplayConfig(true, 0, 0, 0, 0, 2, 16, 2, 1, 1 << 20);
+            var config = new ReplayConfig(true, 0, 0, 0, 0, 2, 16, 2, 1, 1 << 20, Optional.empty());
             try (var replay =
                     new ReplayProjection(
                             config,
-                            false,
-                            operation -> {
-                                assertEquals(
-                                        operation.table() == 1 ? 1 : 2, operation.workUnitId());
-                                counts[operation.table() - 1]++;
-                            })) {
+                            ReplayProjection.Phase.BASELINE,
+                            ReplayTarget.immediate(
+                                    operation -> {
+                                        assertEquals(
+                                                operation.table() == 1 ? 1 : 2,
+                                                operation.workUnitId());
+                                        counts[operation.table() - 1]++;
+                                    }))) {
                 assertEquals(
                         java.util.Map.of("first", 4096L, "second", 1L),
                         NativeBaseline.write(

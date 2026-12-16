@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.DigestInputStream;
 import java.security.DigestOutputStream;
+import java.security.MessageDigest;
 import java.util.*;
 import java.util.zip.CRC32C;
 import org.sibench.adapters.IndexExecution;
@@ -38,6 +39,15 @@ public final class ProtoTrace {
      */
     public static IndexOperationTrace.Source source(
             Path directory, com.google.gson.JsonObject manifest, String name) throws IOException {
+        return source(directory, manifest, name, false);
+    }
+
+    /**
+     * When a caller can stop early, bind each block of subsequent reads to a complete first read.
+     */
+    public static IndexOperationTrace.Source source(
+            Path directory, com.google.gson.JsonObject manifest, String name, boolean verifyPrefix)
+            throws IOException {
         if (!manifest.has("proto_files") || !manifest.get("proto_files").isJsonObject())
             throw new IOException("Missing proto Trace file inventory");
         var inventory = manifest.getAsJsonObject("proto_files");
@@ -55,12 +65,71 @@ public final class ProtoTrace {
                 .equals(manifest.get(name + "_trace_sha256").getAsString()))
             throw new IOException("Proto Trace inventory identity mismatch: " + name);
         String physical = file.get("sha256").getAsString();
-        return consumer -> {
-            long actual = read(directory.resolve(name + ".pb.zst"), physical, logical, consumer);
+        var trace =
+                new TraceFile(directory.resolve(name + ".pb.zst"), physical, logical, operations);
+        return verifyPrefix ? new VerifiedPrefix(trace) : consumer -> trace.read(consumer, null);
+    }
+
+    private record TraceFile(Path path, String physical, String logical, long operations) {
+        long read(IndexOperationTrace.Consumer consumer, BlockCheck blocks) throws IOException {
+            long actual = ProtoTrace.read(path, physical, logical, consumer, blocks);
             if (actual != operations)
                 throw new IOException("Proto Trace file operation count mismatch");
             return actual;
-        };
+        }
+    }
+
+    @FunctionalInterface
+    private interface BlockCheck {
+        void accept(int records, int length, int checksum, byte[] encoded) throws IOException;
+    }
+
+    private static final class VerifiedPrefix implements IndexOperationTrace.Source {
+        private final TraceFile file;
+        private List<byte[]> verified;
+
+        VerifiedPrefix(TraceFile file) {
+            this.file = file;
+        }
+
+        @Override
+        public synchronized long read(IndexOperationTrace.Consumer consumer) throws IOException {
+            var digest = org.sibench.config.Digests.digest();
+            if (verified == null) {
+                var hashes = new ArrayList<byte[]>();
+                long count =
+                        file.read(
+                                consumer,
+                                (records, length, checksum, bytes) ->
+                                        hashes.add(
+                                                blockHash(
+                                                        digest, records, length, checksum, bytes)));
+                verified = List.copyOf(hashes);
+                return count;
+            }
+            var expected = verified.iterator();
+            return file.read(
+                    consumer,
+                    (records, length, checksum, bytes) -> {
+                        if (!expected.hasNext()
+                                || !MessageDigest.isEqual(
+                                        expected.next(),
+                                        blockHash(digest, records, length, checksum, bytes)))
+                            throw new IOException("Proto Trace block differs from preflight");
+                    });
+        }
+    }
+
+    private static byte[] blockHash(
+            MessageDigest digest, int records, int length, int checksum, byte[] encoded) {
+        digest.update(
+                java.nio.ByteBuffer.allocate(4 * Integer.BYTES)
+                        .putInt(records)
+                        .putInt(encoded.length)
+                        .putInt(length)
+                        .putInt(checksum)
+                        .array());
+        return digest.digest(encoded);
     }
 
     /** Binds the decoded messages and their semantic count without re-encoding requests. */
@@ -403,6 +472,16 @@ public final class ProtoTrace {
             String expectedLogical,
             IndexOperationTrace.Consumer consumer)
             throws IOException {
+        return read(file, expectedPhysical, expectedLogical, consumer, null);
+    }
+
+    private static long read(
+            Path file,
+            String expectedPhysical,
+            String expectedLogical,
+            IndexOperationTrace.Consumer consumer,
+            BlockCheck blocks)
+            throws IOException {
         var physical = org.sibench.config.Digests.digest();
         var decoder = new Decoder();
         var logical = org.sibench.config.Digests.digest();
@@ -433,6 +512,7 @@ public final class ProtoTrace {
                 byte[] encoded = input.readNBytes(compressed);
                 if (encoded.length != compressed)
                     throw new EOFException("Truncated proto Trace block");
+                if (blocks != null) blocks.accept(records, length, checksum, encoded);
                 byte[] plain;
                 try {
                     plain = Zstd.decompress(encoded, length);

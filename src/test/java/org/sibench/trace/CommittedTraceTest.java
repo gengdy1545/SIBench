@@ -11,8 +11,9 @@ import java.util.Map;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
-import org.sibench.replay.ReplayConfig;
 import org.sibench.replay.ReplayProjection;
+import org.sibench.replay.ReplayTarget;
+import org.sibench.replay.ReplayTestSupport;
 
 public class CommittedTraceTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
@@ -168,9 +169,9 @@ public class CommittedTraceTest {
         assertEquals(0, decoded.get(6).expectedCount());
         try (var replay =
                 new ReplayProjection(
-                        new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
-                        true,
-                        ignored -> {})) {
+                        ReplayTestSupport.fullReplay(true),
+                        ReplayProjection.Phase.WORKLOAD,
+                        ReplayTarget.immediate(ignored -> {}))) {
             for (var operation : decoded) replay.accept(operation);
             replay.finish();
             assertEquals(6L, replay.describe().get("effective_requests"));

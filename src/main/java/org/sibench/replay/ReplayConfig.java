@@ -3,6 +3,7 @@ package org.sibench.replay;
 import static org.sibench.config.ConfigValues.*;
 
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import org.sibench.config.SibenchConfig;
 
@@ -18,7 +19,7 @@ public record ReplayConfig(
         long requestTimeoutSeconds,
         int writeBatchOperations,
         int writeBatchBytes,
-        WorkloadLimit workloadLimit) {
+        Optional<WorkloadLimit> workloadLimit) {
     /** A runtime limit, independent of the input-supply budget. Omit for a complete replay. */
     public record WorkloadLimit(long durationSeconds, long drainTimeoutSeconds) {
         public WorkloadLimit {
@@ -37,31 +38,6 @@ public record ReplayConfig(
                     "drain_timeout_seconds",
                     drainTimeoutSeconds);
         }
-    }
-
-    public ReplayConfig(
-            boolean secondaryIndexes,
-            long durationSeconds,
-            long plannedOperationsPerSecond,
-            long warmupOperations,
-            int reservePercent,
-            int clientCount,
-            int maxInFlight,
-            long requestTimeoutSeconds,
-            int writeBatchOperations,
-            int writeBatchBytes) {
-        this(
-                secondaryIndexes,
-                durationSeconds,
-                plannedOperationsPerSecond,
-                warmupOperations,
-                reservePercent,
-                clientCount,
-                maxInFlight,
-                requestTimeoutSeconds,
-                writeBatchOperations,
-                writeBatchBytes,
-                null);
     }
 
     public ReplayConfig {
@@ -83,7 +59,7 @@ public record ReplayConfig(
                 "Duration and planned rate must both be specified");
         require(warmupOperations >= 0, "Warmup operations must not be negative");
         require(
-                workloadLimit == null || warmupOperations == 0,
+                workloadLimit.isEmpty() || warmupOperations == 0,
                 "Timed workloads do not exclude warmup operations");
         require(reservePercent >= 0 && reservePercent <= 100, "Reserve must be between 0 and 100");
         requiredOperations(
@@ -129,14 +105,15 @@ public record ReplayConfig(
             warmup = integer(budget, "warmup_operations");
             reserve = Math.toIntExact(integer(budget, "reserve_percent"));
         }
-        WorkloadLimit limit = null;
+        Optional<WorkloadLimit> limit = Optional.empty();
         if (replay.containsKey("workload_limit")) {
             var value = object(replay, "workload_limit");
             allowKeys(value, Set.of("duration_seconds", "drain_timeout_seconds"), "replay");
             limit =
-                    new WorkloadLimit(
-                            integer(value, "duration_seconds"),
-                            integer(value, "drain_timeout_seconds"));
+                    Optional.of(
+                            new WorkloadLimit(
+                                    integer(value, "duration_seconds"),
+                                    integer(value, "drain_timeout_seconds")));
         }
         return new ReplayConfig(
                 bool(secondary, "enabled"),
@@ -167,7 +144,7 @@ public record ReplayConfig(
     public Map<String, Object> describe() {
         var report = new java.util.LinkedHashMap<String, Object>();
         report.put("strategy", "single_pass");
-        if (workloadLimit != null) report.put("workload_limit", workloadLimit.describe());
+        workloadLimit.ifPresent(limit -> report.put("workload_limit", limit.describe()));
         report.put("secondary_indexes_enabled", secondaryIndexes);
         report.put("client_count", clientCount);
         report.put("client_routing", "sending_unit_round_robin");

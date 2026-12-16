@@ -2,6 +2,7 @@ package org.sibench.replay;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Optional;
 
 /**
  * Replay settings shared by the capacity diagnostics: the Trace's index scope and optional runtime
@@ -28,8 +29,10 @@ final class CapacityConfig {
                     configured.maxInFlight(),
                     configured.requestTimeoutSeconds(),
                     configured.writeBatchOperations(),
-                    configured.writeBatchBytes());
+                    configured.writeBatchBytes(),
+                    Optional.empty());
         }
-        return new ReplayConfig(secondary, 0, 0, 0, 0, clients, 4096, 60, 64, 1 << 20);
+        return new ReplayConfig(
+                secondary, 0, 0, 0, 0, clients, 4096, 60, 64, 1 << 20, Optional.empty());
     }
 }

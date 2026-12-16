@@ -7,6 +7,7 @@ import com.google.gson.GsonBuilder;
 import java.nio.file.*;
 import java.util.*;
 import org.junit.Test;
+import org.sibench.replay.ReplayTestSupport;
 import org.sibench.trace.TraceManifest;
 
 /**
@@ -156,12 +157,12 @@ public class RocksGenerationCheck {
                     "passed",
                     org.sibench.replay.ReferenceReplay.run(
                                     trace,
-                                    new org.sibench.replay.ReplayConfig(
-                                            false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                                    ReplayTestSupport.fullReplay(false),
                                     output.resolve("reference.json"))
                             .get("status"));
             var replay =
-                    new org.sibench.replay.ReplayConfig(false, 0, 0, 0, 0, 2, 64, 10, 1, 1 << 20);
+                    new org.sibench.replay.ReplayConfig(
+                            false, 0, 0, 0, 0, 2, 64, 10, 1, 1 << 20, Optional.empty());
             assertEquals(
                     "passed",
                     org.sibench.adapters.IndexTestSupport.replay(

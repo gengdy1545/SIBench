@@ -1,4 +1,4 @@
-package org.sibench.timing;
+package org.sibench.state;
 
 import java.math.BigInteger;
 import java.util.*;

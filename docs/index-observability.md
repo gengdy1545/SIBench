@@ -2,8 +2,8 @@
 
 Use `scripts/run-index-experiment.py` for one timed index-service experiment. It launches the
 service and replay under systemd, observes their resources, and preserves phase and shutdown
-evidence. Run one instance at a time. The [evaluation protocol](index-evaluation.md) owns the
-workload and backend settings; this document owns measurement collection and interpretation.
+evidence. Run one instance at a time. Use the [evaluation protocol](index-evaluation.md) to match
+workload and backend settings. Keep the effective settings with the run.
 
 The runner requires Linux cgroup v2, a working systemd user manager, Python 3.11 or newer,
 PyYAML, JDK 17, AWS CLI, and the pinned SIBench/JNI builds. Install `ethtool` to collect ENA
@@ -13,6 +13,7 @@ environment script. Never put credentials in the JSON, command arguments, or she
 Systemd user services do not inherit the invoking terminal's `PATH` or shell startup files.
 Use absolute executable paths in the environment script, and add the AWS CLI directory to its
 exported `PATH` for child tools. The script must return nonzero when credential loading fails.
+The runner sends the environment script's stdout to stderr so probe results remain machine-readable.
 Capture and check a credential-export command's status **before** evaluating its output:
 `eval "$(command)"` can hide a failed command behind a successful empty `eval`. The runner sources
 the script with shell error checking enabled; keep credential loading free of shell tracing.
@@ -20,8 +21,10 @@ the script with shell error checking enabled; keep credential loading free of sh
 ## Configure and run
 
 Keep this JSON with the run's immutable runtime and service YAML copies, outside the repository.
-All paths below are absolute placeholders. Fill the resource topology from the host, and replace
+The runner rejects unknown top-level settings. All paths below are absolute placeholders. Fill the resource topology from the host, and replace
 the fresh output, database and object-storage locations for every run.
+Set the runtime replay endpoint to `127.0.0.1` with the port from the service YAML. The runner
+starts and observes the service on the same host as replay.
 
 ```json
 {
@@ -90,19 +93,29 @@ may invoke its configured credential provider. This checks environment readiness
 permissions, credential expiry during a long run, or native backend initialization.
 
 Actual execution requires a clean commit, fresh local outputs and an unused S3 prefix.
-It automatically checks the systemd environment before S3 preflight or EFS
-helper placement. Environment-script hashes and the passing probe report are recorded with run
+The runner checks the systemd environment before S3 preflight or EFS helper placement.
+All S3 freshness checks and inventory pages use the backend's `object_storage.aws.endpoint`
+and region from the runtime YAML. Environment-script hashes and the passing probe report are recorded with run
 configuration. It creates `observations/` beside the report and refuses reuse. All matrix
 entries must share `lock_file` to enforce serial execution. An operator or supervisor can create
-`stop_file` to stop admission. Preserve that stop file and the first failure before considering
-another run. A shutdown deadline never authorizes starting another writer while I/O remains live.
+`stop_file` or send the runner SIGTERM or SIGINT to cancel the run. The runner stops replay
+before the service and attempts helper restoration even if the observation logs fail.
+The runner creates `LOCK_FILE.pending.json` before starting units
+or moving helpers. If shutdown cannot be confirmed, it requests a systemd stop and retains the
+marker to block later runs sharing the lock. Remove the marker only after verifying that the listed
+units and their I/O have stopped and any EFS helpers have been restored. Preserve the run evidence.
 
-Baseline/preflight, startup, overall execution and teardown have separate bounds. The replay
-owns the 1,800-second workload cutoff and 600-second drain. The runner observes post-work
+Baseline/preflight, startup, overall execution and teardown have separate bounds. Each systemd
+unit also has a runtime limit of `overall_seconds` from its own launch and a stop timeout of
+`shutdown_seconds`. A terminal unit without a launcher exit record fails the run as soon as
+the runner observes that state. Replay enforces the
+[workload cutoff and drain allowance](index-service.md#workload-duration) configured in the runtime. The runner observes post-work
 maintenance for the configured fixed duration, without forcing compaction or claiming quiescence.
 Early EOF, failed replay, OOM, lost EFS identity, low disk space, missing required live cgroup
 metrics, sampling gaps beyond `maximum_sample_gap_seconds`, missing final statistics and
-incomplete helper restoration fail the run. No recovery or automatic retry is performed.
+incomplete helper restoration fail the run. OOM checks cover live cgroups, both launcher exit
+snapshots and the final shared service slice, including EFS helper charges. No recovery or
+automatic retry is performed.
 
 ## Optional cost monitoring
 
@@ -110,9 +123,9 @@ Run-local supervisors can use `scripts/index_costs.py` to observe costs with rec
 prices. The module reads the latest complete JSONL record across chunk boundaries, waits for a
 newline on an unfinished record, and reports malformed complete records as unavailable.
 Final observations use the native post-close counters. Cost totals require all component estimates.
-Missing evidence yields a null total and an explicit reason. Cost availability and estimated amounts
-have no effect on experiment execution or the STOP file. The single-run runner accepts
-configurations without `approved_budget_usd`. Existing copies may retain it as historical metadata.
+RocksDB-Cloud estimates require a starting EFS NFS snapshot. Missing evidence or invalid prices
+yield a null total and an explicit reason. Cost availability and estimated amounts
+have no effect on experiment execution or the STOP file.
 
 The estimate uses an assumed factor of two on SDK/logical request counts, NFS wire bytes plus
 per-operation minimums, EC2 elapsed time and seven days of Standard storage on cumulative written
@@ -120,6 +133,18 @@ bytes. Record these assumptions with the prices. This is an approximate accounti
 Prices, request scopes, retained objects and actual billing need independent reconciliation.
 
 ## Evidence
+
+The runner retains raw replay reports and their sidecars under `observations/replay/`. It publishes
+the report and sidecars at the configured output path after the workload, teardown and evidence
+checks pass. It checks the observation ID, build, planned workload limit, sidecar digests,
+baseline result, completed version, operation counts and throughput. Immediately before publication
+it verifies that the accepted files still match their digests. A successful `observations/outcome.json`
+binds the observation ID to the SHA-256 of the published report.
+
+Both statistics and replay events must have contiguous sequence numbers starting
+at zero. Service statistics must run from `initial` through `pre_close`. Replay events must run
+from `replay_start` through `replay_complete`, with `phase_start`, `admission_stopped` and
+`phase_end` for baseline and then workload. Use the published report for comparisons.
 
 | Artifact | Scope |
 | --- | --- |

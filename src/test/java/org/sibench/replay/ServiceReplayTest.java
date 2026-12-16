@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Optional;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -77,9 +78,10 @@ public class ServiceReplayTest {
                         () ->
                                 ServiceReplay.run(
                                         root.resolve("missing-trace"),
-                                        new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                                        ReplayTestSupport.fullReplay(true),
                                         UNREACHABLE,
-                                        report));
+                                        report,
+                                        Optional.empty()));
         assertTrue(error.getMessage().contains("Incomplete Trace"));
         assertFalse(Files.exists(report));
         assertEquals(0, temporary.getRoot().list().length);
@@ -128,28 +130,38 @@ public class ServiceReplayTest {
                     report = input.resolve("replay.json");
             try (var server = IndexTestSupport.start(0, backend)) {
                 var service = new ServiceTarget("127.0.0.1:" + server.port(), ValueKind.ROW_ID);
-                var config = new ReplayConfig(false, 0, 0, 0, 0, 1, 2, 5, 1, 1 << 20);
+                var config =
+                        new ReplayConfig(false, 0, 0, 0, 0, 1, 2, 5, 1, 1 << 20, Optional.empty());
                 if (outcome.equals("passed"))
                     assertEquals(
                             "passed",
-                            ServiceReplay.run(input, config, service, report).get("status"));
+                            ServiceReplay.run(input, config, service, report, Optional.empty())
+                                    .get("status"));
                 else
                     assertThrows(
                             IOException.class,
-                            () -> ServiceReplay.run(input, config, service, report));
+                            () ->
+                                    ServiceReplay.run(
+                                            input, config, service, report, Optional.empty()));
             }
             Path completed = input.resolve("replay.json.baseline.json");
             assertEquals(!outcome.equals("failed-write"), Files.exists(completed));
             assertEquals(outcome.equals("passed"), Files.exists(report));
             Path indexManifest = input.resolve("replay.json.index-manifest.json");
             assertEquals(outcome.equals("passed"), Files.exists(indexManifest));
-            if (outcome.equals("passed"))
+            if (outcome.equals("passed")) {
+                var manifest =
+                        com.google.gson.JsonParser.parseString(Files.readString(indexManifest))
+                                .getAsJsonObject();
+                assertEquals("standalone", manifest.get("execution").getAsString());
+                assertFalse(manifest.has("observation_id"));
                 assertEquals(
                         org.sibench.config.Digests.sha256(indexManifest),
                         com.google.gson.JsonParser.parseString(Files.readString(report))
                                 .getAsJsonObject()
                                 .get("index_manifest_sha256")
                                 .getAsString());
+            }
             if (Files.exists(completed)) {
                 var saved =
                         com.google.gson.JsonParser.parseString(Files.readString(completed))
@@ -263,6 +275,7 @@ public class ServiceReplayTest {
 
                     public void close() {}
                 };
+        var observationId = java.util.UUID.randomUUID();
         try (var server = IndexTestSupport.start(0, backend)) {
             var config =
                     new ReplayConfig(
@@ -276,12 +289,13 @@ public class ServiceReplayTest {
                             5,
                             1,
                             1 << 20,
-                            new ReplayConfig.WorkloadLimit(1, 5));
+                            Optional.of(new ReplayConfig.WorkloadLimit(1, 5)));
             ServiceReplay.run(
                     input,
                     config,
                     new ServiceTarget("127.0.0.1:" + server.port(), ValueKind.ROW_ID),
-                    report);
+                    report,
+                    Optional.of(observationId));
         }
         var saved =
                 com.google.gson.JsonParser.parseString(Files.readString(report)).getAsJsonObject();
@@ -319,6 +333,11 @@ public class ServiceReplayTest {
                 com.google.gson.JsonParser.parseString(
                                 Files.readString(input.resolve("timed.json.index-manifest.json")))
                         .getAsJsonObject();
+        assertEquals("observed", manifest.get("execution").getAsString());
+        assertEquals(observationId.toString(), manifest.get("observation_id").getAsString());
+        assertEquals(
+                org.sibench.config.Digests.sha256(input.resolve("timed.json.baseline.json")),
+                saved.get("baseline_sha256").getAsString());
         assertEquals(1, manifest.get("last_source_version").getAsInt());
         assertEquals(
                 2,
@@ -326,6 +345,30 @@ public class ServiceReplayTest {
                         .getAsJsonObject("workload")
                         .get("last_resolved_version")
                         .getAsInt());
+    }
+
+    @Test(timeout = 5000)
+    public void queuedSampleCannotFollowCompletion() throws Exception {
+        Path report = temporary.getRoot().toPath().resolve("queued.json");
+        try (var telemetry = new ReplayTelemetry(report)) {
+            var ready = new java.util.concurrent.CountDownLatch(1);
+            var sample =
+                    new java.util.concurrent.FutureTask<Void>(
+                            () -> {
+                                ready.countDown();
+                                telemetry.sample();
+                                return null;
+                            });
+            synchronized (telemetry) {
+                new Thread(sample).start();
+                ready.await();
+                telemetry.complete();
+            }
+            sample.get();
+        }
+        var events = Files.readAllLines(report.resolveSibling("queued.json.events.jsonl"));
+        assertEquals(2, events.size());
+        assertTrue(events.get(1).contains("replay_complete"));
     }
 
     @Test
@@ -339,9 +382,21 @@ public class ServiceReplayTest {
                         () ->
                                 ServiceReplay.run(
                                         root.resolve("missing"),
-                                        new ReplayConfig(false, 0, 0, 0, 0, 1, 2, 5, 1, 1 << 20),
+                                        new ReplayConfig(
+                                                false,
+                                                0,
+                                                0,
+                                                0,
+                                                0,
+                                                1,
+                                                2,
+                                                5,
+                                                1,
+                                                1 << 20,
+                                                Optional.empty()),
                                         UNREACHABLE,
-                                        report));
+                                        report,
+                                        Optional.empty()));
         assertTrue(error.getMessage().contains("Baseline report already exists"));
         assertEquals("retained evidence", Files.readString(completed));
     }

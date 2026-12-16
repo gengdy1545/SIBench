@@ -226,7 +226,7 @@ public final class IndexExecutor implements AutoCloseable {
                             execution.writeThreads()));
             line.put("service", service);
             line.put("monotonic_nanos", sampleStarted);
-            line.put("jvm", org.sibench.timing.JvmMetrics.sample());
+            line.put("jvm", org.sibench.state.JvmMetrics.sample());
             line.put(
                     "counter_scope",
                     "cumulative; service histograms include successful and failed completed calls");

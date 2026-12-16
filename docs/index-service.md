@@ -117,7 +117,8 @@ Both values must be between 1 and 86,400 seconds. The monotonic workload clock s
 baseline ACKs and its sidecar, before reading the first workload transaction. At the deadline,
 stop admitting transactions; finish the current transaction and whole read groups, then drain
 outstanding ACKs. Prefetched records are not admitted work. The drain deadline covers this entire
-tail, starting at the cutoff; individual RPC deadlines still apply. Early EOF stops the window
+tail, including cancellation and exit of the Trace reader. If the reader remains blocked at
+the drain deadline, replay fails. Individual RPC deadlines still apply. Early EOF stops the window
 at input exhaustion and starts the same drain allowance. It is reported as `input_exhausted`,
 without looping or idle padding. A failed tail fails replay. Baseline and service lifecycle
 limits remain the supervisor's responsibility.
@@ -178,24 +179,30 @@ above.
 ### Results
 
 Replay checks integrity, full consumption or a timed transaction-complete prefix, binding and
-value encoding, completion and each
-read's expected result count. **Matching counts do not prove values or order**; run [independent
-acceptance](validation.md#service-values) for that.
+value encoding, completion and each read's expected result count. Before delivering workload
+operations in timed mode, replay verifies each block against the complete preflight scan.
+**Matching counts do not prove values or order**; run [independent acceptance](validation.md#service-values)
+for that.
 
 | Output | Meaning |
 | --- | --- |
-| `REPORT` | Workload status, preflight summary, measurements, replay configuration and the SHA-256 of `REPORT.index-manifest.json` |
+| `REPORT` | Workload status, preflight summary, measurements, replay configuration and SHA-256 digests of the baseline report and index manifest |
 | `REPORT.baseline.json` | Written after the baseline is validated and acknowledged; survives a later workload failure |
 | `REPORT.events.jsonl` | Phase events and cumulative client/JVM samples; see [collection and interpretation](index-observability.md) |
 | `REPORT.index-manifest.json` | Index binding, Trace digests, coverage, service description, build and replay configuration, for comparing services |
 
-Use fresh report paths; a report never authorizes resuming a replay. A baseline report proves
-neither stored values nor workload completion.
-
+Use fresh report paths. A baseline report certifies only the baseline checks and ACKs.
+The index manifest records `execution` as `standalone` or `observed`. The
+[experiment runner](index-observability.md#evidence) passes its UUID as the optional
+`OBSERVATION_ID` after the report path in `replay-service`. This requires a timed workload
+and records the UUID as `observation_id` in the manifest. Only the supervisor can confirm
+shutdown and publish a successful outcome.
 
 For timed workloads, `result.workload.dispatch.workload_window` records the stop reason, UTC
 start, monotonic window/total/tail seconds, actual admission-stop time, sent/completed primitive
 operations and RPCs inside and after the cutoff, completed transactions and per-kind counts.
+Live samples count a send once the local transport accepts it. Its API entry time determines
+which side of the cutoff it belongs to, even when transport acceptance comes later.
 `result.workload.operations_per_second` divides successful in-window completions by window seconds;
 `operations` and `seconds` still describe the complete drained prefix. `source_operations`,
 `committed_transactions`, private-context counts and last admitted/completed transaction IDs describe
@@ -340,8 +347,8 @@ validation](validation.md#relive).
 
 ## Compare services fairly
 
-For a staged RocksDB-Cloud/EFS and SlateDB/S3 comparison on the published HyBench and Sysbench
-inputs, use the [primary-index performance evaluation protocol](index-evaluation.md).
+For paired RocksDB-Cloud/EFS and SlateDB/S3 runs on HyBench and Sysbench Traces, use the
+[primary-index performance evaluation protocol](index-evaluation.md).
 
 Use one Trace, value encoding, index selection, replay configuration and outer CPU and memory budget
 for every service. The templates use one AWS region: RocksDB-Cloud on EFS and S3, SlateDB on S3,

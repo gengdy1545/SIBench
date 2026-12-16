@@ -31,6 +31,15 @@ def cgroup_sample(path):
     return {name: read_file(Path(path) / name) for name in CGROUP_FILES}
 
 
+def require_no_oom(role, cgroup):
+    raw = cgroup['memory.events']['value']
+    if raw is None:
+        raise OSError('Required memory.events unavailable: ' + role)
+    counts = dict(line.split() for line in raw.splitlines())
+    if int(counts['oom']) or int(counts['oom_kill']):
+        raise RuntimeError('Memory allocation/OOM event in ' + role)
+
+
 def process_sample(pid):
     root = Path('/proc') / str(pid)
     # Never collect command lines or environments: either may contain credentials.
@@ -139,15 +148,54 @@ class Observer:
         line['capture_seconds'] = (time.monotonic_ns() - started) / 1e9
         self.output.write(json.dumps(line, separators=(',', ':')) + '\n')
         self.output.flush()
-        for group in line['groups'].values():
+        for role, group in line['groups'].items():
             if Path(group['path']).exists():
                 for name in ('cpu.stat', 'memory.current', 'memory.events'):
                     if group['cgroup'][name]['value'] is None:
                         raise OSError('Required live cgroup metric unavailable: ' + group['path'] + '/' + name)
+            if group['cgroup']['memory.events']['value'] is not None:
+                require_no_oom(role, group['cgroup'])
         return line
 
     def close(self):
         self.output.close()
+
+
+def require_measurements(stats, closed, events):
+    """Check both producer lifecycles before deriving intervals or publishing a report."""
+    for name, rows in (('service', stats), ('replay', events)):
+        for number, row in enumerate(rows):
+            if type(row.get('sequence')) is not int or row['sequence'] != number:
+                raise ValueError(f'Invalid {name} sequence at record {number}')
+    if (len(stats) < 2 or stats[0].get('event') != 'initial' or
+            stats[-1].get('event') != 'pre_close' or
+            any(row.get('event') != 'sample' for row in stats[1:-1]) or
+            any(row['statistics']['complete'] is not True or 'error' in row for row in stats) or
+            closed['complete'] is not True):
+        raise ValueError('Incomplete final service / post-close measurements')
+
+    expected = [('replay_start', 'between_phases')]
+    for phase in ('baseline', 'workload'):
+        expected.extend((kind, phase) for kind in ('phase_start', 'admission_stopped', 'phase_end'))
+    expected.append(('replay_complete', 'between_phases'))
+    phase = 'between_phases'
+    step = 0
+    for row in events:
+        kind, label = row['event'], row['phase']
+        if kind == 'sample':
+            if not 0 < step < len(expected) or label != phase:
+                raise ValueError('Unexpected replay sample outside its phase')
+        else:
+            if step == len(expected) or (kind, label) != expected[step]:
+                raise ValueError(f'Unexpected replay event {kind} in {label}')
+            step += 1
+            phase = 'between_phases' if kind == 'phase_end' else label
+        if label != 'between_phases' and not isinstance(row.get('client'), dict):
+            raise ValueError('Missing replay client measurements in ' + label)
+        if label == 'workload' and not row['client'].get('workload_window'):
+            raise ValueError('Missing replay workload window')
+    if step != len(expected):
+        raise ValueError('Incomplete replay phase events')
 
 
 def histogram_interval(before, after):

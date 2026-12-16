@@ -9,6 +9,7 @@ import java.nio.file.*;
 import java.util.*;
 import org.junit.Test;
 import org.sibench.config.*;
+import org.sibench.replay.ReplayTestSupport;
 import org.sibench.schema.SourceSchema;
 import org.sibench.trace.IndexKey;
 import org.sibench.trace.IndexReferenceReplay;
@@ -64,8 +65,7 @@ public class PixelsExperimentCheck {
         var replay =
                 org.sibench.replay.ReferenceReplay.run(
                         prefix.resolve("trace"),
-                        new org.sibench.replay.ReplayConfig(
-                                false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                        ReplayTestSupport.fullReplay(false),
                         prefix.resolve("reference.json"));
         assertEquals("passed", replay.get("status"));
         Path shortInput = run(input, true, true, 0, false, false, "after", 100, true);

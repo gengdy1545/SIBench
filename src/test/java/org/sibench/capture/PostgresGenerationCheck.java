@@ -17,6 +17,7 @@ import org.sibench.capture.postgres.PostgresTrace;
 import org.sibench.config.Engine;
 import org.sibench.generation.NativeHistory;
 import org.sibench.generation.PostgresDatabase;
+import org.sibench.replay.ReplayTestSupport;
 import org.sibench.schema.SourceSchema;
 
 /**
@@ -91,8 +92,7 @@ public class PostgresGenerationCheck {
                 "passed",
                 org.sibench.replay.ReferenceReplay.run(
                                 output.resolve("trace"),
-                                new org.sibench.replay.ReplayConfig(
-                                        true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                                ReplayTestSupport.fullReplay(true),
                                 output.resolve("reference.json"))
                         .get("status"));
         assertFalse(Files.exists(output.resolve("generated/oltp_read_write/database/data")));
@@ -176,8 +176,7 @@ public class PostgresGenerationCheck {
                     "passed",
                     org.sibench.replay.ReferenceReplay.run(
                                     output.resolve("traces/hybench-" + phase),
-                                    new org.sibench.replay.ReplayConfig(
-                                            true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                                    ReplayTestSupport.fullReplay(true),
                                     generated.resolve("reference.json"))
                             .get("status"));
             assertFalse(Files.exists(generated.resolve("database/data")));
@@ -249,8 +248,7 @@ public class PostgresGenerationCheck {
                 "passed",
                 org.sibench.replay.ReferenceReplay.run(
                                 output.resolve("trace"),
-                                new org.sibench.replay.ReplayConfig(
-                                        false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                                ReplayTestSupport.fullReplay(false),
                                 output.resolve("reference.json"))
                         .get("status"));
     }
@@ -280,8 +278,7 @@ public class PostgresGenerationCheck {
                 "passed",
                 org.sibench.replay.ReferenceReplay.run(
                                 output.resolve("trace"),
-                                new org.sibench.replay.ReplayConfig(
-                                        false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                                ReplayTestSupport.fullReplay(false),
                                 output.resolve("reference.json"))
                         .get("status"));
     }
@@ -479,8 +476,7 @@ public class PostgresGenerationCheck {
             assertFalse(Files.exists(output.resolve("trace/INCOMPLETE")));
             org.sibench.replay.ReferenceReplay.run(
                     output.resolve("trace"),
-                    new org.sibench.replay.ReplayConfig(
-                            secondaryIndexes, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                    ReplayTestSupport.fullReplay(secondaryIndexes),
                     output.resolve("reference.json"));
             assertFalse(Files.exists(output.resolve("trace/data")));
         } finally {

@@ -22,13 +22,6 @@ public final class ReplayInput {
             IndexOperationTrace.Source workload,
             Map<String, Object> preflight) {}
 
-    /** Decode ahead of ACK waits; all downstream calls remain on the one replay thread. */
-    public static long read(
-            IndexOperationTrace.Source source, IndexOperationTrace.Consumer consumer)
-            throws IOException {
-        return TracePrefetch.read(source, consumer);
-    }
-
     public static Map<String, Object> check(Path directory, ReplayConfig config)
             throws IOException {
         directory = directory.toRealPath();
@@ -60,7 +53,9 @@ public final class ReplayInput {
             throw new IOException("Source work-unit identity checksum mismatch");
         var catalog = catalog(manifest, units);
         var coverage = new Coverage("workload", catalog, units);
-        var workload = org.sibench.trace.ProtoTrace.source(directory, manifest, "workload");
+        var workload =
+                org.sibench.trace.ProtoTrace.source(
+                        directory, manifest, "workload", config.workloadLimit().isPresent());
         var counts = checkStream(tee(workload, coverage), config, true);
         coverage.finish(manifest);
         if (manifest.get("workload_operations").getAsLong() != (long) counts.get("read_operations"))
@@ -289,7 +284,13 @@ public final class ReplayInput {
     static Map<String, Object> checkStream(
             IndexOperationTrace.Source source, ReplayConfig config, boolean runtime)
             throws IOException {
-        try (var projection = new ReplayProjection(config, runtime, operation -> {})) {
+        try (var projection =
+                new ReplayProjection(
+                        config,
+                        runtime
+                                ? ReplayProjection.Phase.PREFLIGHT
+                                : ReplayProjection.Phase.BASELINE,
+                        ReplayTarget.immediate(operation -> {}))) {
             RunTiming.current().phase(runtime ? "preflight-workload" : "preflight-baseline");
             long records = source.read(projection);
             projection.finish();

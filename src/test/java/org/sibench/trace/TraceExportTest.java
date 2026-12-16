@@ -13,8 +13,8 @@ import java.util.Map;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
-import org.sibench.replay.ReplayConfig;
 import org.sibench.replay.ReplayInput;
+import org.sibench.replay.ReplayTestSupport;
 import org.sibench.schema.SourceSchema;
 
 public class TraceExportTest {
@@ -102,8 +102,8 @@ public class TraceExportTest {
             var manifest =
                     com.google.gson.JsonParser.parseString(Files.readString(path))
                             .getAsJsonObject();
-            var primary = new ReplayConfig(false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20);
-            var all = new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20);
+            var primary = ReplayTestSupport.fullReplay(false);
+            var all = ReplayTestSupport.fullReplay(true);
             assertEquals(
                     "trace_integrity_and_supply_valid",
                     ReplayInput.check(directory, primary).get("status"));
@@ -130,10 +130,7 @@ public class TraceExportTest {
         Path directory = trace(false, 2, false);
         assertEquals(
                 "trace_integrity_and_supply_valid",
-                ReplayInput.check(
-                                directory,
-                                new ReplayConfig(false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20))
-                        .get("status"));
+                ReplayInput.check(directory, ReplayTestSupport.fullReplay(false)).get("status"));
     }
 
     @Test
@@ -144,10 +141,7 @@ public class TraceExportTest {
                                 IOException.class,
                                 () ->
                                         ReplayInput.check(
-                                                directory,
-                                                new ReplayConfig(
-                                                        false, 0, 0, 0, 0, 1, 4096, 60, 1,
-                                                        1 << 20)))
+                                                directory, ReplayTestSupport.fullReplay(false)))
                         .getMessage()
                         .contains("Baseline"));
     }
@@ -188,10 +182,7 @@ public class TraceExportTest {
                                 IOException.class,
                                 () ->
                                         ReplayInput.prepare(
-                                                directory,
-                                                new ReplayConfig(
-                                                        false, 0, 0, 0, 0, 1, 4096, 60, 1,
-                                                        1 << 20)))
+                                                directory, ReplayTestSupport.fullReplay(false)))
                         .getMessage()
                         .contains("watermark"));
     }

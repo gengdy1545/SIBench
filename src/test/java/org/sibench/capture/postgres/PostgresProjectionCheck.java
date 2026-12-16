@@ -15,7 +15,7 @@ import org.junit.rules.TemporaryFolder;
 import org.sibench.config.Engine;
 import org.sibench.generation.NativeHistory;
 import org.sibench.generation.PostgresDatabase;
-import org.sibench.replay.ReplayConfig;
+import org.sibench.replay.ReplayTestSupport;
 import org.sibench.schema.SourceSchema;
 import org.sibench.trace.IndexCatalog;
 import org.sibench.trace.IndexOperationTrace;
@@ -152,7 +152,7 @@ public class PostgresProjectionCheck {
                     "passed",
                     org.sibench.replay.ReferenceReplay.run(
                                     root.resolve("trace"),
-                                    new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                                    ReplayTestSupport.fullReplay(true),
                                     root.resolve("reference.json"))
                             .get("status"));
             var operations = new ArrayList<IndexOperationTrace.Operation>();
@@ -262,7 +262,7 @@ public class PostgresProjectionCheck {
                     "passed",
                     org.sibench.replay.ReferenceReplay.run(
                                     root.resolve("trace"),
-                                    new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                                    ReplayTestSupport.fullReplay(true),
                                     root.resolve("reference.json"))
                             .get("status"));
         } finally {
@@ -423,7 +423,7 @@ public class PostgresProjectionCheck {
                     "passed",
                     org.sibench.replay.ReferenceReplay.run(
                                     root.resolve("trace"),
-                                    new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                                    ReplayTestSupport.fullReplay(true),
                                     root.resolve("reference.json"))
                             .get("status"));
             var operations = new ArrayList<IndexOperationTrace.Operation>();
@@ -593,7 +593,7 @@ public class PostgresProjectionCheck {
                     "passed",
                     org.sibench.replay.ReferenceReplay.run(
                                     root.resolve("trace"),
-                                    new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                                    ReplayTestSupport.fullReplay(true),
                                     root.resolve("reference.json"))
                             .get("status"));
         } finally {
