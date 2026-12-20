@@ -15,7 +15,8 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
     private final boolean secondaryIndexes, sourceTransactions, snapshotOnly;
     private final ReplayDispatcher dispatcher;
 
-    private record Pending(Operation operation, TraceOperation request) {}
+    private record Pending(
+            Operation operation, TraceOperation request, ReplayDispatcher.Offer offer) {}
 
     private final List<Pending> pending = new ArrayList<>();
     private TraceOperation storedRequest;
@@ -79,6 +80,16 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
             ReplayTarget.Factory target,
             boolean snapshotOnly,
             ReplayWindow window) {
+        this(config, sourceTransactions, target, snapshotOnly, window, null);
+    }
+
+    ReplayProjection(
+            ReplayConfig config,
+            boolean sourceTransactions,
+            ReplayTarget.Factory target,
+            boolean snapshotOnly,
+            ReplayWindow window,
+            WriteProbes probes) {
         this.window = window;
         this.snapshotOnly = snapshotOnly;
         this.secondaryIndexes = config.secondaryIndexes();
@@ -88,7 +99,8 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
                         sourceTransactions ? config : config.forBaseline(),
                         target,
                         sourceTransactions ? config.warmupOperations() : 0,
-                        window);
+                        window,
+                        probes);
     }
 
     public boolean includes(Operation operation) {
@@ -175,7 +187,8 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
                 && (!pending.isEmpty() || operation.kind() != IndexOperationTrace.SEARCH)) {
             if (pending.size() >= org.sibench.trace.ProtoTrace.MAX_TRANSACTION_OPERATIONS)
                 throw new IOException("Source transaction exceeds operation buffer limit");
-            pending.add(new Pending(operation, storedRequest));
+            var offer = IndexOperationTrace.isMutation(operation) ? dispatcher.offerWrite() : null;
+            pending.add(new Pending(operation, storedRequest, offer));
             peakPending = Math.max(peakPending, pending.size());
         } else sendOperation(operation);
     }
@@ -272,7 +285,7 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
                 throw new IOException("Invalid committed source boundary");
             if (!searchGroup.isEmpty()) throw new IOException("Search group crosses its commit");
             for (Pending item : pending) {
-                dispatcher.send(item.operation(), item.request());
+                dispatcher.send(item.operation(), item.request(), item.offer());
                 countDispatch(item.operation());
             }
             pending.clear();

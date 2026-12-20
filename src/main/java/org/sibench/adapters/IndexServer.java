@@ -34,13 +34,20 @@ public final class IndexServer implements AutoCloseable {
 
     public static IndexServer start(
             int port, IndexBackend backend, ServiceConfig.Execution execution) throws IOException {
+        return start(port, backend, execution, null);
+    }
+
+    /** Enable a single writer transition only for a dedicated experiment. */
+    public static IndexServer start(
+            int port, IndexBackend backend, ServiceConfig.Execution execution, WriterPhase phase)
+            throws IOException {
         var description = backend.describe();
         description.require(description.valueKind());
         byte[] metadata =
                 new com.google.gson.Gson()
                         .toJson(description)
                         .getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        var executor = new IndexExecutor(backend, execution);
+        var executor = new IndexExecutor(backend, execution, phase);
         var service =
                 new IndexServiceGrpc.IndexServiceImplBase() {
                     private <T> void submit(
@@ -170,6 +177,14 @@ public final class IndexServer implements AutoCloseable {
                                     executor.requireHealthy();
                                     String binding = headers.get(INDEX_BINDING);
                                     String kind = headers.get(VALUE_KIND);
+                                    if ((headers.get(WriterPhase.ADMISSION) != null)
+                                                    != (phase != null)
+                                            || (phase != null && binding == null))
+                                        throw new IOException(
+                                                "Writer phase required on both endpoints");
+                                    if (phase != null)
+                                        executor.requireAdmission(
+                                                headers.get(WriterPhase.ADMISSION));
                                     if (binding != null || kind != null) {
                                         if (!description.valueKind().name().equals(kind))
                                             throw new IOException(
@@ -183,16 +198,22 @@ public final class IndexServer implements AutoCloseable {
                                             new Metadata());
                                     return new ServerCall.Listener<>() {};
                                 }
-                                return next.startCall(described, headers);
+                                if (phase == null) return next.startCall(described, headers);
+                                return Contexts.interceptCall(
+                                        Context.current()
+                                                .withValue(
+                                                        WriterPhase.CALL,
+                                                        headers.get(WriterPhase.ADMISSION)),
+                                        described,
+                                        headers,
+                                        next);
                             }
                         });
         try {
+            var builder = ServerBuilder.forPort(port).addService(bound);
+            if (phase != null) builder.addService(phase.service(executor));
             return new IndexServer(
-                    ServerBuilder.forPort(port)
-                            .addService(bound)
-                            .maxInboundMessageSize(IndexExecution.MAX_MESSAGE_BYTES)
-                            .build()
-                            .start(),
+                    builder.maxInboundMessageSize(IndexExecution.MAX_MESSAGE_BYTES).build().start(),
                     executor,
                     backend);
         } catch (IOException | RuntimeException failure) {

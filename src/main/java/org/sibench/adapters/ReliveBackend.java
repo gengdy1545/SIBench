@@ -18,6 +18,7 @@ import org.relive.ReliveClientConfig;
 import org.sibench.adapters.proto.GetRequest;
 import org.sibench.adapters.proto.Mutation;
 import org.sibench.adapters.proto.ScanRequest;
+import org.sibench.adapters.proto.WriterConfirmation;
 
 /**
  * SIBench's backend over embedded Relive clients in this process. Each of the {@code clients}
@@ -31,6 +32,15 @@ public final class ReliveBackend implements IndexBackend {
     private static final String DATA_END = "01";
 
     private final List<ReliveClient> clients;
+    private final WaitSwitch waitSwitch;
+
+    /** Supplied by a harness compiled against a Relive client with runtime wait control. */
+    @FunctionalInterface
+    public interface WaitSwitch {
+        WriterConfirmation apply(ReliveClient client, String shard, int expectedUs, int newUs)
+                throws IOException;
+    }
+
     private final String shard;
     private final String location;
     private final ValueKind valueKind;
@@ -43,6 +53,12 @@ public final class ReliveBackend implements IndexBackend {
     private volatile Map<String, Object> closed = Map.of();
 
     public ReliveBackend(Path clientConfig, int count, ValueKind value) throws IOException {
+        this(clientConfig, count, value, null);
+    }
+
+    public ReliveBackend(Path clientConfig, int count, ValueKind value, WaitSwitch waitSwitch)
+            throws IOException {
+        this.waitSwitch = waitSwitch;
         if (count < 1) throw new IllegalArgumentException("Relive needs at least one client");
         valueKind = Objects.requireNonNull(value);
         var config = ReliveClientConfig.load(clientConfig);
@@ -69,6 +85,16 @@ public final class ReliveBackend implements IndexBackend {
 
     private ReliveClient client() {
         return clients.get(Math.floorMod(next.getAndIncrement(), clients.size()));
+    }
+
+    @Override
+    public List<WriterConfirmation> beginWorkload(WriterPhase phase) throws IOException {
+        if (waitSwitch == null || phase.writers() != clients.size())
+            throw new IOException("Missing Relive wait control or writer count mismatch");
+        var receipts = new ArrayList<WriterConfirmation>(clients.size());
+        for (var client : clients)
+            receipts.add(waitSwitch.apply(client, shard, phase.loadWaitUs(), phase.replayWaitUs()));
+        return receipts;
     }
 
     @Override

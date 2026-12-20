@@ -13,6 +13,7 @@ import org.sibench.adapters.IndexExecution;
 import org.sibench.adapters.IndexResponse;
 import org.sibench.adapters.IndexServer;
 import org.sibench.adapters.IndexStatus;
+import org.sibench.adapters.WriterPhase;
 import org.sibench.adapters.proto.*;
 
 /** Concurrent data RPCs; logical clients share a bounded pool of persistent channels. */
@@ -29,15 +30,54 @@ public final class GrpcService implements AutoCloseable {
     private boolean closed;
     private volatile IndexDescription description;
     private volatile byte[] descriptionBytes;
+    private String admission;
 
     public GrpcService(
             String endpoint, TraceRequests requests, String binding, long timeoutSeconds) {
+        this(endpoint, requests, binding, timeoutSeconds, null);
+    }
+
+    GrpcService(
+            String endpoint,
+            TraceRequests requests,
+            String binding,
+            long timeoutSeconds,
+            WriterPhase phase) {
+        if (phase != null) admission = phase.attempt().toString();
         if (binding == null || binding.isBlank())
             throw new IllegalArgumentException("A replay needs its trace binding");
         this.endpoint = endpoint;
         this.requests = requests;
         this.binding = binding;
         this.timeoutSeconds = timeoutSeconds;
+    }
+
+    /** The baseline sender has drained. Reuse its channel with retries disabled. */
+    java.util.Map<String, Object> beginWorkload(WriterPhase phase, String baselineSha256)
+            throws IOException {
+        var input = phase.request(binding, baselineSha256);
+        var channel = channels.get(0);
+        if (channel == null || description == null || !input.getAttempt().equals(admission))
+            throw new IOException("Missing baseline session");
+        long start = System.nanoTime();
+        try {
+            var ready =
+                    ReplayControlGrpc.newBlockingStub(channel)
+                            .withDeadlineAfter(timeoutSeconds, TimeUnit.SECONDS)
+                            .beginWorkload(input);
+            var writers = WriterPhase.verify(input, ready);
+            long elapsed = System.nanoTime() - start;
+            if (elapsed >= TimeUnit.SECONDS.toNanos(timeoutSeconds))
+                throw new IOException("Writer confirmation missed its deadline");
+            admission = ready.getAdmission();
+            return java.util.Map.of(
+                    "attempt", input.getAttempt(),
+                    "baseline_sha256", baselineSha256,
+                    "writers", writers,
+                    "elapsed_ns", elapsed);
+        } catch (StatusRuntimeException failed) {
+            throw new IOException("Writer transition failed: " + failed.getStatus(), failed);
+        }
     }
 
     /** Description returned by the harness on actual data calls; no extra RPC or probe read. */
@@ -205,6 +245,7 @@ public final class GrpcService implements AutoCloseable {
                         public void start(Listener<S> listener, Metadata headers) {
                             headers.put(IndexServer.INDEX_BINDING, binding);
                             headers.put(IndexServer.VALUE_KIND, requests.valueKind().name());
+                            if (admission != null) headers.put(WriterPhase.ADMISSION, admission);
                             super.start(
                                     new ForwardingClientCallListener
                                                     .SimpleForwardingClientCallListener<

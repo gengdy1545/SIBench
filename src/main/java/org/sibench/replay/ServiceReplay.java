@@ -9,6 +9,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.sibench.adapters.IndexDescription;
+import org.sibench.adapters.WriterPhase;
 import org.sibench.timing.RunTiming;
 import org.sibench.trace.TraceManifest;
 
@@ -23,9 +24,9 @@ public final class ServiceReplay {
     /** The validated Trace manifest and inputs a replay shares with its target. */
     private record Session(
             JsonObject manifest, ReplayInput.Input input, String binding, TraceRequests requests) {
-        GrpcService connect(ServiceTarget service, ReplayConfig config) {
+        GrpcService connect(ServiceTarget service, ReplayConfig config, WriterPhase phase) {
             return new GrpcService(
-                    service.endpoint(), requests, binding, config.requestTimeoutSeconds());
+                    service.endpoint(), requests, binding, config.requestTimeoutSeconds(), phase);
         }
     }
 
@@ -45,6 +46,30 @@ public final class ServiceReplay {
     public static Map<String, Object> run(
             Path directory, ReplayConfig config, ServiceTarget service, Path report)
             throws IOException {
+        return run(directory, config, service, report, null);
+    }
+
+    public static Map<String, Object> run(
+            Path directory,
+            ReplayConfig config,
+            ServiceTarget service,
+            Path report,
+            WriteProbes.Plan probePlan)
+            throws IOException {
+        return run(directory, config, service, report, probePlan, null);
+    }
+
+    /**
+     * An opt-in control RPC follows the completed baseline report and precedes the workload clock.
+     */
+    public static Map<String, Object> run(
+            Path directory,
+            ReplayConfig config,
+            ServiceTarget service,
+            Path report,
+            WriteProbes.Plan probePlan,
+            WriterPhase writerPhase)
+            throws IOException {
         if (Files.exists(report)) throw new IOException("Replay report already exists: " + report);
         Path baselineReport = report.resolveSibling(report.getFileName() + ".baseline.json");
         if (Files.exists(baselineReport))
@@ -55,7 +80,7 @@ public final class ServiceReplay {
             var preflight = input.preflight();
             String binding = session.binding();
             var requests = session.requests();
-            try (var remote = session.connect(service, config)) {
+            try (var remote = session.connect(service, config, writerPhase)) {
                 var factory = remote.factory();
                 var result = new LinkedHashMap<String, Object>();
                 IndexDescription description = null;
@@ -71,8 +96,13 @@ public final class ServiceReplay {
                             runtime && config.workloadLimit() != null
                                     ? new ReplayWindow(config.workloadLimit(), System::nanoTime)
                                     : null;
-                    try (var projection =
-                            new ReplayProjection(config, runtime, factory, false, window)) {
+                    try (var probes =
+                                    runtime && probePlan != null
+                                            ? new WriteProbes(probePlan, service.value())
+                                            : null;
+                            var projection =
+                                    new ReplayProjection(
+                                            config, runtime, factory, false, window, probes)) {
                         telemetry.start(phase, projection);
                         projection.read(runtime ? input.workload() : input.baseline());
                         telemetry.event("admission_stopped");
@@ -82,6 +112,7 @@ public final class ServiceReplay {
                         double seconds = (System.nanoTime() - start) / 1e9;
                         description = remote.description();
                         var phaseReport = new LinkedHashMap<String, Object>();
+                        if (probes != null) phaseReport.put("write_probes", probes.finish());
                         phaseReport.put("operations", projection.effectiveRequests());
                         phaseReport.put("rpc_requests", requests.rpcRequests() - rpcRequestsBefore);
                         phaseReport.put("write_batch_operations", config.writeBatchOperations());
@@ -127,10 +158,20 @@ public final class ServiceReplay {
                         completed.put("service", description);
                         completed.put("preflight", preflight);
                         completed.put("result", result.get("baseline"));
+                        if (writerPhase != null) completed.put("writer_phase", writerPhase);
                         Files.writeString(
                                 baselineReport,
                                 new GsonBuilder().setPrettyPrinting().create().toJson(completed),
                                 StandardOpenOption.CREATE_NEW);
+                        if (writerPhase != null) {
+                            telemetry.event("writer_transition_started");
+                            result.put(
+                                    "writer_transition",
+                                    remote.beginWorkload(
+                                            writerPhase,
+                                            org.sibench.config.Digests.sha256(baselineReport)));
+                            telemetry.event("writers_confirmed");
+                        }
                     }
                 }
                 result.put("service", description);
@@ -198,7 +239,7 @@ public final class ServiceReplay {
             throw new IOException("Verification report already exists: " + report);
         var session = prepare(directory, config, service);
         var requests = session.requests();
-        try (var remote = session.connect(service, config)) {
+        try (var remote = session.connect(service, config, null)) {
             RunTiming.current().phase("verify");
             long start = System.nanoTime();
             Map<String, Object> dispatch;

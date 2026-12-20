@@ -166,6 +166,30 @@ input errors in order and is joined before replay exits; its startup and shutdow
 elapsed time. Unary responses are checked on the gRPC callback thread; Scan results and ReadGroups
 are processed on a shared pool sized to the available processors.
 
+### Optional writer transition
+
+The Java harness can isolate a writer wait change between loading and replay. Use a dedicated
+server and a fresh `WriterPhase` attempt UUID shared by the server and sender. Pass the plan to
+`IndexServer.start(port, backend, execution, phase)` and
+`ServiceReplay.run(input, config, target, report, probes, phase)`. The fields after the UUID
+are writer count, loading wait in microseconds, replay wait in microseconds and request target.
+Give the control the same wait in both phases. The usual overloads and CLI run without this
+control. The separate `ReplayControl` service is registered only on an opted-in server.
+
+The sender drains all baseline ACKs and writes the baseline report before requesting the
+switch. The RPC binds the attempt, Trace, plan and baseline report digest. Each existing
+writer must confirm a distinct identity, the previous and effective waits and the target.
+The server rejects data requests during a transition and issues a new admission value only
+on success. These identifiers guard a dedicated experiment. They provide no authentication.
+The normal request deadline applies. There is no retry or rollback. On a partial change,
+timeout or lost response abandon the deployment and preserve its reports.
+
+The event stream places `writer_transition_started` and `writers_confirmed` between the phases.
+The final result's `writer_transition` records the attempt, baseline SHA-256, per-writer
+receipts and RPC time. The workload clock starts after confirmation. Neither the control RPC
+nor the switch interval contributes to workload operations or latency. Validate the actual
+writer behavior separately. A successful transition does not certify independent visibility.
+
 ### Measurements
 
 Read and write latency is per RPC, from the client call to the final response, serialization
@@ -178,6 +202,42 @@ transaction admission, includes empty transactions, and retains full completion 
 transactions admitted inside the window. Means and maxima keep nanoseconds;
 p50, p95 and p99 are nearest-rank upper bounds, exact below 2048 ns and within 1/1024 relative error
 above.
+
+### Write age and independent reads
+
+Each projected write gets its own monotonic offer time before the transaction buffer,
+batch assembly, dependencies and capacity waits. This is when replay first handles
+the mutation. A demand-driven Trace does not supply external application arrival times.
+`write_offer_to_send` ends at client API entry and `write_offer_to_ack` ends at the
+successful business response. Both histograms count individual non-warmup writes.
+In timed replay the offer must fall inside the window, even if the batch starts or
+finishes later. Existing RPC statistics keep their original clock and population.
+`write_offers` counts all projected writes, including warmup and tail.
+`oldest_pending_write_ms` samples the oldest unconfirmed offer across clients and
+the current transaction or batch. It is zero after drain. Sampling can miss short stalls.
+The dispatcher releases timing state with the bounded transaction, batch and in-flight
+requests. A successful ACK alone does not establish visibility to another process.
+
+The Java overload of `ServiceReplay.run` accepts an optional `WriteProbes.Plan`.
+Provide an independent, deadline-bounded reader and a streaming observation sink.
+The caller owns both and must keep them open through the last observation. Ordinary
+CLI replay runs without probes. Freeze the Trace, projection, seed, denominator,
+capacity and timeout for comparisons. A seeded SplittableRandom draw per projected
+workload write selects before batching. The ordinal includes warmup. Each sampled
+RPC also checks its earliest offer once. Only observations marked `selected` belong
+in representative percentiles. Check the maximum over all `oldest` observations
+separately. The client field identifies the RPC sender, not a backend shard.
+
+After a successful write the worker reads the physical key at its original version
+once. The reader must return the observed key, version and value or a versioned
+tombstone. Never echo the requested version as evidence. An API that only returns
+absence cannot verify a deletion. The default service Get alone is insufficient.
+The sink receives individual timestamps on the replay process clock. Report scheduling
+delay and read duration separately. Confirmation includes both and cannot establish
+the first instant of visibility. A stale, missing or wrong answer, probe failure, queue
+overflow, empty selection or drain timeout fails the run. The workload report records
+`write_probes` coverage and probe drain separately from throughput. A reader fixture
+can check the harness but cannot demonstrate independent host placement or durability.
 
 ### Results
 
@@ -221,6 +281,8 @@ measure calls first started after the cutoff. Early EOF is not a complete-durati
 | `checked_result_items` | Result counts checked, per read or per combined group |
 | `private_context_reads`, `private_context_entries` | Reads carrying private writes, and those entries |
 | `dependency_wait_seconds` | Time waiting for acknowledgements a read or same-key write needed |
+| `snapshot_wait_seconds`, `same_key_wait_seconds` | Waiting at the sender for visible versions before a read, or for earlier writes to a key before a write batch. Their sum gives the dependency wait. |
+| `snapshot_blocked_units`, `same_key_blocked_units` | Read units and write batches that encountered the corresponding dependency. Multiple wakeups count once. |
 | `backpressure_seconds` | Time the global sender spent waiting for capacity, including for writes |
 | `search_latency`, `search_latency_including_replay_waits` | Read latency without, and with, dependency and admission waits |
 | `startup_prefixes` | Timed replay only. Validated completion and send times for equal prefixes of the RPC stream |
@@ -338,6 +400,23 @@ cursors, so point-lookup Bloom filter gains cannot be assumed. The SlateDB templ
 `cache_scan_blocks` so these cursors can admit SST data blocks to the cache.
 
 ### Relive
+
+For an opt-in writer transition, supply a `ReliveBackend.WaitSwitch` to the four-argument
+constructor. The adapter applies it to each embedded client on its existing shard.
+The harness must compile the binding against a client exposing the switch. The pinned
+client lacks that capability. The ordinary constructor rejects a transition request.
+
+```java
+ReliveBackend.WaitSwitch change = (client, shard, expected, requested) -> {
+    var actual = client.switchGroupWait(shard, expected, requested);
+    return WriterConfirmation.newBuilder()
+            .setWriterId(actual.writerId())
+            .setPreviousWaitUs(actual.previousWaitMicros())
+            .setEffectiveWaitUs(actual.maxWaitMicros())
+            .setTargetRequests(actual.targetRequests())
+            .build();
+};
+```
 
 The [Relive client](../index/relive/README.md) runs embedded in the service, configured by its
 [client YAML](../config/index/relive-client.yaml). `service.clients` opens independent clients that

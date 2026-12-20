@@ -14,6 +14,39 @@ import org.sibench.trace.TestOps;
 
 public class ReplayProjectionTest {
     @Test
+    public void writesRetainTheirIndividualOffersThroughTransactionBatchAndLateAck()
+            throws Exception {
+        var time = new java.util.concurrent.atomic.AtomicLong(1);
+        var window = new ReplayWindow(new ReplayConfig.WorkloadLimit(1, 2), time::get);
+        var config = new ReplayConfig(true, 0, 0, 0, 0, 1, 16, 2, 2, 1 << 20);
+        try (var replay =
+                new ReplayProjection(
+                        config,
+                        true,
+                        ReplayTarget.immediate(op -> time.addAndGet(1_000_000)),
+                        false,
+                        window)) {
+            replay.accept(IndexOperationTrace.transaction(10, 6, 10, 1, 0));
+            time.addAndGet(900_000_000);
+            replay.accept(mutation(3, 1, 1, 10, 1, IndexOperationTrace.UPSERT));
+            time.addAndGet(100_000_000);
+            assertEquals(100.0, replay.telemetry().get("oldest_pending_write_ms"));
+            replay.accept(mutation(3, 2, 1, 10, 2, IndexOperationTrace.UPSERT));
+            replay.accept(IndexOperationTrace.transaction(10, 7, 10, 1, 2));
+            replay.finish();
+            var report = replay.describe();
+            assertEquals(0.0, report.get("oldest_pending_write_ms"));
+            assertEquals(2L, report.get("write_offers"));
+            assertEquals(0L, ((java.util.Map<?, ?>) report.get("write_latency")).get("count"));
+            var send = (java.util.Map<?, ?>) report.get("write_offer_to_send");
+            var ack = (java.util.Map<?, ?>) report.get("write_offer_to_ack");
+            assertEquals(1L, ack.get("count"));
+            assertEquals(100.0, send.get("max_ms"));
+            assertEquals(102.0, ack.get("max_ms"));
+        }
+    }
+
+    @Test
     public void supplyBudgetCountsEveryBasicSearchInAGroup() throws Exception {
         var operations = new ArrayList<Operation>();
         for (int i = 0; i < 2; i++)

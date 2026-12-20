@@ -29,6 +29,10 @@ public final class IndexExecutor implements AutoCloseable {
     private final Set<CompletableFuture<IndexResponse>> pending = new HashSet<>();
     private boolean closed;
     private int activeCalls;
+    private final WriterPhase phase;
+    private String admission;
+    private boolean transitionStarted;
+    private boolean baselineFailed;
     // Queue: submit to pool-thread start; execute: pool-thread start to backend completion; flush:
     // explicit persistence calls.
     private final CallTimes readQueue = new CallTimes(),
@@ -42,6 +46,13 @@ public final class IndexExecutor implements AutoCloseable {
 
     public IndexExecutor(IndexBackend backend, ServiceConfig.Execution execution)
             throws IOException {
+        this(backend, execution, null);
+    }
+
+    IndexExecutor(IndexBackend backend, ServiceConfig.Execution execution, WriterPhase phase)
+            throws IOException {
+        this.phase = phase;
+        if (phase != null) admission = phase.attempt().toString();
         this.backend = backend;
         this.execution = execution;
         var path = execution.statistics().toAbsolutePath();
@@ -88,6 +99,8 @@ public final class IndexExecutor implements AutoCloseable {
         synchronized (this) {
             if (closed)
                 return CompletableFuture.completedFuture(unavailable("Index executor is closed"));
+            if (phase != null && (admission == null || !admission.equals(WriterPhase.CALL.get())))
+                return CompletableFuture.completedFuture(unavailable("Wrong replay admission"));
             pending.add(response);
             boolean write =
                     request instanceof PutRequest
@@ -129,6 +142,9 @@ public final class IndexExecutor implements AutoCloseable {
                                                 // validation rejections leave state untouched.
                                                 if (write && result.status() != IndexStatus.INVALID)
                                                     changes++;
+                                                if (phase != null
+                                                        && result.status() != IndexStatus.OK)
+                                                    baselineFailed = true;
                                             }
                                             response.complete(result);
                                             synchronized (IndexExecutor.this) {
@@ -301,6 +317,53 @@ public final class IndexExecutor implements AutoCloseable {
 
     synchronized void requireHealthy() throws IOException {
         if (closed) throw new IOException("Index executor is closed");
+    }
+
+    synchronized void requireAdmission(String supplied) throws IOException {
+        if (phase == null || admission == null || !admission.equals(supplied))
+            throw new IOException("Wrong replay admission");
+    }
+
+    /**
+     * Serialize with submission. A partial change poisons this attempt, including further loads.
+     */
+    WorkloadReady beginWorkload(WorkloadRequest request) throws IOException {
+        synchronized (this) {
+            requireHealthy();
+            if (phase == null || transitionStarted) throw new IOException("No pending transition");
+            transitionStarted = true;
+            admission = null;
+            if (changes == 0
+                    || baselineFailed
+                    || pending.stream().anyMatch(call -> !call.isDone())
+                    || persistenceFailure != null
+                    || statisticsFailure != null)
+                throw new IOException("Baseline has not drained successfully");
+            activeCalls++;
+        }
+        // Never hold the admission or shutdown monitor across a backend call.
+        try {
+            backend.bind(request.getBinding());
+            var ready =
+                    WorkloadReady.newBuilder()
+                            .setRequest(request)
+                            .setAdmission(java.util.UUID.randomUUID().toString())
+                            .addAllConfirmations(backend.beginWorkload(phase))
+                            .build();
+            WriterPhase.verify(request, ready);
+            synchronized (this) {
+                requireHealthy();
+                if (io.grpc.Context.current().isCancelled() || persistenceFailure != null)
+                    throw new IOException("Writer phase cancelled or failed");
+                admission = ready.getAdmission();
+            }
+            return ready;
+        } finally {
+            synchronized (this) {
+                activeCalls--;
+                notifyAll();
+            }
+        }
     }
 
     /**

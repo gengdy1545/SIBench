@@ -7,6 +7,7 @@ import java.util.concurrent.CompletableFuture;
 import org.sibench.adapters.proto.GetRequest;
 import org.sibench.adapters.proto.Mutation;
 import org.sibench.adapters.proto.ScanRequest;
+import org.sibench.adapters.proto.WriterConfirmation;
 
 /**
  * A KV index service implementation behind the SIBench index protocol (proto). It owns its physical
@@ -61,6 +62,11 @@ public interface IndexBackend extends AutoCloseable {
      * #flush()}; any other binding is refused.
      */
     void bind(String binding) throws IOException;
+
+    /** A dedicated, drained replay may change the wait on the existing writers exactly once. */
+    default List<WriterConfirmation> beginWorkload(WriterPhase phase) throws IOException {
+        throw new IOException("Backend does not support a writer transition");
+    }
 
     @Override
     void close() throws IOException;

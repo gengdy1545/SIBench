@@ -277,18 +277,35 @@ public class ServiceReplayTest {
                             1,
                             1 << 20,
                             new ReplayConfig.WorkloadLimit(1, 5));
+            var observed = new java.util.ArrayList<WriteProbes.Observation>();
+            var probes =
+                    new WriteProbes.Plan(
+                            42,
+                            1,
+                            2,
+                            5,
+                            (key, version) ->
+                                    new WriteProbes.Answer(
+                                            key, 1, org.sibench.trace.IndexEntry.rowId(1), false),
+                            observed::add);
             ServiceReplay.run(
                     input,
                     config,
                     new ServiceTarget("127.0.0.1:" + server.port(), ValueKind.ROW_ID),
-                    report);
+                    report,
+                    probes);
+            assertEquals(1, observed.size());
+            assertEquals(1, observed.get(0).version());
+            assertTrue(observed.get(0).correct());
         }
         var saved =
                 com.google.gson.JsonParser.parseString(Files.readString(report)).getAsJsonObject();
         var baseline = saved.getAsJsonObject("result").getAsJsonObject("baseline");
         assertEquals(2, baseline.get("operations").getAsInt());
         assertTrue(baseline.get("seconds").getAsDouble() >= 1.2);
+        assertFalse(baseline.has("write_probes"));
         var workload = saved.getAsJsonObject("result").getAsJsonObject("workload");
+        assertEquals(1, workload.getAsJsonObject("write_probes").get("confirmed").getAsInt());
         var dispatch = workload.getAsJsonObject("dispatch");
         assertEquals(1, dispatch.get("last_resolved_version").getAsInt());
         assertEquals(2, dispatch.get("completed_operations").getAsInt());

@@ -15,6 +15,36 @@ import org.sibench.trace.IndexOperationTrace.Operation;
 import org.sibench.trace.IndexOperationTrace.Range;
 
 public class ReplayDispatcherTest {
+    @Test
+    public void oldestWriteSurvivesOutOfOrderAcksAndExcludesWarmupFromTails() throws Exception {
+        var time = new AtomicLong(1);
+        var window = new ReplayWindow(new ReplayConfig.WorkloadLimit(1, 2), time::get);
+        var acks = List.of(new CompletableFuture<Void>(), new CompletableFuture<Void>());
+        try (var replay =
+                new ReplayDispatcher(
+                        config(2, 2),
+                        id ->
+                                (seq, op, stored) ->
+                                        new ReplayTarget.SendHandle(
+                                                CompletableFuture.completedFuture(null),
+                                                acks.get(id)),
+                        1,
+                        window)) {
+            replay.send(baseline(1), null);
+            time.addAndGet(100_000_000);
+            replay.send(baseline(2), null);
+            time.addAndGet(2_000_000);
+            acks.get(1).complete(null);
+            assertEquals(102.0, replay.telemetry().get("oldest_pending_write_ms"));
+            acks.get(0).complete(null);
+            replay.drain();
+            var ack = (Map<?, ?>) replay.describe().get("write_offer_to_ack");
+            assertEquals(1L, ack.get("count"));
+            assertEquals(2.0, ack.get("max_ms"));
+            assertEquals(0.0, replay.telemetry().get("oldest_pending_write_ms"));
+        }
+    }
+
     private static ReplayConfig config(int clients, int inFlight) {
         return new ReplayConfig(true, 0, 0, 0, 0, clients, inFlight, 2, 1, 1 << 20);
     }
@@ -230,6 +260,9 @@ public class ReplayDispatcherTest {
             assertEquals(report.get("backpressure_seconds"), sample.get("backpressure_seconds"));
             assertEquals(
                     report.get("dependency_wait_seconds"), sample.get("dependency_wait_seconds"));
+            assertEquals(0.0, report.get("dependency_wait_seconds"));
+            assertEquals(0L, report.get("same_key_blocked_units"));
+            assertEquals(0L, report.get("snapshot_blocked_units"));
             assertEquals(1L, report.get("peak_in_flight"));
             assertEquals(2, report.get("used_clients"));
             assertTrue((double) report.get("backpressure_seconds") >= (release - waiting) / 1e9);
@@ -945,6 +978,77 @@ public class ReplayDispatcherTest {
             assertFalse(sender.isAlive());
             assertNull(error.get());
             assertEquals(List.of(0, 1, 2), calls);
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void sameKeyAndSnapshotWaitsCountEachBlockedBatchAndReadGroupOnce() throws Exception {
+        var time = new AtomicLong(1);
+        var window = new ReplayWindow(new ReplayConfig.WorkloadLimit(1, 2), time::get);
+        var first = new CompletableFuture<Void>();
+        var second = new CompletableFuture<Void>();
+        var secondSent = new CountDownLatch(1);
+        try (var dispatcher =
+                new ReplayDispatcher(
+                        batching(2, 4, 2),
+                        client ->
+                                new BatchTarget() {
+                                    @Override
+                                    SendHandle call(List<Operation> ops) {
+                                        if (ops.get(0).kind() == IndexOperationTrace.SEARCH)
+                                            return SendHandle.completed();
+                                        if (client == 1) secondSent.countDown();
+                                        return new SendHandle(
+                                                CompletableFuture.completedFuture(null),
+                                                client == 0 ? first : second);
+                                    }
+                                },
+                        0,
+                        window)) {
+            var task =
+                    new FutureTask<Void>(
+                            () -> {
+                                dispatcher.send(write(1, 1), null);
+                                dispatcher.send(write(2, 1), null);
+                                dispatcher.send(write(1, 2), null);
+                                time.addAndGet(7_000_000); // Batch assembly before the wait.
+                                dispatcher.send(write(2, 2), null);
+                                dispatcher.send(groupMember(3, 2, 0, 2), null);
+                                dispatcher.send(groupMember(3, 2, 1, 2), null);
+                                dispatcher.drain();
+                                return null;
+                            });
+            var sender = new Thread(task);
+            sender.start();
+            try {
+                awaitWaiting(sender);
+                time.addAndGet(11_000_000);
+                assertEquals(0.0, dispatcher.telemetry().get("dependency_wait_seconds"));
+                first.complete(null);
+                assertTrue(secondSent.await(1, TimeUnit.SECONDS));
+                awaitWaiting(sender);
+                time.addAndGet(23_000_000);
+                var sample = dispatcher.telemetry();
+                assertEquals(0.011, sample.get("same_key_wait_seconds"));
+                assertEquals(1L, sample.get("same_key_blocked_units"));
+                assertEquals(0.0, sample.get("snapshot_wait_seconds"));
+                assertEquals(0L, sample.get("snapshot_blocked_units"));
+                assertEquals(0.011, sample.get("dependency_wait_seconds"));
+            } finally {
+                first.complete(null);
+                second.complete(null);
+                sender.join(4000);
+            }
+            assertFalse(sender.isAlive());
+            task.get();
+            for (var report : List.of(dispatcher.telemetry(), dispatcher.describe())) {
+                assertEquals(0.011, report.get("same_key_wait_seconds"));
+                assertEquals(0.023, report.get("snapshot_wait_seconds"));
+                assertEquals(0.034, report.get("dependency_wait_seconds"));
+                assertEquals(1L, report.get("same_key_blocked_units"));
+                assertEquals(1L, report.get("snapshot_blocked_units"));
+                assertEquals(0.0, report.get("backpressure_seconds"));
+            }
         }
     }
 
