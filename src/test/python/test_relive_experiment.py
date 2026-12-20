@@ -112,6 +112,24 @@ class ReliveExperimentTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'credential'):
             self.validate()
 
+    def test_lambda_worker_requires_a_pinned_artifact_and_bounded_options(self):
+        self.assertEqual([], relive.worker_arguments(self.settings))
+        worker = {'function': 'job:3', 'parallelism': 2, 'attempts': 3, 'range_bytes': 131072}
+        self.settings['lambda_worker'] = worker
+        self.assertEqual(['--lambda', 'job:3', '--parallelism', '2', '--range-bytes', '131072',
+                          '--attempts', '3'], relive.worker_arguments(self.settings))
+        result = ['Active', '47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=',
+                  'org.relive.compactor.MaintenanceHandler', 'fixture', 'work/run']
+        relive.verify_worker(self.config, lambda args: result)
+        for i in range(len(result)):
+            with self.assertRaisesRegex(ValueError, 'Lambda worker'):
+                relive.verify_worker(self.config, lambda args: result[:i] + ['other'] + result[i+1:])
+        for key, wrong in [('function', 'job'), ('function', 'job:live'), ('attempts', 0), ('parallelism', True),
+                           ('range_bytes', -1), ('unexpected', 1)]:
+            self.settings['lambda_worker'] = dict(worker, **{key: wrong})
+            with self.assertRaisesRegex(ValueError, 'Lambda worker'):
+                self.validate()
+
     def test_maintenance_charged_to_service(self):
         self.config['service_slice'] = 'fixture.slice'
         with patch.object(runner, 'command') as invoke:

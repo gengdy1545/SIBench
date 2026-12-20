@@ -324,6 +324,7 @@ def run(config):
     verify_fresh_storage(config)
     if 'relive' in metadata:
         relive_experiment.verify_table(config, metadata['relive'], aws_json)
+        relive_experiment.verify_worker(config, aws_json)
     report = Path(config['report']).resolve()
     output = report.parent / 'observations'
     output.mkdir()

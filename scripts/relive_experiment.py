@@ -1,4 +1,5 @@
 """Storage checks and serial maintenance for an observed, single-shard Relive run."""
+import base64
 from collections import Counter
 import datetime
 import hashlib
@@ -10,6 +11,20 @@ import signal
 import subprocess
 import sys
 import time
+
+
+def worker_arguments(settings):
+    if 'lambda_worker' not in settings:
+        return []
+    worker = settings['lambda_worker']
+    limits = {'parallelism': 64, 'attempts': 5, 'range_bytes': 2**63 - 1}
+    if (not isinstance(worker, dict) or set(worker) != {'function', *limits}
+            or not isinstance(worker['function'], str)
+            or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}:[1-9][0-9]*', worker['function'])
+            or any(type(worker[k]) is not int or not 1 <= worker[k] <= limit for k, limit in limits.items())):
+        raise ValueError('Specify a versioned Lambda worker and bounded execution settings')
+    return ['--lambda', worker['function'], '--parallelism', str(worker['parallelism']),
+            '--range-bytes', str(worker['range_bytes']), '--attempts', str(worker['attempts'])]
 
 
 def configuration(config, service, aws):
@@ -34,8 +49,7 @@ def configuration(config, service, aws):
     if not all(Path(p).is_absolute() for p in (client['cfs_root'], config['database_path'])):
         raise ValueError('Use an absolute Relive CFS directory')
     maintenance = config['relive']
-    if 'lambda_worker' in maintenance:
-        raise ValueError('This runner requires local maintenance')
+    worker_arguments(maintenance)
     jar = Path(maintenance['compactor_jar'])
     if not jar.is_absolute() or not jar.is_file() or not maintenance['table_id']:
         raise ValueError('Missing compiler output or dedicated DynamoDB table ID')
@@ -75,6 +89,20 @@ def verify_table(config, identity, aws_json):
                          '--expression-attribute-values', json.dumps({':pk': {'S': partition}})])
         if page['Count'] or page.get('LastEvaluatedKey'):
             raise ValueError('Refusing existing Relive metadata')
+
+
+def verify_worker(config, aws_json):
+    settings = config['relive']
+    if not worker_arguments(settings):
+        return
+    worker = settings['lambda_worker']
+    result = aws_json(['lambda', 'get-function-configuration', '--region', config['region'],
+                       '--function-name', worker['function'], '--query',
+                       '[State,CodeSha256,Handler,Environment.Variables.RELIVE_BUCKET,Environment.Variables.RELIVE_PREFIX]'])
+    digest = hashlib.sha256(Path(settings['compactor_jar']).read_bytes()).digest()
+    if (result[:3] != ['Active', base64.b64encode(digest).decode(), 'org.relive.compactor.MaintenanceHandler']
+            or config['storage'] != f's3://{result[3]}/{result[4]}/'):
+        raise ValueError('Lambda worker identity, code or storage mismatch')
 
 
 def collection_summary(report):
@@ -129,7 +157,7 @@ def maintain(output):
             raise ValueError('Relive client settings changed during the run')
         started = time.monotonic()
         utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        extra = ['--no-flush', '--no-lower', '--no-checkpoint', '--plan-collection'] if audit else []
+        extra = ['--no-flush', '--no-lower', '--no-checkpoint', '--plan-collection'] if audit else worker_arguments(settings)
         try:
             proc = subprocess.run([*command, *extra], text=True, stdout=subprocess.PIPE,
                                   timeout=settings['timeout_seconds'])
@@ -142,6 +170,11 @@ def maintain(output):
                           'exit_code': proc.returncode, 'report': proc.stdout}), flush=True)
         proc.check_returncode()
         report = round_report(proc.stdout, identity['shard'])
+        if not audit and 'lambda_worker' in settings:
+            for task in report['tasks']:
+                phases = task['phases']
+                if not 1 <= phases.get('worker_tasks', 0) <= phases.get('worker_calls', 0):
+                    raise ValueError('Missing Lambda execution counters')
         return report
     closing = output / 'maintenance.finish'
     while not closing.exists():

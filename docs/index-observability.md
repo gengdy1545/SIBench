@@ -107,6 +107,21 @@ of the new namespace throughout the run. Include this section in the experiment 
 ```
 
 The pinned Relive compactor supports local maintenance and the collection audit.
+Remote execution requires a separately verified compactor with the `--lambda` option
+and the `org.relive.compactor.MaintenanceHandler` class. Check the actual JAR before
+enabling this mode. A matching service client alone cannot establish worker support.
+
+To run flushes and range merges on Lambda, add a `lambda_worker` object under `relive`.
+Provide `function` as a published version such as `relive-worker:1`, `parallelism` (1–64),
+`attempts` (1–5, including the first call) and `range_bytes` (a positive byte target).
+The runner checks the deployed handler, JAR digest, bucket and prefix. Mount the same
+EFS directory on the worker and coordinator. The coordinator requires permission to
+inspect and invoke that version. Omit the object for local execution.
+The final audit always runs locally. For a remote job, task phases include
+`worker_tasks`, `worker_calls` including retries, and `worker_wall` in milliseconds.
+Worker CPU, memory and costs fall outside the service slice. Include Lambda reports
+in resource comparisons.
+
 Set client `maintenance.max_runtime_ms` to 120000 for this example. Leave time for
 process startup and a running task to finish before the 300-second timeout. Use a longer
 shutdown allowance, such as 600 seconds. The service, EFS TLS proxy and maintenance
