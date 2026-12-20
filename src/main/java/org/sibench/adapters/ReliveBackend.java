@@ -10,6 +10,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import org.relive.Protocol;
@@ -23,7 +25,8 @@ import org.sibench.adapters.proto.WriterConfirmation;
 /**
  * SIBench's backend over embedded Relive clients in this process. Each of the {@code clients}
  * instances owns its metadata connection and segments, as independent callers would; requests
- * rotate among them. The index uses one shard; every write is durable when its future completes.
+ * rotate among them by default. The optional queue gives available clients independent write parts.
+ * The index uses one shard. Successful completion means the whole RPC is durable.
  */
 public final class ReliveBackend implements IndexBackend {
     private static final int MAX_ROWS = 10_000;
@@ -33,6 +36,8 @@ public final class ReliveBackend implements IndexBackend {
 
     private final List<ReliveClient> clients;
     private final WaitSwitch waitSwitch;
+    private final ReliveAsync async;
+    private final int asyncBatchRows;
 
     /** Supplied by a harness compiled against a Relive client with runtime wait control. */
     @FunctionalInterface
@@ -58,8 +63,22 @@ public final class ReliveBackend implements IndexBackend {
 
     public ReliveBackend(Path clientConfig, int count, ValueKind value, WaitSwitch waitSwitch)
             throws IOException {
+        this(clientConfig, count, value, waitSwitch, 0);
+    }
+
+    public ReliveBackend(
+            Path clientConfig,
+            int count,
+            ValueKind value,
+            WaitSwitch waitSwitch,
+            int asyncBatchRows)
+            throws IOException {
         this.waitSwitch = waitSwitch;
         if (count < 1) throw new IllegalArgumentException("Relive needs at least one client");
+        if (asyncBatchRows < 0 || asyncBatchRows > 64)
+            throw new IllegalArgumentException("Invalid async_batch_rows");
+        this.asyncBatchRows = asyncBatchRows;
+        var factory = asyncBatchRows == 0 ? null : ReliveAsync.resolve();
         valueKind = Objects.requireNonNull(value);
         var config = ReliveClientConfig.load(clientConfig);
         if (config.shards().size() != 1)
@@ -76,11 +95,12 @@ public final class ReliveBackend implements IndexBackend {
         var opened = new ArrayList<ReliveClient>();
         try {
             for (int i = 0; i < count; i++) opened.add(ReliveClient.open(config));
-        } catch (IOException | RuntimeException error) {
+            clients = List.copyOf(opened);
+            async = factory == null ? null : factory.open(clients, shard, asyncBatchRows);
+        } catch (IOException | RuntimeException | Error error) {
             opened.forEach(ReliveClient::close);
             throw error;
         }
-        clients = List.copyOf(opened);
     }
 
     private ReliveClient client() {
@@ -135,29 +155,56 @@ public final class ReliveBackend implements IndexBackend {
     @Override
     public CompletableFuture<Void> writeBatchAsync(List<Mutation> writes) throws IOException {
         requireBinding();
+        if (async != null) return writeParts(writes, maxWriteBytes, async::submit, writeParts);
+        var client = client();
+        return writeParts(
+                writes,
+                maxWriteBytes,
+                request -> CompletableFuture.completedFuture(client.write(shard, request)),
+                writeParts);
+    }
+
+    @FunctionalInterface
+    interface PartWriter {
+        CompletionStage<Protocol.Ack> submit(Protocol.Write request) throws IOException;
+    }
+
+    static CompletableFuture<Void> writeParts(
+            List<Mutation> writes, long maxWriteBytes, PartWriter writer, LongAdder committed)
+            throws IOException {
         var rows = new ArrayList<Protocol.Mutation>(Math.min(writes.size(), MAX_ROWS));
         long bytes = 0;
-        var client = client();
         for (var write : writes) {
             var row = encodeMutation(write);
             long size = row.key().length() + (row.value() == null ? 0 : row.value().length()) + 64L;
             if (!rows.isEmpty() && (rows.size() == MAX_ROWS || bytes + size > maxWriteBytes)) {
-                commit(client, rows);
+                // Only oversized RPCs have intermediate parts. Keep the existing sequential
+                // boundary on the service thread, never wait for admission on a queue worker.
+                commit(writer, rows, committed).join();
                 rows.clear();
                 bytes = 0;
             }
             rows.add(row);
             bytes += size;
         }
-        if (!rows.isEmpty()) commit(client, rows);
-        return CompletableFuture.completedFuture(null);
+        return rows.isEmpty()
+                ? CompletableFuture.completedFuture(null)
+                : commit(writer, rows, committed);
     }
 
-    private void commit(ReliveClient client, List<Protocol.Mutation> rows) throws IOException {
-        var ack = client.write(shard, new Protocol.Write(rows));
-        if (ack.rows() != rows.size())
-            throw new IOException("Incomplete Relive write acknowledgement");
-        writeParts.increment();
+    private static CompletableFuture<Void> commit(
+            PartWriter writer, List<Protocol.Mutation> rows, LongAdder committed)
+            throws IOException {
+        var request = new Protocol.Write(rows);
+        return writer.submit(request)
+                .thenAccept(
+                        ack -> {
+                            if (ack.rows() != request.rows().size())
+                                throw new CompletionException(
+                                        new IOException("Incomplete Relive write acknowledgement"));
+                            committed.increment();
+                        })
+                .toCompletableFuture();
     }
 
     private static Protocol.Mutation encodeMutation(Mutation mutation) {
@@ -310,6 +357,7 @@ public final class ReliveBackend implements IndexBackend {
         totals.put("timings", described);
         totals.put("query_fine", query);
         totals.put("write_parts", writeParts.sum());
+        totals.put("async_batch_rows", asyncBatchRows);
         // Shared by every client of this process: layout cache, metadata and I/O counters.
         totals.put("process", ReliveClient.processStats());
         return totals;
@@ -341,6 +389,13 @@ public final class ReliveBackend implements IndexBackend {
     public synchronized void close() throws IOException {
         if (!closed.isEmpty()) return;
         IOException failure = null;
+        if (async != null) {
+            try {
+                async.close();
+            } catch (IOException error) {
+                failure = error;
+            }
+        }
         for (var client : clients) {
             try {
                 client.close();
@@ -353,6 +408,7 @@ public final class ReliveBackend implements IndexBackend {
         var summary = new LinkedHashMap<String, Object>();
         summary.put("clients", clients.size());
         summary.put("write_parts", writeParts.sum());
+        summary.put("async_batch_rows", asyncBatchRows);
         var stats = clients.stream().map(ReliveClient::stats).toList();
         summary.put("metadata_requests", stats.stream().mapToLong(s -> s.databaseRequests()).sum());
         summary.put("publications", stats.stream().mapToLong(s -> s.publications()).sum());

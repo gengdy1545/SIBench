@@ -31,7 +31,25 @@ public record ServiceConfig(
         boolean reopen,
         boolean wal,
         CloudEngineOptions engine,
-        Execution execution) {
+        Execution execution,
+        int asyncBatchRows) {
+    public ServiceConfig(
+            String adapter,
+            Path client,
+            int clients,
+            Path path,
+            int port,
+            ValueKind value,
+            ObjectStore objects,
+            boolean reopen,
+            boolean wal,
+            CloudEngineOptions engine,
+            Execution execution) {
+        this(
+                adapter, client, clients, path, port, value, objects, reopen, wal, engine,
+                execution, 0);
+    }
+
     /** SIBench service resources, independent of the backend's internal worker pools. */
     public record Execution(int readThreads, int writeThreads, Path statistics) {
         public Execution {
@@ -49,6 +67,9 @@ public record ServiceConfig(
                 Set.of("relive", "rocksdb_cloud", "slatedb").contains(adapter),
                 "Unknown service backend: " + adapter);
         boolean relive = adapter.equals("relive");
+        require(
+                asyncBatchRows == 0 || (relive && asyncBatchRows > 0 && asyncBatchRows <= 64),
+                "async_batch_rows is for Relive only and must be in 1..64 when enabled");
         require(
                 !relive || client != null && clients > 0,
                 "Relive needs a client configuration and a positive client count");
@@ -98,8 +119,16 @@ public record ServiceConfig(
         allowKeys(
                 service,
                 Set.of(
-                        "backend", "client", "clients", "path", "port", "value", "storage",
-                        "reopen", "wal"),
+                        "backend",
+                        "client",
+                        "clients",
+                        "path",
+                        "port",
+                        "value",
+                        "storage",
+                        "reopen",
+                        "wal",
+                        "async_batch_rows"),
                 "index service");
         String backend = string(service, "backend");
         require(
@@ -109,7 +138,7 @@ public record ServiceConfig(
             require(!document.containsKey("engine"), "Relive owns its engine configuration");
             allowKeys(
                     service,
-                    Set.of("backend", "client", "clients", "port", "value"),
+                    Set.of("backend", "client", "clients", "port", "value", "async_batch_rows"),
                     "index service");
             return new ServiceConfig(
                     backend,
@@ -122,10 +151,15 @@ public record ServiceConfig(
                     false,
                     true,
                     null,
-                    execution);
+                    execution,
+                    service.containsKey("async_batch_rows")
+                            ? Math.toIntExact(positive(service, "async_batch_rows"))
+                            : 0);
         }
         require(
-                !service.containsKey("client") && !service.containsKey("clients"),
+                !service.containsKey("client")
+                        && !service.containsKey("clients")
+                        && !service.containsKey("async_batch_rows"),
                 "client settings are only for Relive");
         require(document.containsKey("engine"), "engine is required for object-storage backends");
         var engine = CloudEngineOptions.parse(backend, object(document, "engine"));
@@ -155,7 +189,8 @@ public record ServiceConfig(
 
     /** This server's index, new or reopened. */
     public IndexBackend backend() throws java.io.IOException {
-        if (adapter.equals("relive")) return new ReliveBackend(client, clients, value);
+        if (adapter.equals("relive"))
+            return new ReliveBackend(client, clients, value, null, asyncBatchRows);
         if (adapter.equals("slatedb"))
             return VersionedIndexBackend.slate(
                     value, objects, reopen, wal, (CloudEngineOptions.SlateDb) engine);

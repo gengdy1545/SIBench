@@ -430,8 +430,22 @@ ReliveBackend.WaitSwitch change = (client, shard, expected, requested) -> {
 
 The [Relive client](../index/relive/README.md) runs embedded in the service, configured by its
 [client YAML](../config/index/relive-client.yaml). `service.clients` opens independent clients that
-share one bounded read cache; requests rotate among them and use one shard. See Relive's
+share one bounded read cache. Requests use one shard and rotate among clients by default. See Relive's
 [read architecture](../index/relive/docs/architecture.md#read).
+
+To try asynchronous writes with a compatible Relive build, set `service.async_batch_rows: 8`
+in a separate service YAML. Omit the field for synchronous writes. The pinned client supports
+the default only. An explicit request for the queue fails before storage initialization if
+`org.relive.AsyncWriter` is unavailable. Record the actual client build in either case.
+
+The optional queue serves both baseline and workload. Each idle client combines currently
+available independent parts up to the configured limit (1–64 rows) and 64 KiB. A larger
+caller part runs by itself. Use zero client group wait to avoid a second delay. Queue admission
+can block service writes. Replay keeps its usual transaction, same-key and snapshot barriers.
+The service submits split parts in sequence, waits for every full ACK before reporting success
+and drains the queue before closing clients. A failed combined write can affect several RPCs.
+Service RPCs, acknowledged parts (`write_parts`), client calls (`writes`) and forces are distinct
+counts. Statistics include `async_batch_rows` (zero for synchronous writes).
 
 Keys are stored as the hex of `00 ++ key`, which keeps unsigned order and empty keys; keys hold at
 most 65,535 bytes and values 65,536. Batches split at 10,000 rows or about seven eighths of

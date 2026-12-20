@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -93,7 +94,8 @@ public class ServiceReplayTest {
         for (String outcome : List.of("passed", "wrong-result", "failed-write")) {
             var backend =
                     new IndexTestSupport.BlockingBackend() {
-                        int writes;
+                        // Independent baseline writes can run on different service threads.
+                        final AtomicInteger writes = new AtomicInteger();
 
                         public IndexDescription describe() {
                             return new IndexDescription(
@@ -106,7 +108,7 @@ public class ServiceReplayTest {
                         }
 
                         public void write(Mutation mutation) throws IOException {
-                            if (++writes == 2 && outcome.equals("failed-write"))
+                            if (writes.incrementAndGet() == 2 && outcome.equals("failed-write"))
                                 throw new IOException("Injected write failure");
                         }
 
