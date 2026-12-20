@@ -13,6 +13,7 @@ import java.util.Set;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.sibench.replay.ReplayTestSupport;
 import org.sibench.schema.SourceSchema;
 import org.sibench.trace.IndexKey;
 import org.sibench.trace.IndexOperationTrace;
@@ -116,8 +117,7 @@ public class PixelsTraceTest {
                     "passed",
                     org.sibench.replay.ReferenceReplay.run(
                                     directory,
-                                    new org.sibench.replay.ReplayConfig(
-                                            false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                                    ReplayTestSupport.fullReplay(false),
                                     directory.resolve("reference.json"))
                             .get("status"));
         }
@@ -187,8 +187,7 @@ public class PixelsTraceTest {
                             "passed",
                             org.sibench.replay.ReferenceReplay.run(
                                             directory,
-                                            new org.sibench.replay.ReplayConfig(
-                                                    false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                                            ReplayTestSupport.fullReplay(false),
                                             parent.resolve("reference.json"))
                                     .get("status"));
                 }
@@ -209,8 +208,7 @@ public class PixelsTraceTest {
                         .toPath()
                         .resolve(temporary.getRoot().list()[0])
                         .resolve("trace");
-        var config =
-                new org.sibench.replay.ReplayConfig(false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20);
+        var config = ReplayTestSupport.fullReplay(false);
         org.sibench.replay.ReplayInput.check(directory, config);
         var document = org.sibench.trace.TraceManifest.read(directory);
         for (String declaration :
@@ -355,8 +353,7 @@ public class PixelsTraceTest {
                 "passed",
                 org.sibench.replay.ReferenceReplay.run(
                                 directory,
-                                new org.sibench.replay.ReplayConfig(
-                                        false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                                ReplayTestSupport.fullReplay(false),
                                 directory.resolve("reference.json"))
                         .get("status"));
     }
@@ -488,8 +485,7 @@ public class PixelsTraceTest {
         var report =
                 org.sibench.replay.ReferenceReplay.run(
                         directory,
-                        new org.sibench.replay.ReplayConfig(
-                                false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
+                        ReplayTestSupport.fullReplay(false),
                         temporary.newFolder().toPath().resolve("report.json"));
         assertEquals("passed", report.get("status"));
         assertEquals(2, ((List<?>) report.get("results")).size());

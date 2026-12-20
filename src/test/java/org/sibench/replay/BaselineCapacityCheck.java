@@ -200,7 +200,9 @@ public final class BaselineCapacityCheck {
                                 requests,
                                 "baseline-capacity " + trace.toAbsolutePath(),
                                 60);
-                var projection = ReplayProjection.withClients(config, false, remote.factory())) {
+                var projection =
+                        new ReplayProjection(
+                                config, ReplayProjection.Phase.BASELINE, remote.factory())) {
             try {
                 input.baseline()
                         .read(

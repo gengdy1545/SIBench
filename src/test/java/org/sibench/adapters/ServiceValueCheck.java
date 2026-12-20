@@ -12,6 +12,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.sibench.adapters.proto.GetRequest;
@@ -309,7 +310,7 @@ public final class ServiceValueCheck implements IndexTestSupport.BlockingBackend
                             checker,
                             IndexTestSupport.execution(replay.clientCount(), replay.clientCount()));
             var checkedService = new ServiceTarget("127.0.0.1:" + server.port(), service.value());
-            ServiceReplay.run(trace, replay, checkedService, report);
+            ServiceReplay.run(trace, replay, checkedService, report, Optional.empty());
         } catch (Exception | Error error) {
             failure = error;
             throw error;

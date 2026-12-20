@@ -8,8 +8,11 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
 import org.sibench.adapters.IndexDescription;
 import org.sibench.adapters.WriterPhase;
+import org.sibench.config.Digests;
 import org.sibench.timing.RunTiming;
 import org.sibench.trace.TraceManifest;
 
@@ -44,24 +47,16 @@ public final class ServiceReplay {
     }
 
     public static Map<String, Object> run(
-            Path directory, ReplayConfig config, ServiceTarget service, Path report)
-            throws IOException {
-        return run(directory, config, service, report, null);
-    }
-
-    public static Map<String, Object> run(
             Path directory,
             ReplayConfig config,
             ServiceTarget service,
             Path report,
-            WriteProbes.Plan probePlan)
+            Optional<UUID> observationId)
             throws IOException {
-        return run(directory, config, service, report, probePlan, null);
+        return run(directory, config, service, report, observationId, null, null);
     }
 
-    /**
-     * An opt-in control RPC follows the completed baseline report and precedes the workload clock.
-     */
+    /** An opt-in writer transition and independent probes for diagnostic runs. */
     public static Map<String, Object> run(
             Path directory,
             ReplayConfig config,
@@ -70,6 +65,23 @@ public final class ServiceReplay {
             WriteProbes.Plan probePlan,
             WriterPhase writerPhase)
             throws IOException {
+        return run(directory, config, service, report, Optional.empty(), probePlan, writerPhase);
+    }
+
+    public static Map<String, Object> run(
+            Path directory,
+            ReplayConfig config,
+            ServiceTarget service,
+            Path report,
+            Optional<UUID> observationId,
+            WriteProbes.Plan probePlan,
+            WriterPhase writerPhase)
+            throws IOException {
+        if (observationId.isPresent() && writerPhase != null)
+            throw new IllegalArgumentException(
+                    "Writer transitions require a separate diagnostic run");
+        if (observationId.isPresent() && config.workloadLimit().isEmpty())
+            throw new IllegalArgumentException("Observed replay requires a timed workload");
         if (Files.exists(report)) throw new IOException("Replay report already exists: " + report);
         Path baselineReport = report.resolveSibling(report.getFileName() + ".baseline.json");
         if (Files.exists(baselineReport))
@@ -84,6 +96,8 @@ public final class ServiceReplay {
                 var factory = remote.factory();
                 var result = new LinkedHashMap<String, Object>();
                 IndexDescription description = null;
+                String baselineDigest = null;
+                String build = buildIdentity();
                 for (boolean runtime : new boolean[] {false, true}) {
                     String phase = runtime ? "workload" : "baseline";
                     RunTiming.current().phase(phase);
@@ -92,23 +106,24 @@ public final class ServiceReplay {
                     long rpcRequestsBefore = requests.rpcRequests();
                     long resultBytesBefore = requests.resultBytes();
                     var kindsBefore = requests.rpcKinds();
-                    var window =
-                            runtime && config.workloadLimit() != null
-                                    ? new ReplayWindow(config.workloadLimit(), System::nanoTime)
-                                    : null;
+                    var mode =
+                            runtime
+                                    ? ReplayProjection.Phase.WORKLOAD
+                                    : ReplayProjection.Phase.BASELINE;
                     try (var probes =
                                     runtime && probePlan != null
                                             ? new WriteProbes(probePlan, service.value())
                                             : null;
                             var projection =
                                     new ReplayProjection(
-                                            config, runtime, factory, false, window, probes)) {
+                                            config, mode, factory, System::nanoTime, probes)) {
                         telemetry.start(phase, projection);
                         projection.read(runtime ? input.workload() : input.baseline());
-                        telemetry.event("admission_stopped");
+                        telemetry.admissionStopped();
                         projection.finish();
                         telemetry.end();
-                        if (runtime && window == null) projection.requireClientCoverage();
+                        if (runtime && config.workloadLimit().isEmpty())
+                            projection.requireClientCoverage();
                         double seconds = (System.nanoTime() - start) / 1e9;
                         description = remote.description();
                         var phaseReport = new LinkedHashMap<String, Object>();
@@ -127,16 +142,17 @@ public final class ServiceReplay {
                         phaseReport.put("rpc_by_kind", kinds);
                         phaseReport.put("seconds", seconds);
                         phaseReport.put(
-                                "operations_per_second", projection.effectiveRequests() / seconds);
-                        phaseReport.put(
                                 "request_bytes", requests.requestBytes() - requestBytesBefore);
                         phaseReport.put("result_bytes", requests.resultBytes() - resultBytesBefore);
                         var dispatchReport = projection.describe();
                         phaseReport.put("dispatch", dispatchReport);
-                        if (window != null) {
-                            var measured = (Map<?, ?>) dispatchReport.get("workload_window");
-                            phaseReport.put(
-                                    "operations_per_second", measured.get("operations_per_second"));
+                        var measured = (Map<?, ?>) dispatchReport.get("workload_window");
+                        phaseReport.put(
+                                "operations_per_second",
+                                measured == null
+                                        ? projection.effectiveRequests() / seconds
+                                        : measured.get("operations_per_second"));
+                        if (measured != null) {
                             phaseReport.put(
                                     "throughput_scope",
                                     "successful_completions_inside_workload_window");
@@ -154,23 +170,18 @@ public final class ServiceReplay {
                                 "complete baseline integrity checks and all write ACKs passed;"
                                         + " workload, maintenance drain and independent stored-value verification are not certified");
                         completed.put("index_binding", binding);
-                        completed.put("build_sha256", buildIdentity());
+                        completed.put("build_sha256", build);
                         completed.put("service", description);
                         completed.put("preflight", preflight);
                         completed.put("result", result.get("baseline"));
                         if (writerPhase != null) completed.put("writer_phase", writerPhase);
-                        Files.writeString(
-                                baselineReport,
-                                new GsonBuilder().setPrettyPrinting().create().toJson(completed),
-                                StandardOpenOption.CREATE_NEW);
+                        baselineDigest = writeEvidence(baselineReport, completed);
                         if (writerPhase != null) {
-                            telemetry.event("writer_transition_started");
+                            telemetry.writerTransitionStarted();
                             result.put(
                                     "writer_transition",
-                                    remote.beginWorkload(
-                                            writerPhase,
-                                            org.sibench.config.Digests.sha256(baselineReport)));
-                            telemetry.event("writers_confirmed");
+                                    remote.beginWorkload(writerPhase, baselineDigest));
+                            telemetry.writersConfirmed();
                         }
                     }
                 }
@@ -205,7 +216,7 @@ public final class ServiceReplay {
                                 + " and order were not compared; single sending thread,"
                                 + " concurrent data RPCs with globally ordered sends; not a sustained-rate, recovery or cross-client"
                                 + " visibility test");
-                // Binds the report to its sidecar, so neither pairs with another replay's file.
+                output.put("baseline_sha256", baselineDigest);
                 output.put(
                         "index_manifest_sha256",
                         writeIndexManifest(
@@ -214,9 +225,10 @@ public final class ServiceReplay {
                                 binding,
                                 description,
                                 ((Number) dispatch.get("last_resolved_version")).longValue(),
-                                config));
-                telemetry.event("replay_complete");
-                telemetry.close();
+                                config,
+                                build,
+                                observationId));
+                telemetry.complete();
                 output.put("events", report.getFileName() + ".events.jsonl");
                 Files.writeString(
                         report,
@@ -243,8 +255,10 @@ public final class ServiceReplay {
             RunTiming.current().phase("verify");
             long start = System.nanoTime();
             Map<String, Object> dispatch;
-            try (var projection = ReplayProjection.snapshotSearches(config, remote.factory())) {
-                ReplayInput.read(session.input().workload(), projection);
+            try (var projection =
+                    new ReplayProjection(
+                            config, ReplayProjection.Phase.SNAPSHOT_SEARCHES, remote.factory())) {
+                projection.read(session.input().workload());
                 projection.finish();
                 dispatch = projection.describe();
             }
@@ -278,9 +292,16 @@ public final class ServiceReplay {
         }
     }
 
-    private static long lastVersion(Map<String, Object> preflight) {
-        return ((Number) ((Map<?, ?>) preflight.get("workload")).get("last_resolved_version"))
-                .longValue();
+    private static String writeEvidence(Path path, Map<String, Object> evidence)
+            throws IOException {
+        byte[] bytes =
+                new GsonBuilder()
+                        .setPrettyPrinting()
+                        .create()
+                        .toJson(evidence)
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        Files.write(path, bytes, StandardOpenOption.CREATE_NEW);
+        return Digests.sha256(bytes);
     }
 
     /**
@@ -294,9 +315,13 @@ public final class ServiceReplay {
             String binding,
             IndexDescription description,
             long lastVersion,
-            ReplayConfig config)
+            ReplayConfig config,
+            String build,
+            Optional<UUID> observationId)
             throws IOException {
         var manifest = new LinkedHashMap<String, Object>();
+        manifest.put("execution", observationId.isPresent() ? "observed" : "standalone");
+        observationId.ifPresent(id -> manifest.put("observation_id", id));
         manifest.put("index_binding", binding);
         manifest.put("workload_trace_sha256", trace.get("workload_trace_sha256").getAsString());
         manifest.put("baseline_trace_sha256", trace.get("baseline_trace_sha256").getAsString());
@@ -318,14 +343,10 @@ public final class ServiceReplay {
                         "committed updates only",
                         "secondary_indexes",
                         config.secondaryIndexes()));
-        manifest.put("build_sha256", buildIdentity());
+        manifest.put("build_sha256", build);
         manifest.put("replay_configuration", config.describe());
         Path sidecar = report.resolveSibling(report.getFileName() + ".index-manifest.json");
-        Files.writeString(
-                sidecar,
-                new GsonBuilder().setPrettyPrinting().create().toJson(manifest),
-                StandardOpenOption.CREATE_NEW);
-        return org.sibench.config.Digests.sha256(sidecar);
+        return writeEvidence(sidecar, manifest);
     }
 
     private static String buildIdentity() throws IOException {
@@ -337,8 +358,6 @@ public final class ServiceReplay {
                                         .getCodeSource()
                                         .getLocation()
                                         .toString()));
-        return Files.isRegularFile(jar)
-                ? org.sibench.config.Digests.sha256(jar)
-                : "N/A (not a jar)";
+        return Files.isRegularFile(jar) ? Digests.sha256(jar) : "N/A (not a jar)";
     }
 }

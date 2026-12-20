@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 
+from replay_fixture import write_replay
+
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 spec = importlib.util.spec_from_file_location("replay_plot", ROOT / "graph/scripts/replay/plot_replay_performance.py")
@@ -15,28 +17,8 @@ spec.loader.exec_module(plotter)
 
 
 class ReplayPerformanceTest(unittest.TestCase):
-    def fixture(self, root, backend, version, timed=True, reason="duration_limit", duration=1800):
-        config = {"client_count": 64}
-        if timed:
-            config["workload_limit"] = {"duration_seconds": duration, "drain_timeout_seconds": 600}
-        manifest = dict(index_binding="same-input", workload_trace_sha256="workload",
-                        baseline_trace_sha256="baseline", last_source_version=version,
-                        value_kind="ROW_ID", write_ack="ACK_WAL", wal=True, replay_configuration=config)
-        dispatch = dict(latency_unit="rpc", completed_operations=101,
-                        last_resolved_version=version)
-        if timed:
-            dispatch["workload_window"] = dict(duration_seconds=duration, drain_timeout_seconds=600,
-                stop_reason=reason, window_seconds=duration, completed_operations=100,
-                completed_after_window_operations=1)
-        report = dict(status="passed", result=dict(baseline=dict(dispatch=dict(latency_unit="rpc")),
-            workload=dict(operations=101, operations_per_second=100/duration, dispatch=dispatch)))
-        path = root / "input" / backend / "report.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        raw = json.dumps(manifest).encode()
-        path.with_name("report.json.index-manifest.json").write_bytes(raw)
-        report["index_manifest_sha256"] = hashlib.sha256(raw).hexdigest()
-        path.write_text(json.dumps(report))
-        return path
+    def fixture(self, root, backend, version, **options):
+        return write_replay(root / "input" / backend / "report.json", version, **options)
 
     def load(self, root):
         return plotter.load_results(root, [{"name": "input"}], [{"name": "a"}, {"name": "b"}],
@@ -61,6 +43,48 @@ class ReplayPerformanceTest(unittest.TestCase):
             self.load(root)
             self.fixture(root, "b", 20, timed=False)
             with self.assertRaises(ValueError):
+                self.load(root)
+
+    def test_observed_replay_requires_passing_supervisor_outcome(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            self.fixture(root, "a", 10)
+            report = self.fixture(root, "b", 20, observation_id="observed-run")
+            with self.assertRaisesRegex(ValueError, "Observed experiment did not pass"):
+                self.load(root)
+            observations = report.parent / "observations"
+            observations.mkdir()
+            with self.assertRaisesRegex(ValueError, "Observed experiment did not pass"):
+                self.load(root)
+            outcome = observations / "outcome.json"
+            outcome.write_text(json.dumps({"status": "failed"}))
+            with self.assertRaisesRegex(ValueError, "Observed experiment did not pass"):
+                self.load(root)
+            digest = hashlib.sha256(report.read_bytes()).hexdigest()
+            for wrong in ({"status": "passed"},
+                          {"status": "failed", "report_sha256": digest, "observation_id": "observed-run"},
+                          {"status": "passed", "report_sha256": "0"*64, "observation_id": "observed-run"},
+                          {"status": "passed", "report_sha256": digest, "observation_id": "other"}):
+                outcome.write_text(json.dumps(wrong))
+                with self.assertRaisesRegex(ValueError, "Observed experiment did not pass"):
+                    self.load(root)
+            outcome.write_text(json.dumps({"status": "passed", "report_sha256": digest,
+                                            "observation_id": "observed-run"}))
+            self.assertEqual(2, len(self.load(root)))
+
+    def test_missing_execution_identity_cannot_downgrade_to_standalone(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            self.fixture(root, "a", 10)
+            path = self.fixture(root, "b", 20)
+            sidecar = path.with_name("report.json.index-manifest.json")
+            manifest = json.loads(sidecar.read_text())
+            del manifest["execution"]
+            sidecar.write_text(json.dumps(manifest))
+            report = json.loads(path.read_text())
+            report["index_manifest_sha256"] = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+            path.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "execution"):
                 self.load(root)
 
     def test_tail_cannot_inflate_throughput_or_disagree_with_manifest(self):

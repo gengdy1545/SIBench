@@ -88,8 +88,16 @@ public final class ReferenceReplay {
         for (boolean rowId : rowIdModes) {
             String mode = rowId ? "rowid" : "locator";
             try (var index = new IndexReferenceReplay(rowId, config.secondaryIndexes());
-                    var load = new ReplayProjection(config, false, index::acceptCommitted);
-                    var runtime = new ReplayProjection(config, true, index::acceptCommitted)) {
+                    var load =
+                            new ReplayProjection(
+                                    config,
+                                    ReplayProjection.Phase.BASELINE,
+                                    ReplayTarget.immediate(index::acceptCommitted));
+                    var runtime =
+                            new ReplayProjection(
+                                    config,
+                                    ReplayProjection.Phase.PREFLIGHT,
+                                    ReplayTarget.immediate(index::acceptCommitted))) {
                 RunTiming.current().phase("load");
                 long start = System.nanoTime();
                 baseline.read(load);

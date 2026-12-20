@@ -13,12 +13,15 @@ import socket
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 import uuid
 
 from index_budget import ServiceBudget
 import relive_experiment
-from observe_index import (Observer, cgroup_sample, client_intervals, parse_cpu_list,
-                           require_separate_cores, service_intervals, resource_summary, topology, utc)
+from replay_report import verify_observation
+from observe_index import (Observer, cgroup_sample, client_intervals, require_measurements,
+                           require_no_oom, require_separate_cores, service_intervals,
+                           resource_summary, topology, utc)
 
 
 def write_json(path, value):
@@ -43,11 +46,15 @@ def child(status_path, argv):
     code = process.wait()
     group = next(line[3:] for line in Path('/proc/self/cgroup').read_text().splitlines()
                  if line.startswith('0::'))
-    write_json(status_path, {'exit_code': code, 'finished_at_utc': utc(),
-                            'started_monotonic_nanos': started,
-                            'finished_monotonic_nanos': time.monotonic_ns(),
-                            'cgroup': cgroup_sample(Path('/sys/fs/cgroup') / group.lstrip('/')),
-                            'scope': 'JVM plus lightweight launcher; captured after JVM exit, before launcher exit'})
+    # The supervisor polls this path. Only expose a complete launcher record.
+    temporary = Path(str(status_path) + '.tmp')
+    write_json(temporary, {'exit_code': code, 'finished_at_utc': utc(),
+                           'started_monotonic_nanos': started,
+                           'finished_monotonic_nanos': time.monotonic_ns(),
+                           'cgroup': cgroup_sample(Path('/sys/fs/cgroup') / group.lstrip('/')),
+                           'scope': 'JVM plus lightweight launcher; captured after JVM exit, before launcher exit'})
+    os.link(temporary, status_path)
+    temporary.unlink()
     return code if code >= 0 else 128 - code
 
 
@@ -58,10 +65,19 @@ def unit_status(unit):
     return dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
 
 
+def check_launcher(role, status, exit_path):
+    if (status['ActiveState'] in ('failed', 'inactive') or
+            status['SubState'] in ('failed', 'dead', 'exited') or
+            (status['ActiveState'] == 'active' and status['MainPID'] == '0')):
+        if not exit_path.exists():
+            raise RuntimeError(f"{role} unit stopped without exit evidence "
+                               f"({status['ActiveState']}/{status['SubState']}, {status['Result']})")
+
+
 def environment_command(config, argv):
     # A non-login shell must obtain dependencies from the explicit environment script.
     # Do not put source in an if/|| condition: that disables errexit inside the script.
-    script = 'set +x; set -e; source "$1"; shift; exec "$@"'
+    script = 'set +x; set -e; source "$1" >&2; shift; exec "$@"'
     return ['/bin/bash', '-c', script, '--', config['environment_script'], *argv]
 
 
@@ -100,13 +116,14 @@ def check_environment(config):
         raise
 
 
-def launch(config, role, output, argv):
-    unit = 'sibench-' + role + '-' + uuid.uuid4().hex[:12] + '.service'
-    resources = config['resources']['service' if role == 'maintenance' else role]
+def launch(config, role, output, argv, unit):
+    shared = role in ('service', 'maintenance')
+    resources = config['resources']['service' if shared else role]
     properties = {'CPUAffinity': resources['cpus'].replace(',', ' '),
                   'CPUQuota': resources['cpu_quota'], 'MemoryMax': resources['memory_max'],
                   'CPUAccounting': 'yes', 'MemoryAccounting': 'yes', 'IOAccounting': 'yes',
                   'RemainAfterExit': 'yes', 'KillMode': 'mixed',
+                  'RuntimeMaxSec': str(config['limits']['overall_seconds']),
                   'TimeoutStopSec': str(config['limits']['shutdown_seconds']),
                   'WorkingDirectory': config['repository'],
                   'StandardOutput': 'append:' + str(output / (role + '.stdout.log')),
@@ -114,12 +131,10 @@ def launch(config, role, output, argv):
     launcher = [sys.executable, str(Path(__file__).resolve()), '--child',
                 str(output / (role + '.exit.json')), '--', *argv]
     # Only the environment-script filename is passed to systemd, never credential values.
-    share = role in ('service', 'maintenance') and config.get('service_slice')
-    slice_args = ['--slice=' + config['service_slice']] if share else []
+    slice_args = ['--slice=' + config['service_slice']] if shared else []
     command(['systemd-run', '--user', '--quiet', '--unit=' + unit, '--service-type=exec', *slice_args,
              *['--property=' + key + '=' + value for key, value in properties.items()],
              *environment_command(config, launcher)])
-    return unit
 
 
 class EventTail:
@@ -165,13 +180,34 @@ def efs_identity(mount, filesystem_id):
     return {'mount': entry, 'filesystem_id': filesystem_id, 'proxy_pids': sorted(set(states))}
 
 
+def pending_run(config):
+    lock = Path(config['lock_file']).resolve()
+    return lock.with_name(lock.name + '.pending.json')
+
+
 def validate(config):
     if Path(config['stop_file']).exists():
         raise ValueError('External STOP file exists; do not start another experiment')
+    pending = pending_run(config)
+    if pending.exists():
+        raise ValueError('Previous experiment shutdown is unresolved: ' + str(pending))
+    allowed = {'repository', 'java', 'jar', 'native_library', 'environment_script', 'runtime',
+               'service', 'selector', 'report', 'storage', 'database_path', 'region', 'efs_mount',
+               'efs_filesystem_id', 'interfaces', 's3_metrics_filter_id', 'lock_file', 'stop_file',
+               'sample_seconds', 'maximum_sample_gap_seconds', 'minimum_free_bytes', 'resources',
+               'limits', 'relive'}
+    unknown = config.keys() - allowed
+    if unknown:
+        raise ValueError('Unknown experiment settings: ' + ', '.join(sorted(unknown)))
     import yaml
     root = Path(config['repository']).resolve()
     runtime = yaml.safe_load(Path(config['runtime']).read_text())
     service = yaml.safe_load(Path(config['service']).read_text())
+    port = int(service['service']['port'])
+    if not 0 < port < 65536:
+        raise ValueError('Observed service requires a fixed TCP port')
+    if runtime['target']['service']['endpoint'] != f'127.0.0.1:{port}':
+        raise ValueError(f'Observed replay endpoint must be 127.0.0.1:{port} for the local service')
     workload_limit = runtime['replay'].get('workload_limit')
     if not workload_limit:
         raise ValueError('The observed runner requires a configured timed workload')
@@ -184,12 +220,23 @@ def validate(config):
         raise ValueError('Maintenance observation must be bounded by 600 seconds')
     if not 0.1 <= config.get('sample_seconds', 1) <= 60:
         raise ValueError('Invalid sampling interval')
-    if runtime['object_storage']['aws']['region'] != config['region']:
+    aws = runtime['object_storage']['aws']
+    if aws['region'] != config['region']:
         raise ValueError('Cloud metrics/inventory and backend regions differ')
+    endpoint = urlsplit(aws['endpoint'])
+    if (endpoint.scheme not in ('http', 'https') or not endpoint.hostname or
+            endpoint.username is not None or endpoint.path not in ('', '/') or
+            endpoint.query or endpoint.fragment):
+        raise ValueError('Expected a credential-free S3 endpoint')
     backend = service['service']['backend']
     if backend not in ('rocksdb_cloud', 'slatedb', 'relive'):
         raise ValueError('Unknown observed index backend')
-    if backend != 'relive':
+    if (backend == 'relive') != ('relive' in config):
+        raise ValueError('The relive settings are required only for the Relive backend')
+    if backend == 'relive':
+        if aws['endpoint'].rstrip('/') != f"https://s3.{config['region']}.amazonaws.com":
+            raise ValueError('Inventory endpoint differs from the regional Relive S3 endpoint')
+    else:
         if service['service']['storage'] != config['storage']:
             raise ValueError('Configured inventory namespace differs from backend storage')
         if not service['service']['wal']:
@@ -203,14 +250,13 @@ def validate(config):
         if path.exists():
             raise ValueError('Refusing reused output: ' + str(path))
     metadata = {'at_utc': utc(), 'cpu_topology': topology(), 'backend': backend,
-                'statistics': str(stats), 'service_port': int(service['service']['port']),
-                'workload_limit': workload_limit,
+                'statistics': str(stats), 'service_port': port,
+                'workload_limit': workload_limit, 's3_endpoint': aws['endpoint'],
                 'configuration': config,
                 'scope': 'resource observations and bounded execution'}
     files = [config[key] for key in ('runtime', 'service', 'jar', 'environment_script')]
     if backend == 'relive':
-        metadata['relive'] = relive_experiment.configuration(config, service['service'],
-                                                              runtime['object_storage']['aws'])
+        metadata['relive'] = relive_experiment.configuration(config, service['service'], aws)
         files.extend([metadata['relive']['client'], config['relive']['compactor_jar'],
                       relive_experiment.__file__])
     else:
@@ -241,26 +287,29 @@ def aws_json(args):
     return json.loads(command(['aws', *args, '--output', 'json', '--no-cli-pager'], timeout=60))
 
 
-def verify_fresh_storage(config):
+def s3_json(config, endpoint, args):
+    return aws_json(['s3api', *args, '--no-paginate', '--region', config['region'],
+                     '--endpoint-url', endpoint])
+
+
+def verify_fresh_storage(config, endpoint):
     uri = config['storage']
     if not uri.startswith('s3://') or not uri.endswith('/'):
         raise ValueError('storage must name a run-specific s3:// prefix ending in /')
     bucket, prefix = uri[5:].split('/', 1)
     if not prefix or len(prefix.split('/')) < 3:
         raise ValueError('Refusing a broad S3 prefix')
-    result = aws_json(['s3api', 'list-objects-v2', '--bucket', bucket, '--prefix', prefix,
-                       '--max-keys', '1', '--no-paginate', '--region', config['region']])
+    location = ['--bucket', bucket, '--prefix', prefix]
+    result = s3_json(config, endpoint, ['list-objects-v2', *location, '--max-keys', '1'])
     if result.get('KeyCount', 0):
         raise ValueError('S3 prefix is already used')
-    versions = aws_json(['s3api', 'list-object-versions', '--bucket', bucket, '--prefix', prefix,
-                         '--max-keys', '1', '--no-paginate', '--region', config['region']])
-    uploads = aws_json(['s3api', 'list-multipart-uploads', '--bucket', bucket, '--prefix', prefix,
-                        '--max-uploads', '1', '--no-paginate', '--region', config['region']])
+    versions = s3_json(config, endpoint, ['list-object-versions', *location, '--max-keys', '1'])
+    uploads = s3_json(config, endpoint, ['list-multipart-uploads', *location, '--max-uploads', '1'])
     if versions.get('Versions') or versions.get('DeleteMarkers') or uploads.get('Uploads'):
         raise ValueError('S3 prefix contains retained versions, tombstones or multipart uploads')
 
 
-def inventory(config):
+def inventory(config, endpoint):
     """After both JVMs stop; current object versions only, with an explicit coverage label."""
     bucket, prefix = config['storage'][5:].split('/', 1)
     count = size = 0
@@ -269,11 +318,10 @@ def inventory(config):
     while True:
         if time.monotonic() > deadline:
             raise TimeoutError('Inventory deadline')
-        args = ['s3api', 'list-objects-v2', '--bucket', bucket, '--prefix', prefix,
-                '--no-paginate', '--region', config['region']]
+        args = ['list-objects-v2', '--bucket', bucket, '--prefix', prefix]
         if token:
             args += ['--continuation-token', token]
-        page = aws_json(args)
+        page = s3_json(config, endpoint, args)
         count += len(page.get('Contents', []))
         size += sum(item['Size'] for item in page.get('Contents', []))
         token = page.get('NextContinuationToken')
@@ -321,29 +369,64 @@ def cloudwatch(config, start, end):
 def run(config):
     metadata = validate(config)
     metadata['environment_check'] = check_environment(config)
-    verify_fresh_storage(config)
+    verify_fresh_storage(config, metadata['s3_endpoint'])
     if 'relive' in metadata:
         relive_experiment.verify_table(config, metadata['relive'], aws_json)
         relive_experiment.verify_worker(config, aws_json)
+    requested = None
+    def request_stop(signum, _frame):
+        # Raising here could interrupt helper restoration or a partially accepted launch.
+        nonlocal requested
+        requested = signal.Signals(signum).name
+    def check_stop():
+        if requested:
+            raise RuntimeError('Supervisor received ' + requested)
+        if Path(config['stop_file']).exists():
+            raise RuntimeError('External stop requested')
+    previous = {sig: signal.signal(sig, request_stop) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        check_stop()
+        supervise(config, metadata, check_stop)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def supervise(config, metadata, check_stop):
     report = Path(config['report']).resolve()
     output = report.parent / 'observations'
     output.mkdir()
+    metadata['observation_id'] = str(uuid.uuid4())
     write_json(output / 'configuration.json', metadata)
-    events_path = report.with_name(report.name + '.events.jsonl')
+    raw_report = output / 'replay' / report.name
+    raw_report.parent.mkdir()
+    events_path = raw_report.with_name(raw_report.name + '.events.jsonl')
     helpers = metadata.get('efs', {}).get('proxy_pids', [])
+    budget = ServiceBudget(config['resources']['service'], helpers)
+    roles = ('service', 'replay', 'maintenance') if 'relive' in metadata else ('service', 'replay')
+    planned = {role: 'sibench-' + role + '-' + uuid.uuid4().hex[:12] + '.service'
+               for role in roles}
+    pending = pending_run(config)
     observer = Observer(output / 'resources.jsonl.gz', config.get('efs_mount'), helpers,
                         config.get('interfaces', []))
     units, groups, terminal = {}, {}, {}
-    budget = ServiceBudget(config['resources']['service'], helpers)
     started = time.monotonic()
     started_utc = utc()
     current_phase, phase_started = 'startup', started
     last_sample = last_guard = 0.0
+    failed = None
     events = (output / 'supervisor.jsonl').open('x')
     def event(name, **fields):
-        events.write(json.dumps({'event': name, 'at_utc': utc(),
-                                'monotonic_nanos': time.monotonic_ns(), **fields}) + '\n')
-        events.flush()
+        nonlocal failed
+        try:
+            events.write(json.dumps({'event': name, 'at_utc': utc(),
+                                    'monotonic_nanos': time.monotonic_ns(), **fields}) + '\n')
+            events.flush()
+        except Exception as error:
+            if failed is None and current_phase != 'shutdown':
+                raise
+            # A broken evidence sink must never skip a stop request or helper restoration.
+            failed = failed or str(error) or type(error).__name__
     def phase(name):
         nonlocal current_phase, phase_started
         current_phase, phase_started = name, time.monotonic()
@@ -356,7 +439,9 @@ def run(config):
         for role, unit in units.items():
             status = unit_status(unit)
             terminal[role] = status
-            if status['ControlGroup']:
+            if current_phase != 'shutdown':
+                check_launcher(role, status, output / (role + '.exit.json'))
+            if status.get('ControlGroup'):
                 groups[role] = str(Path('/sys/fs/cgroup') / status['ControlGroup'].lstrip('/'))
             else:
                 groups.pop(role, None)
@@ -370,9 +455,12 @@ def run(config):
             raise RuntimeError('Resource sampling gap exceeds its configured limit')
     def guard():
         nonlocal last_guard
+        check_stop()
         observe()
         if time.monotonic() - started > config['limits']['overall_seconds']:
             raise TimeoutError('Overall execution deadline')
+        if 'maintenance' in units and (output / 'maintenance.exit.json').exists():
+            raise RuntimeError('Relive maintenance exited before the service')
         if time.monotonic() - last_guard < config.get('sample_seconds', 1):
             time.sleep(.1)
             return
@@ -380,27 +468,32 @@ def run(config):
         free = os.statvfs(output)
         if free.f_bavail * free.f_frsize < config.get('minimum_free_bytes', 10 * 1024**3):
             raise RuntimeError('Free disk limit')
-        if Path(config['stop_file']).exists():
-            raise RuntimeError('External stop requested')
-        if 'maintenance' in units and (output / 'maintenance.exit.json').exists():
-            raise RuntimeError('Relive maintenance exited before the service')
         if 'efs' in metadata and efs_identity(config['efs_mount'], config['efs_filesystem_id']) != metadata['efs']:
             raise RuntimeError('EFS mount or TLS proxy identity changed')
-        for group in groups.values():
-            path = Path(group) / 'memory.events'
-            if path.exists():
-                counters = dict(line.split() for line in path.read_text().splitlines())
-                if int(counters.get('oom', 0)) or int(counters.get('oom_kill', 0)):
-                    raise RuntimeError('Memory allocation/OOM event')
         time.sleep(0.1)
     def java(role):
         return [config['java'], '-Xmx' + config['resources'][role]['java_heap'],
                 '-Xlog:gc*,safepoint:file=' + str(output / (role + '.gc.log')) + ':time,uptime,level,tags']
-    failed = None
+    def start(role, argv):
+        check_stop()
+        # A launch command can fail after the manager accepted the unit.
+        units[role] = planned[role]
+        launch(config, role, output, argv, units[role])
+        observe(True)
+    def shutdown_sample(force=False):
+        nonlocal failed
+        try:
+            observe(force)
+        except Exception as error:
+            failed = failed or str(error) or type(error).__name__
+            event('shutdown_observation_failure', error=str(error))
+    write_json(pending, {'observations': str(output), 'units': planned,
+                         'service_slice': budget.slice, 'at_utc': utc()})
     try:
         event('begin')
+        check_stop()
         budget.open()
-        config['service_slice'] = budget.slice
+        config = dict(config, service_slice=budget.slice)
         write_json(output / 'service-budget.json', budget.describe())
         observe(True)
         port = metadata['service_port']
@@ -412,23 +505,23 @@ def run(config):
             Path(metadata['relive']['database']).mkdir(parents=True, exist_ok=False)
         else:
             native.append('-Dsibench.' + metadata['backend'] + '.library=' + config['native_library'])
-        units['service'] = launch(config, 'service', output, [*java('service'), *native, '-jar', config['jar'],
-                                    'index-server', config['runtime'], config['service']])
+        start('service', [*java('service'), *native, '-jar', config['jar'],
+                          'index-server', config['runtime'], config['service']])
         while True:
             guard()
             if (output / 'service.exit.json').exists():
                 raise RuntimeError('Service exited before readiness')
             if time.monotonic() - phase_started > config['limits']['startup_seconds']:
                 raise TimeoutError('Service startup deadline')
-            if ' on port ' in (output / 'service.stdout.log').read_text():
+            if any(line.startswith('index-server ') and line.endswith(f' on port {port}')
+                   for line in (output / 'service.stdout.log').read_text().splitlines()):
                 break
         if 'relive' in metadata:
-            units['maintenance'] = launch(config, 'maintenance', output,
-                                          [sys.executable, relive_experiment.__file__, str(output)])
+            start('maintenance', [sys.executable, relive_experiment.__file__, str(output)])
         phase('preflight_and_baseline')
-        units['replay'] = launch(config, 'replay', output, [*java('replay'), '-jar', config['jar'],
-                                   'replay-service', config['runtime'], config['selector'], str(report),
-                                   '--timing', str(output / 'replay-timing.json')])
+        start('replay', [*java('replay'), '-jar', config['jar'],
+                         'replay-service', config['runtime'], config['selector'], str(raw_report),
+                         metadata['observation_id'], '--timing', str(output / 'replay-timing.json')])
         tail = EventTail(events_path)
         cutoff_epoch = None
         baseline_started = time.monotonic()
@@ -451,12 +544,8 @@ def run(config):
                     raise TimeoutError('Baseline/preflight deadline')
         if json.loads((output / 'replay.exit.json').read_text())['exit_code'] != 0:
             raise RuntimeError('Replay failed; retain the first failure')
-        result = json.loads(report.read_text())
-        if result['status'] != 'passed':
-            raise RuntimeError('Replay report did not pass')
-        window = result['result']['workload']['dispatch']['workload_window']
-        if window['stop_reason'] != 'duration_limit':
-            raise RuntimeError('Early EOF is not a complete-duration experiment')
+        jar = (Path(config['repository']) / config['jar']).resolve()
+        verified = verify_observation(raw_report, metadata, metadata['files_sha256'][str(jar)])
         phase('maintenance')
         while time.monotonic() - phase_started < config['limits']['maintenance_seconds']:
             guard()
@@ -467,7 +556,8 @@ def run(config):
         event('failure', error=failed)
     finally:
         phase('shutdown')
-        # Drain maintenance before sealing. A successful close permits a final collection audit.
+        shutdown_complete = True
+        # Stop replay, drain maintenance, then close the service before the collection audit.
         for role in ('replay', 'service', 'maintenance'):
             if role not in units:
                 continue
@@ -476,76 +566,123 @@ def run(config):
                 try:
                     (output / 'maintenance.finish').touch(exist_ok=False)
                     deadline = time.monotonic() + config['limits']['shutdown_seconds']
+                    maintenance_exit = output / 'maintenance.exit.json'
                     while not (output / 'maintenance.drained').exists():
+                        check_stop()
+                        check_launcher('maintenance', unit_status(units['maintenance']), maintenance_exit)
                         observe()
-                        if (output / 'maintenance.exit.json').exists() or time.monotonic() > deadline:
+                        if maintenance_exit.exists() or time.monotonic() > deadline:
                             raise RuntimeError('Maintenance failed to drain')
                         time.sleep(.1)
+                    if maintenance_exit.exists():
+                        raise RuntimeError('Relive maintenance exited before the service')
                 except Exception as error:
                     failed = str(error) or type(error).__name__
                     event('shutdown_failure', role='maintenance', error=failed)
             try:
-                if (role != 'maintenance' or failed) and not (output / (role + '.exit.json')).exists():
-                    command(['systemctl', '--user', 'kill', '--kill-whom=main', '--signal=SIGTERM', unit])
+                exit_path = output / (role + '.exit.json')
+                if not exit_path.exists() and (role != 'maintenance' or failed):
+                    check_launcher(role, unit_status(unit), exit_path)
+                    command(['systemctl', '--user', 'kill', '--kill-who=main', '--signal=SIGTERM', unit])
                 deadline = time.monotonic() + config['limits']['shutdown_seconds']
-                while not (output / (role + '.exit.json')).exists():
-                    observe()
+                while not exit_path.exists():
+                    check_launcher(role, unit_status(unit), exit_path)
+                    shutdown_sample()
                     if time.monotonic() > deadline:
                         raise TimeoutError('Unresolved shutdown: ' + role + '; do not start another run')
                     time.sleep(.1)
-                observe(True)
+                shutdown_sample(True)
                 # The launcher captures cgroup totals before exiting; wait for the unit too.
-                while unit_status(unit)['SubState'] == 'running':
+                status = unit_status(unit)
+                while status['MainPID'] != '0':
                     if time.monotonic() > deadline:
                         raise TimeoutError('Launcher did not exit')
                     time.sleep(.1)
-                terminal[role] = unit_status(unit)
-                if role == 'maintenance' and failed is None:
-                    if json.loads((output / 'maintenance.exit.json').read_text())['exit_code'] != 0:
-                        raise RuntimeError('Relive maintenance or final collection audit failed')
-                    if not (output / 'collection.json').is_file():
-                        raise RuntimeError('Missing collection audit')
+                    status = unit_status(unit)
+                terminal[role] = status
             except Exception as error:
-                failed = failed or str(error)
+                shutdown_complete = False
+                failed = failed or str(error) or type(error).__name__
                 event('shutdown_failure', role=role, error=str(error))
+                try:
+                    command(['systemctl', '--user', 'stop', '--no-block', unit])
+                except (OSError, subprocess.SubprocessError) as stop_error:
+                    event('stop_request_failure', role=role, error=str(stop_error))
+        shutdown_sample(True)
         try:
-            observe(True)
             if budget.path and budget.path.exists():
-                write_json(output / 'service-budget-final.json', cgroup_sample(budget.path))
+                final_budget = cgroup_sample(budget.path)
+                write_json(output / 'service-budget-final.json', final_budget)
+                require_no_oom('service_total', final_budget)
+            else:
+                raise RuntimeError('Missing final shared service cgroup')
+        except Exception as error:
+            failed = failed or str(error) or type(error).__name__
+            event('final_observation_failure', error=str(error))
+        try:
             budget.close()
         except Exception as error:
-            failed = failed or str(error)
+            shutdown_complete = False
+            failed = failed or str(error) or type(error).__name__
             event('budget_restore_failure', error=str(error))
-        observer.close()
-        event('processes_stopped', units=terminal)
-        events.close()
+        event('processes_stopped' if shutdown_complete else 'shutdown_unresolved', units=terminal)
+        for stream in (observer, events):
+            try:
+                stream.close()
+            except Exception as error:
+                failed = failed or str(error) or type(error).__name__
+        if shutdown_complete:
+            pending.unlink()
     try:
         exits = {role: json.loads((output / (role + '.exit.json')).read_text())
                  for role in units if (output / (role + '.exit.json')).exists()}
         write_json(output / 'resource-summary.json', resource_summary(output / 'resources.jsonl.gz', exits))
+        if exits.keys() != units.keys():
+            raise RuntimeError('Missing final launcher exit evidence')
+        for role, record in exits.items():
+            require_no_oom(role, record['cgroup'])
+        if 'service' in exits and exits['service']['exit_code'] not in (0, -signal.SIGTERM, 128 + signal.SIGTERM):
+            raise RuntimeError('Unexpected service exit code: ' + str(exits['service']['exit_code']))
+        if 'maintenance' in exits:
+            if exits['maintenance']['exit_code'] != 0:
+                raise RuntimeError('Relive maintenance or final collection audit failed')
+            if not (output / 'collection.json').is_file():
+                raise RuntimeError('Missing collection audit')
+        check_stop()
     except Exception as error:
-        failed = failed or str(error)
+        failed = failed or str(error) or type(error).__name__
     if failed is None:
         try:
             stats_path = Path(metadata['statistics'])
             stats = [json.loads(line) for line in stats_path.read_text().splitlines()]
             closed = json.loads(stats_path.with_name(stats_path.name + '.closed.json').read_text())
-            if not stats or not stats[-1]['statistics']['complete'] or 'error' in stats[-1] or not closed['complete']:
-                raise RuntimeError('Incomplete final service / post-close measurements')
-            records = [json.loads(line) for line in events_path.read_text().splitlines()]
-            if records[-1]['event'] != 'replay_complete':
-                raise RuntimeError('Missing final replay event')
+            event_data = events_path.read_bytes()
+            records = [json.loads(line) for line in event_data.splitlines()]
+            require_measurements(stats, closed, records)
+            verified['.events.jsonl'] = hashlib.sha256(event_data).hexdigest()
             with (output / 'client-intervals.jsonl').open('x') as stream:
                 for interval in client_intervals(records):
                     stream.write(json.dumps(interval) + '\n')
             with (output / 'service-intervals.jsonl').open('x') as stream:
                 for interval in service_intervals(stats, records):
                     stream.write(json.dumps(interval) + '\n')
-            write_json(output / 'storage-inventory.json', inventory(config))
+            write_json(output / 'storage-inventory.json', inventory(config, metadata['s3_endpoint']))
             write_json(output / 'cloudwatch.json', cloudwatch(config, started_utc, utc()))
+            check_stop()
+            # The JVM exited before maintenance. Reject any replacement during teardown.
+            for suffix, digest in verified.items():
+                path = raw_report.with_name(raw_report.name + suffix)
+                with path.open('rb') as stream:
+                    if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+                        raise ValueError(f'Replay evidence changed before publication: {path}')
+            for suffix in ('.baseline.json', '.events.jsonl', '.index-manifest.json', ''):
+                os.link(raw_report.with_name(raw_report.name + suffix),
+                        report.with_name(report.name + suffix))
         except Exception as error:
-            failed = str(error)
+            failed = str(error) or type(error).__name__
     write_json(output / 'outcome.json', {'status': 'failed' if failed else 'passed',
+               'observation_id': metadata['observation_id'],
+               'report_sha256': None if failed else verified[''],
                'error': failed, 'finished_at_utc': utc(), 'units': terminal,
                'scope': 'one observed run; resource and request measurements retain their recorded scope'})
     if failed:

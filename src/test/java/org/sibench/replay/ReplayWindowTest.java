@@ -7,9 +7,14 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Test;
 import org.sibench.trace.IndexKey;
 import org.sibench.trace.IndexOperationTrace;
@@ -32,7 +37,17 @@ public class ReplayWindowTest {
     private static final long SECOND = 1_000_000_000L;
     private static final ReplayConfig CONFIG =
             new ReplayConfig(
-                    false, 0, 0, 0, 0, 1, 16, 60, 1, 1 << 20, new ReplayConfig.WorkloadLimit(1, 5));
+                    false,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    16,
+                    60,
+                    1,
+                    1 << 20,
+                    Optional.of(new ReplayConfig.WorkloadLimit(1, 5)));
 
     private static Operation write(long version) {
         return IndexOperationTrace.write(
@@ -49,11 +64,161 @@ public class ReplayWindowTest {
         };
     }
 
+    @Test
+    public void preflightAndSnapshotVerificationAlwaysReadTheWholeWorkload() throws Exception {
+        var input =
+                source(
+                        List.of(
+                                transaction(1, TRANSACTION_BEGIN, 1, 1, 0),
+                                write(1),
+                                transaction(2, TRANSACTION_COMMIT, 1, 1, 1),
+                                transaction(3, TRANSACTION_BEGIN, 2, 2, 0),
+                                write(2),
+                                transaction(4, TRANSACTION_COMMIT, 2, 2, 1)));
+        for (var phase :
+                List.of(
+                        ReplayProjection.Phase.PREFLIGHT,
+                        ReplayProjection.Phase.SNAPSHOT_SEARCHES)) {
+            var sent = new ArrayList<Operation>();
+            try (var replay =
+                    new ReplayProjection(
+                            CONFIG,
+                            phase,
+                            ReplayTarget.immediate(sent::add),
+                            () -> {
+                                throw new AssertionError("Unexpected workload clock");
+                            })) {
+                replay.read(input);
+                replay.finish();
+                assertEquals(2L, replay.describe().get("last_resolved_version"));
+                assertFalse(replay.describe().containsKey("workload_window"));
+                assertEquals(
+                        phase == ReplayProjection.Phase.PREFLIGHT
+                                ? List.of(write(1), write(2))
+                                : List.of(),
+                        sent);
+            }
+        }
+    }
+
+    @Test
+    public void admittedEmptyTransactionKeepsItsLatencyAcrossTheCutoff() throws Exception {
+        var clock = new AtomicLong(SECOND);
+        try (var dispatcher =
+                new ReplayDispatcher(
+                        CONFIG,
+                        ReplayProjection.Phase.WORKLOAD,
+                        ReplayTarget.immediate(o -> fail()),
+                        clock::get)) {
+            clock.set(2 * SECOND - 1);
+            assertTrue(dispatcher.continueInput(true));
+            clock.set(3 * SECOND);
+            dispatcher.beginTransaction(1);
+            dispatcher.endTransaction();
+            assertFalse(dispatcher.continueInput(true));
+            dispatcher.drain();
+            var latency = (Map<?, ?>) dispatcher.telemetry().get("transaction_latency");
+            assertEquals(1L, latency.get("count"));
+            assertEquals(1000.000001, (double) latency.get("mean_ms"), 1e-9);
+        }
+    }
+
+    @Test(timeout = 5000)
+    public void stalledPrefetchCannotOutliveTheDrainAllowanceSilently() throws Exception {
+        var blockedAt = new AtomicLong();
+        java.util.function.LongSupplier clock =
+                () -> {
+                    long since = blockedAt.get();
+                    return since == 0 ? SECOND : 6 * SECOND + (System.nanoTime() - since);
+                };
+        var release = new CountDownLatch(1);
+        var reader = new AtomicReference<Thread>();
+        IndexOperationTrace.Source stalled =
+                consumer -> {
+                    reader.set(Thread.currentThread());
+                    // One second remains on the original drain deadline.
+                    blockedAt.set(System.nanoTime());
+                    try {
+                        release.await(2, TimeUnit.SECONDS);
+                    } catch (InterruptedException cancel) {
+                        // Model a read that stays blocked even after cancellation.
+                        try {
+                            release.await(2, TimeUnit.SECONDS);
+                        } catch (InterruptedException unexpected) {
+                            throw new IOException(unexpected);
+                        }
+                    }
+                    return 0;
+                };
+        try (var replay =
+                new ReplayProjection(
+                        CONFIG,
+                        ReplayProjection.Phase.WORKLOAD,
+                        ReplayTarget.immediate(o -> fail()),
+                        clock)) {
+            var failure = assertThrows(IOException.class, () -> replay.read(stalled));
+            assertTrue(
+                    failure.getMessage(), failure.getMessage().contains("Workload drain timeout"));
+            assertTrue(reader.get().isAlive());
+            assertTrue(reader.get().isDaemon());
+        } finally {
+            release.countDown();
+            reader.get().join(1000);
+            assertFalse(reader.get().isAlive());
+        }
+    }
+
+    @Test(timeout = 5000)
+    public void telemetryCountsOnlyAcceptedSendsAndClassifiesThemByStartTime() throws Exception {
+        var clock = new AtomicLong(SECOND);
+        var sent = new CompletableFuture<Void>();
+        var response = new CompletableFuture<Void>();
+        try (var dispatcher =
+                new ReplayDispatcher(
+                        CONFIG,
+                        ReplayProjection.Phase.WORKLOAD,
+                        id -> (seq, op, stored) -> new ReplayTarget.SendHandle(sent, response),
+                        clock::get)) {
+            var sender =
+                    new FutureTask<Void>(
+                            () -> {
+                                assertTrue(dispatcher.continueInput(true));
+                                dispatcher.beginTransaction(1);
+                                dispatcher.send(write(1), null);
+                                dispatcher.endTransaction();
+                                dispatcher.drain();
+                                return null;
+                            });
+            new Thread(sender).start();
+            try {
+                long deadline = System.nanoTime() + SECOND;
+                while (response.getNumberOfDependents() == 0 && System.nanoTime() < deadline)
+                    Thread.sleep(1);
+                var sample = dispatcher.telemetry();
+                assertEquals(1, sample.get("in_flight_rpcs"));
+                var window = (Map<?, ?>) sample.get("workload_window");
+                assertEquals(0L, window.get("sent_after_window_rpcs"));
+                assertEquals(0L, window.get("sent_after_window_operations"));
+                assertEquals(0L, window.get("sent_rpcs"));
+                assertEquals(Map.of(), window.get("sent_by_kind"));
+            } finally {
+                clock.set(3 * SECOND);
+                sent.complete(null);
+                response.complete(null);
+                sender.get(1, TimeUnit.SECONDS);
+            }
+            var window = (Map<?, ?>) dispatcher.telemetry().get("workload_window");
+            assertEquals(1L, window.get("sent_rpcs"));
+            assertEquals(1L, window.get("sent_operations"));
+            assertEquals(0L, window.get("sent_after_window_rpcs"));
+            assertEquals(1L, window.get("completed_after_window_rpcs"));
+        }
+    }
+
     @Test(timeout = 5000)
     public void deadlinePreservesWholeGroupPrivateContextAndTransactionButStopsPrefetchedNext()
             throws Exception {
         var clock = new AtomicLong(SECOND);
-        var window = new ReplayWindow(CONFIG.workloadLimit(), clock::get);
         var operations = new ArrayList<Operation>();
         operations.add(transaction(1, TRANSACTION_BEGIN, 1, 1, 0));
         var local =
@@ -85,15 +250,14 @@ public class ReplayWindowTest {
         try (var replay =
                 new ReplayProjection(
                         CONFIG,
-                        true,
+                        ReplayProjection.Phase.WORKLOAD,
                         ReplayTarget.immediate(
                                 o -> {
                                     received.add(o);
                                     clock.set(
                                             3 * SECOND); // First RPC crosses the one-second window.
                                 }),
-                        false,
-                        window)) {
+                        clock::get)) {
             replay.read(
                     consumer -> {
                         try {
@@ -130,20 +294,18 @@ public class ReplayWindowTest {
     @Test(timeout = 5000)
     public void earlyEofHasItsOwnCutoffAndLateAckRemainsInLatency() throws Exception {
         var clock = new AtomicLong(SECOND);
-        var window = new ReplayWindow(CONFIG.workloadLimit(), clock::get);
         var response = new CompletableFuture<Void>();
         try (var replay =
                 new ReplayProjection(
                         CONFIG,
-                        true,
+                        ReplayProjection.Phase.WORKLOAD,
                         id ->
                                 (sequence, operation, stored) -> {
                                     clock.addAndGet(100_000_000L);
                                     return new ReplayTarget.SendHandle(
                                             CompletableFuture.completedFuture(null), response);
                                 },
-                        false,
-                        window)) {
+                        clock::get)) {
             replay.read(
                     source(
                             List.of(
@@ -169,18 +331,16 @@ public class ReplayWindowTest {
     @Test(timeout = 5000)
     public void tailDeadlineFailsEvenWithAnUnexpiredRpcTimeout() throws Exception {
         var clock = new AtomicLong(SECOND);
-        var window = new ReplayWindow(CONFIG.workloadLimit(), clock::get);
         var response = new CompletableFuture<Void>();
         try (var replay =
                 new ReplayProjection(
                         CONFIG,
-                        true,
+                        ReplayProjection.Phase.WORKLOAD,
                         id ->
                                 (sequence, operation, stored) ->
                                         new ReplayTarget.SendHandle(
                                                 CompletableFuture.completedFuture(null), response),
-                        false,
-                        window)) {
+                        clock::get)) {
             replay.read(
                     source(
                             List.of(
@@ -197,18 +357,16 @@ public class ReplayWindowTest {
     @Test(timeout = 5000)
     public void failedTailAckCannotBecomeSuccessfulTimedCompletion() throws Exception {
         var clock = new AtomicLong(SECOND);
-        var window = new ReplayWindow(CONFIG.workloadLimit(), clock::get);
         var response = new CompletableFuture<Void>();
         try (var replay =
                 new ReplayProjection(
                         CONFIG,
-                        true,
+                        ReplayProjection.Phase.WORKLOAD,
                         id ->
                                 (sequence, operation, stored) ->
                                         new ReplayTarget.SendHandle(
                                                 CompletableFuture.completedFuture(null), response),
-                        false,
-                        window)) {
+                        clock::get)) {
             replay.read(
                     source(
                             List.of(
@@ -226,14 +384,12 @@ public class ReplayWindowTest {
     @Test(timeout = 5000)
     public void windowCountsSuccessfulAcksAndTransactionsBeforeTheBoundary() throws Exception {
         var clock = new AtomicLong(SECOND);
-        var window = new ReplayWindow(CONFIG.workloadLimit(), clock::get);
         try (var replay =
                 new ReplayProjection(
                         CONFIG,
-                        true,
+                        ReplayProjection.Phase.WORKLOAD,
                         ReplayTarget.immediate(o -> clock.addAndGet(100_000_000L)),
-                        false,
-                        window)) {
+                        clock::get)) {
             replay.read(
                     source(
                             List.of(

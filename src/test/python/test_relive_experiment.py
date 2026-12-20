@@ -37,15 +37,18 @@ class ReliveExperimentTest(unittest.TestCase):
                        'runtime': str(root/'runtime.yaml'), 'service': str(root/'service.yaml'),
                        'storage': 's3://fixture/work/run/', 'environment_script': str(root/'test.sh'),
                        'region': 'us-east-2', 'report': str(root/'report.json'),
-                       'stop_file': str(root/'STOP'), 'database_path': self.doc['cfs_root'],
+                       'stop_file': str(root/'STOP'), 'lock_file': str(root/'lock'),
+                       'database_path': self.doc['cfs_root'],
                        'efs_mount': str(root/'efs'), 'efs_filesystem_id': 'fs-test', 'relive': self.settings,
                        'resources': {'service': {'cpus': '0', 'cpu_quota': '100%', 'memory_max': '1G'},
                                      'replay': {'cpus': '1'}},
                        'limits': {'startup_seconds': 5, 'baseline_seconds': 30, 'overall_seconds': 180,
                                   'maintenance_seconds': 10, 'shutdown_seconds': 90}}
         (root/'test.sh').touch()
-        (root/'runtime.yaml').write_text(json.dumps({'replay': {'workload_limit': {'duration_seconds': 20}},
-                                                   'object_storage': {'aws': {'region': 'us-east-2'}}}))
+        (root/'runtime.yaml').write_text(json.dumps({
+            'target': {'service': {'endpoint': '127.0.0.1:50551'}},
+            'replay': {'workload_limit': {'duration_seconds': 20, 'drain_timeout_seconds': 10}},
+            'object_storage': {'aws': {'region': 'us-east-2', 'endpoint': 'https://s3.us-east-2.amazonaws.com'}}}))
         (root/'service.yaml').write_text(json.dumps({'service': self.backend,
                                                     'execution': {'statistics': str(root/'stats.jsonl')}}))
         self.report = {'shard': 'a', 'generation': 17, 'leased': True, 'staleSegments': [],
@@ -133,8 +136,9 @@ class ReliveExperimentTest(unittest.TestCase):
     def test_maintenance_charged_to_service(self):
         self.config['service_slice'] = 'fixture.slice'
         with patch.object(runner, 'command') as invoke:
-            runner.launch(self.config, 'maintenance', self.root, ['compactor'])
+            runner.launch(self.config, 'maintenance', self.root, ['compactor'], 'fixture.service')
         args = invoke.call_args.args[0]
+        self.assertIn('--unit=fixture.service', args)
         self.assertIn('--slice=fixture.slice', args)
         self.assertIn('--property=CPUAffinity=0', args)
         self.assertIn('--property=MemoryMax=1G', args)

@@ -9,6 +9,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
 import org.sibench.adapters.ValueKind;
 import org.sibench.trace.IndexKey;
 import org.sibench.trace.IndexOperationTrace;
@@ -52,10 +53,16 @@ public final class StreamingLatencyCheck {
                         292,
                         "checked_results",
                         200));
-        var config = new ReplayConfig(false, 0, 0, WARMUP, 0, 2, 64, 5, 16, 1 << 20);
+        var config =
+                new ReplayConfig(false, 0, 0, WARMUP, 0, 2, 64, 5, 16, 1 << 20, Optional.empty());
         var requests = new TraceRequests(ValueKind.ROW_ID);
         try (var grpc = new GrpcService(args[0], requests, BINDING, 5)) {
-            try (var baseline = new ReplayDispatcher(config, grpc.factory(), 0)) {
+            try (var baseline =
+                    new ReplayDispatcher(
+                            config,
+                            ReplayProjection.Phase.BASELINE,
+                            grpc.factory(),
+                            System::nanoTime)) {
                 for (int key = 0; key < BASELINE_ROWS; key++) {
                     var operation =
                             IndexOperationTrace.write(
@@ -79,7 +86,12 @@ public final class StreamingLatencyCheck {
                 report.put("baseline", counts);
             }
             report.put("service_description", grpc.description());
-            try (var replay = new ReplayDispatcher(config, grpc.factory(), WARMUP)) {
+            try (var replay =
+                    new ReplayDispatcher(
+                            config,
+                            ReplayProjection.Phase.WORKLOAD,
+                            grpc.factory(),
+                            System::nanoTime)) {
                 long event = BASELINE_ROWS, version = 0;
                 for (int cycle = 0; cycle < CYCLES; cycle++) {
                     var key = IndexKey.ofInt(cycle % BASELINE_ROWS);

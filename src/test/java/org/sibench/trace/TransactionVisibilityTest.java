@@ -13,6 +13,7 @@ import org.sibench.adapters.IndexStatus;
 import org.sibench.adapters.IndexTestSupport;
 import org.sibench.adapters.ValueKind;
 import org.sibench.adapters.VersionedIndexBackend;
+import org.sibench.replay.ReplayTestSupport;
 import org.sibench.replay.TraceRequests;
 
 public class TransactionVisibilityTest {
@@ -217,18 +218,20 @@ public class TransactionVisibilityTest {
                                         response);
                             };
                     var factory = org.sibench.replay.InProcessService.factory(executor, requests);
-                    var config =
-                            new org.sibench.replay.ReplayConfig(
-                                    true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20);
+                    var config = ReplayTestSupport.fullReplay(true);
                     try (var load =
-                            org.sibench.replay.ReplayProjection.withClients(
-                                    config, false, factory)) {
+                            new org.sibench.replay.ReplayProjection(
+                                    config,
+                                    org.sibench.replay.ReplayProjection.Phase.BASELINE,
+                                    factory)) {
                         ProtoTrace.read(baseline, base.sha256(), base.logicalSha256(), load);
                         load.finish();
                     }
                     try (var runtime =
-                            org.sibench.replay.ReplayProjection.withClients(
-                                    config, true, factory)) {
+                            new org.sibench.replay.ReplayProjection(
+                                    config,
+                                    org.sibench.replay.ReplayProjection.Phase.WORKLOAD,
+                                    factory)) {
                         ProtoTrace.read(file, writer.sha256(), writer.logicalSha256(), runtime);
                         runtime.finish();
                         assertEquals(3L, runtime.describe().get("private_context_reads"));

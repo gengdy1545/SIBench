@@ -40,67 +40,42 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
 
     private Thread owner;
     private boolean failed;
-    private final ReplayWindow window;
     private long skippedWrites;
     private long lastCompletedTransactionId;
     private long privateReads, privateWriteEntries;
 
-    public ReplayProjection(
-            ReplayConfig config, boolean sourceTransactions, IndexOperationTrace.Consumer target) {
-        this(config, sourceTransactions, ReplayTarget.immediate(target));
+    /**
+     * Only workload execution uses the configured runtime limit. Preflight scans the full input.
+     */
+    public enum Phase {
+        BASELINE,
+        PREFLIGHT,
+        WORKLOAD,
+        SNAPSHOT_SEARCHES
     }
 
-    public static ReplayProjection withClients(
-            ReplayConfig config, boolean sourceTransactions, ReplayTarget.Factory target) {
-        return new ReplayProjection(config, sourceTransactions, target, false);
-    }
-
-    /** Sends snapshot searches to an index that already holds the complete Trace. */
-    public static ReplayProjection snapshotSearches(
-            ReplayConfig config, ReplayTarget.Factory target) {
-        return new ReplayProjection(config, true, target, true);
-    }
-
-    private ReplayProjection(
-            ReplayConfig config, boolean sourceTransactions, ReplayTarget.Factory target) {
-        this(config, sourceTransactions, target, false);
-    }
-
-    private ReplayProjection(
-            ReplayConfig config,
-            boolean sourceTransactions,
-            ReplayTarget.Factory target,
-            boolean snapshotOnly) {
-        this(config, sourceTransactions, target, snapshotOnly, null);
+    public ReplayProjection(ReplayConfig config, Phase phase, ReplayTarget.Factory target) {
+        this(config, phase, target, System::nanoTime);
     }
 
     ReplayProjection(
             ReplayConfig config,
-            boolean sourceTransactions,
+            Phase phase,
             ReplayTarget.Factory target,
-            boolean snapshotOnly,
-            ReplayWindow window) {
-        this(config, sourceTransactions, target, snapshotOnly, window, null);
+            java.util.function.LongSupplier clock) {
+        this(config, phase, target, clock, null);
     }
 
     ReplayProjection(
             ReplayConfig config,
-            boolean sourceTransactions,
+            Phase phase,
             ReplayTarget.Factory target,
-            boolean snapshotOnly,
-            ReplayWindow window,
+            java.util.function.LongSupplier clock,
             WriteProbes probes) {
-        this.window = window;
-        this.snapshotOnly = snapshotOnly;
-        this.secondaryIndexes = config.secondaryIndexes();
-        this.sourceTransactions = sourceTransactions;
-        this.dispatcher =
-                new ReplayDispatcher(
-                        sourceTransactions ? config : config.forBaseline(),
-                        target,
-                        sourceTransactions ? config.warmupOperations() : 0,
-                        window,
-                        probes);
+        snapshotOnly = phase == Phase.SNAPSHOT_SEARCHES;
+        secondaryIndexes = config.secondaryIndexes();
+        sourceTransactions = phase != Phase.BASELINE;
+        dispatcher = new ReplayDispatcher(config, phase, target, clock, probes);
     }
 
     public boolean includes(Operation operation) {
@@ -299,8 +274,9 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
 
     /** Read a complete input, or a timed prefix ending between whole source transactions. */
     public void read(IndexOperationTrace.Source source) throws IOException {
+        var window = dispatcher.window;
         if (window == null) {
-            ReplayInput.read(source, this);
+            TracePrefetch.read(source, this);
             return;
         }
         long count =
@@ -309,8 +285,9 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
                         this,
                         () ->
                                 dispatcher.continueInput(
-                                        activeTransaction == 0 && searchGroup.isEmpty()));
-        if (count >= 0) dispatcher.inputFinished(true);
+                                        activeTransaction == 0 && searchGroup.isEmpty()),
+                        window);
+        if (count >= 0) dispatcher.inputExhausted();
     }
 
     public void finish() throws IOException {

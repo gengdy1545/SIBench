@@ -129,9 +129,9 @@ public final class DriverCapacityCheck {
         long[] next = {1000};
         var targets = ReplayTarget.immediate(operation -> {});
         try (var projection =
-                ReplayProjection.withClients(
+                new ReplayProjection(
                         CapacityConfig.of(trace, 128),
-                        true,
+                        ReplayProjection.Phase.WORKLOAD,
                         client -> {
                             clients.set(client);
                             return targets.open(client);
@@ -186,7 +186,7 @@ public final class DriverCapacityCheck {
             throws IOException {
         long[] count = {0};
         try {
-            ReplayInput.read(
+            TracePrefetch.read(
                     ProtoTrace.source(
                             trace, org.sibench.trace.TraceManifest.read(trace), "workload"),
                     new IndexOperationTrace.Consumer() {
@@ -251,9 +251,9 @@ public final class DriverCapacityCheck {
             var baselineRequests = new TraceRequests(ValueKind.ROW_ID);
             System.out.println("phase=baseline");
             try (var load =
-                    ReplayProjection.withClients(
+                    new ReplayProjection(
                             CapacityConfig.of(trace, 64),
-                            false,
+                            ReplayProjection.Phase.BASELINE,
                             InProcessService.factory(executor::submit, baselineRequests))) {
                 inputTrace.baseline().read(load);
                 load.finish();
@@ -318,7 +318,10 @@ public final class DriverCapacityCheck {
                                 }
                             };
             try (var replay =
-                    ReplayProjection.withClients(CapacityConfig.of(trace, 128), true, factory)) {
+                    new ReplayProjection(
+                            CapacityConfig.of(trace, 128),
+                            ReplayProjection.Phase.WORKLOAD,
+                            factory)) {
                 prefix(trace, records[0], replay);
                 replay.finish();
                 replay.requireClientCoverage();
@@ -545,7 +548,9 @@ public final class DriverCapacityCheck {
         try (var remote =
                         new GrpcService(
                                 endpoint, requests, manifest.get("binding").getAsString(), 60);
-                var replay = ReplayProjection.withClients(config, true, remote.factory())) {
+                var replay =
+                        new ReplayProjection(
+                                config, ReplayProjection.Phase.WORKLOAD, remote.factory())) {
             prefix(trace, manifest.get("records").getAsLong(), replay);
             replay.finish();
             replay.requireClientCoverage();

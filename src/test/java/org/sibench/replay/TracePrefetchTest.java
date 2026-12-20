@@ -33,7 +33,7 @@ public class TracePrefetchTest {
                         .setTransaction(TraceTransaction.newBuilder().setCommitVersion(1))
                         .build();
         long count =
-                ReplayInput.read(
+                TracePrefetch.read(
                         consumer -> {
                             reader.set(Thread.currentThread());
                             for (int i = 1; i <= 10000; i++) {
@@ -85,7 +85,7 @@ public class TracePrefetchTest {
                 assertThrows(
                         IOException.class,
                         () ->
-                                ReplayInput.read(
+                                TracePrefetch.read(
                                         consumer -> {
                                             consumer.accept(operation(1));
                                             consumer.accept(operation(2));
@@ -107,7 +107,7 @@ public class TracePrefetchTest {
                 assertThrows(
                         IOException.class,
                         () ->
-                                ReplayInput.read(
+                                TracePrefetch.read(
                                         consumer -> {
                                             reader.set(Thread.currentThread());
                                             try {
@@ -143,7 +143,8 @@ public class TracePrefetchTest {
                             return 0;
                         },
                         operation -> fail("No record is ready"),
-                        () -> !started.get());
+                        () -> !started.get(),
+                        new ReplayWindow(new ReplayConfig.WorkloadLimit(1, 1), System::nanoTime));
         assertEquals(-1, count);
         assertTrue(exited.get());
     }
@@ -159,7 +160,7 @@ public class TracePrefetchTest {
                 new Thread(
                         () -> {
                             try {
-                                ReplayInput.read(
+                                TracePrefetch.read(
                                         consumer -> {
                                             reader.set(Thread.currentThread());
                                             started.countDown();

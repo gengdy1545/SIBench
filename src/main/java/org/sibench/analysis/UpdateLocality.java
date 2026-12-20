@@ -15,6 +15,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.TreeMap;
 import java.util.zip.GZIPOutputStream;
 import org.sibench.config.ConfigValues;
@@ -298,9 +299,9 @@ public final class UpdateLocality {
             try (var validation =
                     new org.sibench.replay.ReplayProjection(
                             new org.sibench.replay.ReplayConfig(
-                                    true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
-                            true,
-                            ignored -> {})) {
+                                    true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20, Optional.empty()),
+                            org.sibench.replay.ReplayProjection.Phase.WORKLOAD,
+                            org.sibench.replay.ReplayTarget.immediate(ignored -> {}))) {
                 long records =
                         source.read(
                                 operation -> {

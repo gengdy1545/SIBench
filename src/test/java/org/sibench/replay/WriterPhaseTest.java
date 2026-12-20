@@ -24,6 +24,27 @@ public class WriterPhaseTest {
 
     private final WriterPhase phase = new WriterPhase(UUID.randomUUID(), 8, 1000, 0, 4);
 
+    @Test
+    public void observedEvidenceRejectsDiagnosticTransitionsBeforeOpeningInput() throws Exception {
+        var root = folder.getRoot().toPath();
+        var report = root.resolve("report.json");
+        var limit = java.util.Optional.of(new ReplayConfig.WorkloadLimit(1, 5));
+        var config = new ReplayConfig(false, 0, 0, 0, 0, 1, 2, 5, 1, 1 << 20, limit);
+        var target = new ServiceTarget("127.0.0.1:1", ValueKind.ROW_ID);
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        ServiceReplay.run(
+                                root,
+                                config,
+                                target,
+                                report,
+                                java.util.Optional.of(UUID.randomUUID()),
+                                null,
+                                phase));
+        assertFalse(Files.exists(report));
+    }
+
     private static List<WriterConfirmation> replies(WriterPhase plan) {
         var replies = new ArrayList<WriterConfirmation>();
         for (int i = 0; i < plan.writers(); i++)

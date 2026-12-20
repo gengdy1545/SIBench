@@ -77,6 +77,13 @@ def nfs_usage(before, after):
     return read, write, payload_written
 
 
+def price(prices, name):
+    value = prices[name]
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise ValueError('Invalid price: ' + name)
+    return value
+
+
 def observe_costs(stats_path, before, previous, prices, elapsed_seconds, prior_spend,
                   *, final=False, mount='/mnt/efs'):
     """Return an estimate or explicit unavailability, without changing run state.
@@ -98,9 +105,12 @@ def observe_costs(stats_path, before, previous, prices, elapsed_seconds, prior_s
             raise ValueError('No complete service statistics record available')
         operations = latest['engine']['object_requests']
         scope = latest['engine']['object_request_measurement']['scope']
+        if scope == 'rocksdb_cloud_sdk_callbacks' and (
+                before is None or not {'READ', 'WRITE'} <= before.keys()):
+            raise ValueError('Missing EFS starting NFS counters for RocksDB-Cloud')
         cost = 0
         for kind, values in operations.items():
-            rate = prices['s3_tier2_request' if kind == 'read' else 's3_tier1_request']
+            rate = price(prices, 's3_tier2_request' if kind == 'read' else 's3_tier1_request')
             cost += 2 * values['requests'] * rate
         current = previous.copy()
         current['s3_requests'] += cost
@@ -108,12 +118,12 @@ def observe_costs(stats_path, before, previous, prices, elapsed_seconds, prior_s
         if before is not None:
             read, write, payload = nfs_usage(before, nfs_counters(mount))
             current['efs_io'] += (
-                read * prices['efs_read_gb'] + write * prices['efs_write_gb']
+                read * price(prices, 'efs_read_gb') + write * price(prices, 'efs_write_gb')
             ) / 10**9
             current['efs_written'] += payload
-        storage = (current['efs_written'] * prices['efs_storage_gb_month']
-                   + current['s3_written'] * prices['s3_storage_gb_month']) / 10**9 * 7 / 30
-        ec2 = elapsed_seconds / 3600 * prices['ec2_hour']
+        storage = (current['efs_written'] * price(prices, 'efs_storage_gb_month')
+                   + current['s3_written'] * price(prices, 's3_storage_gb_month')) / 10**9 * 7 / 30
+        ec2 = elapsed_seconds / 3600 * price(prices, 'ec2_hour')
         total = prior_spend + ec2 + current['efs_io'] + current['s3_requests'] + storage
         if not math.isfinite(total) or total < 0:
             raise ValueError('Invalid cost estimate')

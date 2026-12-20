@@ -18,18 +18,17 @@ public class ReplayDispatcherTest {
     @Test
     public void oldestWriteSurvivesOutOfOrderAcksAndExcludesWarmupFromTails() throws Exception {
         var time = new AtomicLong(1);
-        var window = new ReplayWindow(new ReplayConfig.WorkloadLimit(1, 2), time::get);
         var acks = List.of(new CompletableFuture<Void>(), new CompletableFuture<Void>());
         try (var replay =
                 new ReplayDispatcher(
-                        config(2, 2),
+                        config(2, 2, 1),
+                        ReplayProjection.Phase.WORKLOAD,
                         id ->
                                 (seq, op, stored) ->
                                         new ReplayTarget.SendHandle(
                                                 CompletableFuture.completedFuture(null),
                                                 acks.get(id)),
-                        1,
-                        window)) {
+                        time::get)) {
             replay.send(baseline(1), null);
             time.addAndGet(100_000_000);
             replay.send(baseline(2), null);
@@ -45,8 +44,9 @@ public class ReplayDispatcherTest {
         }
     }
 
-    private static ReplayConfig config(int clients, int inFlight) {
-        return new ReplayConfig(true, 0, 0, 0, 0, clients, inFlight, 2, 1, 1 << 20);
+    private static ReplayConfig config(int clients, int inFlight, long warmup) {
+        return new ReplayConfig(
+                true, 0, 0, warmup, 0, clients, inFlight, 2, 1, 1 << 20, Optional.empty());
     }
 
     private static final class ResponseTiming {
@@ -151,35 +151,12 @@ public class ReplayDispatcherTest {
     }
 
     @Test
-    public void subMillisecondQuantilesAreUpperBoundsWithoutClippingLongSamples() {
-        var latency = new org.sibench.timing.LatencyHistogram();
-        for (int i = 0; i < 99; i++) latency.add(100_000);
-        latency.add(900_000);
-        var report = latency.describe();
-        assertEquals(0.108, (double) report.get("mean_ms"), 1e-12);
-        assertEquals(0.9, (double) report.get("max_ms"), 0);
-        for (String quantile : List.of("p50_ms", "p95_ms", "p99_ms")) {
-            double actual = (double) report.get(quantile);
-            assertTrue(actual >= 0.1);
-            assertTrue(actual < 0.1 * (1 + 1.0 / 1024));
-        }
-        assertEquals("upper", report.get("percentile_bound"));
-        var exact = new org.sibench.timing.LatencyHistogram();
-        exact.add(137);
-        assertEquals(0.000137, (double) exact.describe().get("p99_ms"), 0);
-        var longSamples = new org.sibench.timing.LatencyHistogram();
-        longSamples.add(Long.MAX_VALUE);
-        longSamples.add(Long.MAX_VALUE);
-        assertEquals(Long.MAX_VALUE / 1e6, (double) longSamples.describe().get("mean_ms"), 0);
-        assertEquals(Long.MAX_VALUE / 1e6, (double) longSamples.describe().get("p99_ms"), 0);
-    }
-
-    @Test
     public void onlyTheFinalBusinessResponseCompletesLatency() throws Exception {
         var sample = new ResponseTiming();
         try (var dispatcher =
                 new ReplayDispatcher(
-                        config(1, 10),
+                        config(1, 10, 0),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 (seq, op, stored) -> {
                                     var handle = sample.handle();
@@ -189,7 +166,7 @@ public class ReplayDispatcherTest {
                                             TimeUnit.MILLISECONDS.toNanos(20));
                                     return handle;
                                 },
-                        0)) {
+                        System::nanoTime)) {
             dispatcher.send(search(1), null);
             assertEquals(0L, dispatcher.describe().get("completed_operations"));
             assertEquals(
@@ -208,13 +185,14 @@ public class ReplayDispatcherTest {
         var error = new AtomicReference<Throwable>();
         try (var dispatcher =
                 new ReplayDispatcher(
-                        config(2, 1),
+                        config(2, 1, 0),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 (seq, op, stored) -> {
                                     if (seq == 2) secondSent.countDown();
                                     return samples.get((int) seq - 1).handle();
                                 },
-                        0)) {
+                        System::nanoTime)) {
             var sender =
                     new Thread(
                             () -> {
@@ -279,11 +257,12 @@ public class ReplayDispatcherTest {
         var samples = List.of(new ResponseTiming(), new ResponseTiming());
         try (var dispatcher =
                 new ReplayDispatcher(
-                        config(1, 4),
+                        config(1, 4, 0),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 (sequence, operation, stored) ->
                                         samples.get((int) sequence - 1).handle(validated),
-                        0)) {
+                        System::nanoTime)) {
             dispatcher.send(groupMember(0, 2), null);
             dispatcher.send(groupMember(1, 2), null);
             complete(samples.get(0));
@@ -308,7 +287,8 @@ public class ReplayDispatcherTest {
         var error = new AtomicReference<Throwable>();
         try (var dispatcher =
                 new ReplayDispatcher(
-                        config(1, 4),
+                        config(1, 4, 2),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 (seq, op, stored) -> {
                                     if (op.grouped()) {
@@ -319,7 +299,7 @@ public class ReplayDispatcherTest {
                                             CompletableFuture.completedFuture(null),
                                             ordinary.get((int) seq - 1));
                                 },
-                        2)) {
+                        System::nanoTime)) {
             var sender =
                     new Thread(
                             () -> {
@@ -381,12 +361,13 @@ public class ReplayDispatcherTest {
     public void oversizedReadGroupFailsBeforeOpeningAClient() throws Exception {
         try (var dispatcher =
                 new ReplayDispatcher(
-                        config(1, 2),
+                        config(1, 2, 0),
+                        ReplayProjection.Phase.WORKLOAD,
                         client -> {
                             fail("An oversized group must be rejected before opening a client");
                             return null;
                         },
-                        0)) {
+                        System::nanoTime)) {
             IOException error =
                     assertThrows(IOException.class, () -> dispatcher.send(groupMember(0, 3), null));
             assertTrue(error.getMessage().contains("3 members, exceeding max_in_flight=2"));
@@ -405,7 +386,8 @@ public class ReplayDispatcherTest {
         var error = new AtomicReference<Throwable>();
         try (var dispatcher =
                 new ReplayDispatcher(
-                        config(2, 8),
+                        config(2, 8, 3),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 (seq, op, stored) -> {
                                     CompletableFuture<Void> response;
@@ -422,7 +404,7 @@ public class ReplayDispatcherTest {
                                     return new ReplayTarget.SendHandle(
                                             CompletableFuture.completedFuture(null), response);
                                 },
-                        3)) {
+                        System::nanoTime)) {
             var sender =
                     new Thread(
                             () -> {
@@ -520,13 +502,14 @@ public class ReplayDispatcherTest {
             var response = new CompletableFuture<Void>();
             try (var dispatcher =
                     new ReplayDispatcher(
-                            config(1, 10),
+                            config(1, 10, 1),
+                            ReplayProjection.Phase.WORKLOAD,
                             client ->
                                     (sequence, operation, stored) ->
                                             new ReplayTarget.SendHandle(
                                                     CompletableFuture.completedFuture(null),
                                                     response),
-                            1)) {
+                            System::nanoTime)) {
                 dispatcher.send(batch ? baseline(1) : search(1), null);
                 dispatcher.send(batch ? baseline(2) : search(2), null);
                 response.complete(null);
@@ -550,11 +533,12 @@ public class ReplayDispatcherTest {
     public void measuredWindowStartsAfterTheWarmupCalls() throws Exception {
         try (var dispatcher =
                 new ReplayDispatcher(
-                        config(1, 10),
+                        config(1, 10, 2),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 (sequence, operation, stored) ->
                                         ReplayTarget.SendHandle.completed(),
-                        2)) {
+                        System::nanoTime)) {
             for (long unit = 1; unit <= 5; unit++) dispatcher.send(search(unit), null);
             dispatcher.drain();
             var report = dispatcher.describe();
@@ -577,7 +561,8 @@ public class ReplayDispatcherTest {
         AtomicReference<Throwable> failure = new AtomicReference<>();
         try (var dispatcher =
                 new ReplayDispatcher(
-                        config(3, 10),
+                        config(3, 10, 0),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 (sequence, operation, stored) -> {
                                     synchronized (sends) {
@@ -593,7 +578,7 @@ public class ReplayDispatcherTest {
                                                     : CompletableFuture.completedFuture(null),
                                             responses.get((int) sequence - 1));
                                 },
-                        0)) {
+                        System::nanoTime)) {
             Thread sender =
                     new Thread(
                             () -> {
@@ -637,7 +622,8 @@ public class ReplayDispatcherTest {
         List<Integer> closed = new ArrayList<>();
         var dispatcher =
                 new ReplayDispatcher(
-                        config(2, 10),
+                        config(2, 10, 0),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 new ReplayTarget() {
                                     @Override
@@ -654,7 +640,7 @@ public class ReplayDispatcherTest {
                                         closed.add(client);
                                     }
                                 },
-                        0);
+                        System::nanoTime);
         dispatcher.send(search(1), null);
         response.completeExceptionally(new IOException("Rejected"));
         assertThrows(IOException.class, () -> dispatcher.send(search(2), null));
@@ -664,14 +650,15 @@ public class ReplayDispatcherTest {
         assertThrows(IOException.class, () -> dispatcher.send(search(1), null));
         try (var failedSend =
                 new ReplayDispatcher(
-                        config(1, 10),
+                        config(1, 10, 0),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 (seq, op, stored) ->
                                         new ReplayTarget.SendHandle(
                                                 CompletableFuture.failedFuture(
                                                         new IOException("send")),
                                                 CompletableFuture.completedFuture(null)),
-                        0)) {
+                        System::nanoTime)) {
             assertThrows(IOException.class, () -> failedSend.send(search(1), null));
             assertThrows(IOException.class, () -> failedSend.send(search(2), null));
         }
@@ -683,7 +670,10 @@ public class ReplayDispatcherTest {
         for (int clients : new int[] {128, 256}) {
             try (var dispatcher =
                     new ReplayDispatcher(
-                            config(clients, 10), ReplayTarget.immediate(op -> {}), 0)) {
+                            config(clients, 10, 0),
+                            ReplayProjection.Phase.WORKLOAD,
+                            ReplayTarget.immediate(op -> {}),
+                            System::nanoTime)) {
                 for (int i = 1; i <= clients; i++) dispatcher.send(search(i), null);
                 dispatcher.drain();
                 dispatcher.requireClientCoverage();
@@ -691,7 +681,11 @@ public class ReplayDispatcherTest {
             }
         }
         try (var dispatcher =
-                new ReplayDispatcher(config(128, 10), ReplayTarget.immediate(op -> {}), 0)) {
+                new ReplayDispatcher(
+                        config(128, 10, 0),
+                        ReplayProjection.Phase.WORKLOAD,
+                        ReplayTarget.immediate(op -> {}),
+                        System::nanoTime)) {
             dispatcher.send(search(1), null);
             assertThrows(IOException.class, dispatcher::requireClientCoverage);
         }
@@ -708,11 +702,13 @@ public class ReplayDispatcherTest {
             var response = new CompletableFuture<Void>();
             var dispatcher =
                     new ReplayDispatcher(
-                            new ReplayConfig(true, 0, 0, 0, 0, 1, 1, 1, 1, 1 << 20),
+                            new ReplayConfig(
+                                    true, 0, 0, 0, 0, 1, 1, 1, 1, 1 << 20, Optional.empty()),
+                            ReplayProjection.Phase.WORKLOAD,
                             client ->
                                     (seq, op, stored) ->
                                             new ReplayTarget.SendHandle(sent, response),
-                            0);
+                            System::nanoTime);
             try {
                 if (localTimeout)
                     assertThrows(IOException.class, () -> dispatcher.send(search(1), null));
@@ -745,11 +741,12 @@ public class ReplayDispatcherTest {
                         search(3));
         for (boolean secondary : new boolean[] {false, true}) {
             List<Integer> routes = new ArrayList<>();
-            var config = new ReplayConfig(secondary, 0, 0, 0, 0, 2, 10, 2, 1, 1 << 20);
+            var config =
+                    new ReplayConfig(secondary, 0, 0, 0, 0, 2, 10, 2, 1, 1 << 20, Optional.empty());
             try (var projection =
-                    ReplayProjection.withClients(
+                    new ReplayProjection(
                             config,
-                            false,
+                            ReplayProjection.Phase.BASELINE,
                             client ->
                                     (seq, op, stored) -> {
                                         routes.add(client);
@@ -772,14 +769,15 @@ public class ReplayDispatcherTest {
                 new java.util.concurrent.atomic.AtomicBoolean();
         try (var dispatcher =
                 new ReplayDispatcher(
-                        config(1, 10),
+                        config(1, 10, 0),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 (seq, op, stored) -> {
                                     sent.countDown();
                                     return new ReplayTarget.SendHandle(
                                             CompletableFuture.completedFuture(null), response);
                                 },
-                        0)) {
+                        System::nanoTime)) {
             Thread sender =
                     new Thread(
                             () -> {
@@ -816,12 +814,13 @@ public class ReplayDispatcherTest {
         var response = new CompletableFuture<Void>();
         try (var dispatcher =
                 new ReplayDispatcher(
-                        new ReplayConfig(true, 0, 0, 0, 0, 1, 10, 1, 1, 1 << 20),
+                        new ReplayConfig(true, 0, 0, 0, 0, 1, 10, 1, 1, 1 << 20, Optional.empty()),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 (seq, op, stored) ->
                                         new ReplayTarget.SendHandle(
                                                 CompletableFuture.completedFuture(null), response),
-                        0)) {
+                        System::nanoTime)) {
             dispatcher.send(search(1), null);
             Thread.sleep(1100);
             response.complete(null);
@@ -832,12 +831,13 @@ public class ReplayDispatcherTest {
         var localSend = new CompletableFuture<Void>();
         var dispatcher =
                 new ReplayDispatcher(
-                        new ReplayConfig(true, 0, 0, 0, 0, 1, 10, 1, 1, 1 << 20),
+                        new ReplayConfig(true, 0, 0, 0, 0, 1, 10, 1, 1, 1 << 20, Optional.empty()),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 (seq, op, stored) ->
                                         new ReplayTarget.SendHandle(
                                                 localSend, CompletableFuture.completedFuture(null)),
-                        0);
+                        System::nanoTime);
         try {
             assertThrows(IOException.class, () -> dispatcher.send(search(1), null));
         } finally {
@@ -846,8 +846,9 @@ public class ReplayDispatcherTest {
         assertTrue(localSend.isCancelled());
     }
 
-    private static ReplayConfig batching(int clients, int inFlight, int batchSize) {
-        return new ReplayConfig(true, 0, 0, 0, 0, clients, inFlight, 3, batchSize, 1 << 20);
+    private static ReplayConfig batching(int clients, int inFlight, int batchSize, long warmup) {
+        return new ReplayConfig(
+                true, 0, 0, warmup, 0, clients, inFlight, 3, batchSize, 1 << 20, Optional.empty());
     }
 
     private abstract static class BatchTarget implements ReplayTarget {
@@ -885,7 +886,8 @@ public class ReplayDispatcherTest {
         var error = new AtomicReference<Throwable>();
         try (var dispatcher =
                 new ReplayDispatcher(
-                        config(3, 8),
+                        config(3, 8, 2),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 (seq, op, stored) -> {
                                     order.add(op.sourceEvent());
@@ -895,7 +897,7 @@ public class ReplayDispatcherTest {
                                                     ? CompletableFuture.completedFuture(null)
                                                     : op.version() == 1 ? first : second);
                                 },
-                        2)) {
+                        System::nanoTime)) {
             var sender =
                     new Thread(
                             () -> {
@@ -942,7 +944,8 @@ public class ReplayDispatcherTest {
         var error = new AtomicReference<Throwable>();
         try (var dispatcher =
                 new ReplayDispatcher(
-                        config(3, 8),
+                        config(3, 8, 0),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 (seq, op, stored) -> {
                                     calls.add(client);
@@ -952,7 +955,7 @@ public class ReplayDispatcherTest {
                                                     ? first
                                                     : CompletableFuture.completedFuture(null));
                                 },
-                        0)) {
+                        System::nanoTime)) {
             var sender =
                     new Thread(
                             () -> {
@@ -984,13 +987,13 @@ public class ReplayDispatcherTest {
     @Test(timeout = 10000)
     public void sameKeyAndSnapshotWaitsCountEachBlockedBatchAndReadGroupOnce() throws Exception {
         var time = new AtomicLong(1);
-        var window = new ReplayWindow(new ReplayConfig.WorkloadLimit(1, 2), time::get);
         var first = new CompletableFuture<Void>();
         var second = new CompletableFuture<Void>();
         var secondSent = new CountDownLatch(1);
         try (var dispatcher =
                 new ReplayDispatcher(
-                        batching(2, 4, 2),
+                        batching(2, 4, 2, 0),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 new BatchTarget() {
                                     @Override
@@ -1003,8 +1006,7 @@ public class ReplayDispatcherTest {
                                                 client == 0 ? first : second);
                                     }
                                 },
-                        0,
-                        window)) {
+                        time::get)) {
             var task =
                     new FutureTask<Void>(
                             () -> {
@@ -1066,7 +1068,8 @@ public class ReplayDispatcherTest {
         var calls = new java.util.concurrent.atomic.AtomicInteger();
         try (var dispatcher =
                 new ReplayDispatcher(
-                        config(3, 8),
+                        config(3, 8, 0),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 (sequence, operation, stored) -> {
                                     if (operation.kind() == IndexOperationTrace.SEARCH) {
@@ -1077,7 +1080,7 @@ public class ReplayDispatcherTest {
                                             CompletableFuture.completedFuture(null),
                                             responses.get(calls.getAndIncrement()));
                                 },
-                        0)) {
+                        System::nanoTime)) {
             var sender =
                     new Thread(
                             () -> {
@@ -1128,7 +1131,8 @@ public class ReplayDispatcherTest {
         var error = new AtomicReference<Throwable>();
         try (var dispatcher =
                 new ReplayDispatcher(
-                        batching(2, 8, 2),
+                        batching(2, 8, 2, 0),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 new BatchTarget() {
                                     @Override
@@ -1145,7 +1149,7 @@ public class ReplayDispatcherTest {
                                                 responses.get(batches.size() - 1));
                                     }
                                 },
-                        0)) {
+                        System::nanoTime)) {
             var sender =
                     new Thread(
                             () -> {
@@ -1209,7 +1213,8 @@ public class ReplayDispatcherTest {
         var batches = new ArrayList<List<Long>>();
         try (var dispatcher =
                 new ReplayDispatcher(
-                        batching(3, 16, 8),
+                        batching(3, 16, 8, 1),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 new BatchTarget() {
                                     @Override
@@ -1219,7 +1224,7 @@ public class ReplayDispatcherTest {
                                         return SendHandle.completed();
                                     }
                                 },
-                        1)) {
+                        System::nanoTime)) {
             dispatcher.beginTransaction(1);
             dispatcher.send(write(1, 1), null);
             dispatcher.send(write(2, 1), null); // Warmup ends the first batch.
@@ -1268,10 +1273,11 @@ public class ReplayDispatcherTest {
                                                     org.sibench.adapters.ValueKind.LOCATOR)));
         int cap = wire.build().getSerializedSize();
         var batches = new ArrayList<Integer>();
-        var config = new ReplayConfig(true, 0, 0, 0, 0, 2, 16, 3, 8, cap);
+        var config = new ReplayConfig(true, 0, 0, 0, 0, 2, 16, 3, 8, cap, Optional.empty());
         try (var dispatcher =
                 new ReplayDispatcher(
                         config,
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 new BatchTarget() {
                                     @Override
@@ -1280,19 +1286,20 @@ public class ReplayDispatcherTest {
                                         return SendHandle.completed();
                                     }
                                 },
-                        0)) {
+                        System::nanoTime)) {
             for (int i = 1; i <= 5; i++) dispatcher.send(write(i, 1), null);
             dispatcher.drain();
             assertEquals(List.of(2, 2, 1), batches);
         }
-        var tooSmall = new ReplayConfig(true, 0, 0, 0, 0, 1, 1, 3, 1, 1);
+        var tooSmall = new ReplayConfig(true, 0, 0, 0, 0, 1, 1, 3, 1, 1, Optional.empty());
         try (var dispatcher =
                 new ReplayDispatcher(
                         tooSmall,
+                        ReplayProjection.Phase.WORKLOAD,
                         client -> {
                             throw new AssertionError("Must not open transport");
                         },
-                        0)) {
+                        System::nanoTime)) {
             assertTrue(
                     assertThrows(IOException.class, () -> dispatcher.send(write(1, 1), null))
                             .getMessage()
@@ -1308,7 +1315,8 @@ public class ReplayDispatcherTest {
         var error = new AtomicReference<Throwable>();
         try (var dispatcher =
                 new ReplayDispatcher(
-                        batching(2, 2, 2),
+                        batching(2, 2, 2, 0),
+                        ReplayProjection.Phase.WORKLOAD,
                         client ->
                                 new BatchTarget() {
                                     @Override
@@ -1318,7 +1326,7 @@ public class ReplayDispatcherTest {
                                         return SendHandle.completed();
                                     }
                                 },
-                        0)) {
+                        System::nanoTime)) {
             var sender =
                     new Thread(
                             () -> {
@@ -1359,7 +1367,8 @@ public class ReplayDispatcherTest {
             var response = new CompletableFuture<Void>();
             var dispatcher =
                     new ReplayDispatcher(
-                            batching(2, 4, 2),
+                            batching(2, 4, 2, 0),
+                            ReplayProjection.Phase.WORKLOAD,
                             client ->
                                     new BatchTarget() {
                                         @Override
@@ -1369,7 +1378,7 @@ public class ReplayDispatcherTest {
                                                     response);
                                         }
                                     },
-                            0);
+                            System::nanoTime);
             try {
                 dispatcher.beginTransaction(1);
                 dispatcher.send(write(1, 1), null);

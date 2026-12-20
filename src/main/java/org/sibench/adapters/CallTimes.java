@@ -2,8 +2,8 @@ package org.sibench.adapters;
 
 /** Service durations; native object-request histograms retain their separate coarse layout. */
 final class CallTimes {
-    private final org.sibench.timing.LatencyHistogram latency =
-            new org.sibench.timing.LatencyHistogram();
+    private final org.sibench.state.LatencyHistogram latency =
+            new org.sibench.state.LatencyHistogram();
     private long failures, micros;
 
     synchronized void record(long nanos, boolean ok) {

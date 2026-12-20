@@ -6,6 +6,7 @@ import static org.sibench.config.ConfigValues.parse;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import org.junit.Test;
 
 public class ReplayConfigTest {
@@ -128,29 +129,54 @@ public class ReplayConfigTest {
         assertEquals(128, longRun.clientCount());
         assertEquals(
                 2,
-                new ReplayConfig(false, 1, 1, 0, 1, 1, 4096, 60, 1, 1 << 20).requiredOperations());
+                new ReplayConfig(false, 1, 1, 0, 1, 1, 4096, 60, 1, 1 << 20, Optional.empty())
+                        .requiredOperations());
         assertEquals(
                 120,
-                new ReplayConfig(false, 1, 100, 0, 20, 1, 4096, 60, 1, 1 << 20)
+                new ReplayConfig(false, 1, 100, 0, 20, 1, 4096, 60, 1, 1 << 20, Optional.empty())
                         .requiredOperations());
         assertThrows(
                 ArithmeticException.class,
-                () -> new ReplayConfig(true, Long.MAX_VALUE, 2, 0, 0, 1, 4096, 60, 1, 1 << 20));
+                () ->
+                        new ReplayConfig(
+                                true,
+                                Long.MAX_VALUE,
+                                2,
+                                0,
+                                0,
+                                1,
+                                4096,
+                                60,
+                                1,
+                                1 << 20,
+                                Optional.empty()));
         assertThrows(
                 ArithmeticException.class,
-                () -> new ReplayConfig(true, 1, Long.MAX_VALUE, 0, 100, 1, 4096, 60, 1, 1 << 20));
+                () ->
+                        new ReplayConfig(
+                                true,
+                                1,
+                                Long.MAX_VALUE,
+                                0,
+                                100,
+                                1,
+                                4096,
+                                60,
+                                1,
+                                1 << 20,
+                                Optional.empty()));
     }
 
     @Test
     public void runtimeLimitIsExplicitSeparateFromSupplyAndRejectsExcludedWarmup()
             throws Exception {
-        assertNull(ReplayConfig.from(parse(TEMPLATE)).workloadLimit());
+        assertTrue(ReplayConfig.from(parse(TEMPLATE)).workloadLimit().isEmpty());
         String timed =
                 TEMPLATE
                         + "  workload_limit: {duration_seconds: 1800, drain_timeout_seconds: 600}\n";
         var config = ReplayConfig.from(parse(timed));
-        assertEquals(1800, config.workloadLimit().durationSeconds());
-        assertEquals(600, config.workloadLimit().drainTimeoutSeconds());
+        assertEquals(1800, config.workloadLimit().orElseThrow().durationSeconds());
+        assertEquals(600, config.workloadLimit().orElseThrow().drainTimeoutSeconds());
         assertEquals(0, config.requiredOperations());
         for (String invalid :
                 List.of(
@@ -179,9 +205,13 @@ public class ReplayConfigTest {
         }
         assertThrows(
                 IllegalArgumentException.class,
-                () -> new ReplayConfig(true, 0, 300000, 0, 0, 1, 4096, 60, 1, 1 << 20));
+                () ->
+                        new ReplayConfig(
+                                true, 0, 300000, 0, 0, 1, 4096, 60, 1, 1 << 20, Optional.empty()));
         assertThrows(
                 IllegalArgumentException.class,
-                () -> new ReplayConfig(true, 1, 1, -1, 0, 1, 4096, 60, 1, 1 << 20));
+                () ->
+                        new ReplayConfig(
+                                true, 1, 1, -1, 0, 1, 4096, 60, 1, 1 << 20, Optional.empty()));
     }
 }

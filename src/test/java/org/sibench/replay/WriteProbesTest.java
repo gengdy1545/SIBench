@@ -49,7 +49,13 @@ public class WriteProbesTest {
                                             false));
                         });
         try (var probes = new WriteProbes(plan, ValueKind.ROW_ID);
-                var sender = new ReplayDispatcher(config, factory, 0, null, probes)) {
+                var sender =
+                        new ReplayDispatcher(
+                                config,
+                                ReplayProjection.Phase.WORKLOAD,
+                                factory,
+                                System::nanoTime,
+                                probes)) {
             for (int i = 1; i <= 64; i++) sender.send(put(i), null);
             sender.drain();
             var report = probes.finish();

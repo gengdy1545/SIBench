@@ -10,6 +10,7 @@ import java.util.Map;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.sibench.replay.ReplayTestSupport;
 import org.sibench.schema.SourceSchema;
 
 public class PixelsRequestBudgetTest {
@@ -89,10 +90,7 @@ public class PixelsRequestBudgetTest {
         // Hand-derived identities: the local read sees 101, the next transaction sees 102.
         var report =
                 org.sibench.replay.ReferenceReplay.run(
-                        path,
-                        new org.sibench.replay.ReplayConfig(
-                                false, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20),
-                        path.resolve("reference.json"));
+                        path, ReplayTestSupport.fullReplay(false), path.resolve("reference.json"));
         assertEquals("passed", report.get("status"));
     }
 

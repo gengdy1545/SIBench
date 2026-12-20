@@ -4,13 +4,13 @@ import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.*;
 import org.sibench.adapters.proto.TraceOperation;
-import org.sibench.timing.LatencyHistogram;
+import org.sibench.state.LatencyHistogram;
 import org.sibench.trace.IndexKey;
 import org.sibench.trace.IndexOperationTrace;
 import org.sibench.trace.IndexOperationTrace.Operation;
 
 /** Global Trace-order sender: complete write batches, round-robin clients and ACK dependencies. */
-public final class ReplayDispatcher implements AutoCloseable {
+final class ReplayDispatcher implements AutoCloseable {
     record Offer(long time, long ordinal, boolean selected) {}
 
     private record Entry(
@@ -89,8 +89,9 @@ public final class ReplayDispatcher implements AutoCloseable {
     private final ReplayConfig config;
     private final ReplayTarget.Factory factory;
     private final long warmup;
-    private final ReplayWindow window;
+    final ReplayWindow window;
     private final ReplayPrefixes prefixes = new ReplayPrefixes();
+    private final java.util.function.LongSupplier clock;
     private long windowSentOperations,
             windowSentRpcs,
             windowCompletedOperations,
@@ -159,43 +160,52 @@ public final class ReplayDispatcher implements AutoCloseable {
     private CompletableFuture<Void> localSend;
     private volatile boolean closed;
     private Thread owner;
-
-    public ReplayDispatcher(ReplayConfig config, ReplayTarget.Factory factory, long warmup) {
-        this(config, factory, warmup, null);
-    }
+    private long admissionNanos;
 
     ReplayDispatcher(
-            ReplayConfig config, ReplayTarget.Factory factory, long warmup, ReplayWindow window) {
-        this(config, factory, warmup, window, null);
+            ReplayConfig config,
+            ReplayProjection.Phase phase,
+            ReplayTarget.Factory factory,
+            java.util.function.LongSupplier clock) {
+        this(config, phase, factory, clock, null);
     }
 
     ReplayDispatcher(
             ReplayConfig config,
+            ReplayProjection.Phase phase,
             ReplayTarget.Factory factory,
-            long warmup,
-            ReplayWindow window,
+            java.util.function.LongSupplier clock,
             WriteProbes probes) {
-        this.config = config;
-        this.factory = Objects.requireNonNull(factory);
-        this.warmup = warmup;
-        this.window = window;
         this.probes = probes;
+        this.clock = phase == ReplayProjection.Phase.WORKLOAD ? clock : System::nanoTime;
+        this.config = phase == ReplayProjection.Phase.BASELINE ? config.forBaseline() : config;
+        this.factory = Objects.requireNonNull(factory);
+        warmup = phase == ReplayProjection.Phase.BASELINE ? 0 : config.warmupOperations();
+        window =
+                phase == ReplayProjection.Phase.WORKLOAD
+                        ? config.workloadLimit()
+                                .map(limit -> new ReplayWindow(limit, clock))
+                                .orElse(null)
+                        : null;
     }
 
     private long now() {
-        return window == null ? System.nanoTime() : window.now();
+        return clock.getAsLong();
     }
 
-    void inputFinished(boolean exhausted) {
+    void inputExhausted() {
         synchronized (inFlight) {
-            window.inputFinished(exhausted);
+            window.inputFinished(true);
         }
     }
 
     boolean continueInput(boolean boundary) throws IOException {
         synchronized (inFlight) {
             checkFailure();
-            if (window == null || !boundary || window.contains(now())) return true;
+            if (!boundary) return true;
+            // The event may be delivered after the cutoff. Its admission time is already fixed.
+            admissionNanos = now();
+            if (window.contains(admissionNanos)) return true;
             window.inputFinished(false);
             return false;
         }
@@ -253,7 +263,7 @@ public final class ReplayDispatcher implements AutoCloseable {
             throw new IOException("Invalid replay transaction boundary");
         flushWrites();
         transaction = new Transaction(version, lastTransactionVersion);
-        if (window != null) transaction.started = now();
+        if (window != null) transaction.started = admissionNanos;
     }
 
     /** Sends the transaction's final partial batch without waiting for unrelated ACKs. */
@@ -288,7 +298,7 @@ public final class ReplayDispatcher implements AutoCloseable {
                 windowCompletedTransactions++;
                 windowLastCompletedVersion = Math.max(windowLastCompletedVersion, tx.version);
             }
-            if (tx.started != 0 && !tx.warmup && (window == null || window.contains(tx.started)))
+            if (!tx.warmup && (window != null || tx.started != 0))
                 transactionLatency.add(completedAt - tx.started);
         }
         writeCompletionVersion =
@@ -455,7 +465,7 @@ public final class ReplayDispatcher implements AutoCloseable {
                     measurementStarted = true;
                 }
                 if (transaction != null) {
-                    if (transaction.started == 0) transaction.started = started;
+                    if (window == null && transaction.started == 0) transaction.started = started;
                     transaction.warmup |= !entries.get(0).measured();
                 }
             }
@@ -471,15 +481,6 @@ public final class ReplayDispatcher implements AutoCloseable {
             var response = handle.response().toCompletableFuture();
             var pending = new Pending(deadline, started, response, clientId, entries, transaction);
             synchronized (inFlight) {
-                if (window != null && window.contains(started)) {
-                    windowSentOperations += entries.size();
-                    windowSentRpcs++;
-                    for (var entry : entries)
-                        windowSentKinds.merge(
-                                IndexOperationTrace.kindName(entry.operation().kind()),
-                                1L,
-                                Long::sum);
-                }
                 inFlight.put(sequence, pending);
                 inFlightMembers += entries.size();
                 peakInFlight = Math.max(peakInFlight, inFlightMembers);
@@ -598,6 +599,16 @@ public final class ReplayDispatcher implements AutoCloseable {
             synchronized (inFlight) {
                 sent++;
                 operationsSent += entries.size();
+                // Publish accepted sends together, using API entry for window membership.
+                if (window != null && window.contains(started)) {
+                    windowSentOperations += entries.size();
+                    windowSentRpcs++;
+                    for (var entry : entries)
+                        windowSentKinds.merge(
+                                IndexOperationTrace.kindName(entry.operation().kind()),
+                                1L,
+                                Long::sum);
+                }
                 lastSend = now();
                 if (measured) measuredLastSend = lastSend;
             }
@@ -664,9 +675,9 @@ public final class ReplayDispatcher implements AutoCloseable {
                 waitForResponse();
             }
             checkFailure();
+            if (window != null) window.finished();
         }
         drainNanos += now() - start;
-        if (window != null) window.finished();
     }
 
     public void requireClientCoverage() throws IOException {

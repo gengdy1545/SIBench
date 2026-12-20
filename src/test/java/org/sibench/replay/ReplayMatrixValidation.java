@@ -32,7 +32,17 @@ public final class ReplayMatrixValidation {
                     String name = "secondary-" + secondary + "-" + batchSize + "-" + clients;
                     var config =
                             new ReplayConfig(
-                                    secondary, 0, 0, 0, 0, clients, 4096, 60, batchSize, 1 << 20);
+                                    secondary,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    clients,
+                                    4096,
+                                    60,
+                                    batchSize,
+                                    1 << 20,
+                                    Optional.empty());
                     var report =
                             ReferenceReplay.audit(trace, config, output.resolve(name + ".json"));
                     for (var item : (List<?>) report.get("results")) {

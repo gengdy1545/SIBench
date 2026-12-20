@@ -8,7 +8,7 @@ import java.util.Map;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
-import org.sibench.replay.ReplayConfig;
+import org.sibench.replay.ReplayTestSupport;
 
 public class RocksTraceTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
@@ -40,7 +40,7 @@ public class RocksTraceTest {
             assertEquals(commit ? 1L : 2L, manifest.get("aborted_transactions"));
             var checked =
                     org.sibench.replay.ReplayInput.check(
-                            directory, new ReplayConfig(true, 0, 0, 0, 0, 1, 4096, 60, 1, 1 << 20));
+                            directory, ReplayTestSupport.fullReplay(true));
             assertEquals(1L, ((Map<?, ?>) checked.get("workload")).get("effective_requests"));
         }
     }

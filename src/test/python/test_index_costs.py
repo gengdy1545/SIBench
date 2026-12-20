@@ -96,6 +96,26 @@ class IndexCostsTest(unittest.TestCase):
         self.previous = None
         self.assertFalse(self.observe()['available'])
 
+    def test_rocksdb_cloud_requires_an_efs_starting_snapshot(self):
+        record = self.record()
+        record['engine']['object_request_measurement']['scope'] = 'rocksdb_cloud_sdk_callbacks'
+        self.path.write_text(json.dumps(record) + '\n')
+        for before in (None, {}):
+            with self.subTest(before=before):
+                sample = index_costs.observe_costs(self.path, before, self.previous, self.prices,
+                                                   3600, .25)
+                self.assertFalse(sample['available'])
+                self.assertIsNone(sample['estimated_usd'])
+                self.assertIn('EFS starting NFS counters', sample['error'])
+
+    def test_positive_total_cannot_hide_a_negative_price(self):
+        self.path.write_text(json.dumps(self.record()) + '\n')
+        self.prices['s3_tier1_request'] = -.001
+        sample = self.observe()
+        self.assertFalse(sample['available'])
+        self.assertIsNone(sample['estimated_usd'])
+        self.assertIn('s3_tier1_request', sample['error'])
+
     def test_nfs_estimate_uses_transmissions_and_rejects_counter_resets(self):
         before = {'READ': (1, 1, 0, 10, 20, 0), 'WRITE': (1, 1, 0, 20, 10, 0)}
         after = {'READ': (2, 3, 0, 20, 40, 0), 'WRITE': (2, 2, 0, 40, 20, 0)}
