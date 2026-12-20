@@ -221,8 +221,20 @@ measure calls first started after the cutoff. Early EOF is not a complete-durati
 | `checked_result_items` | Result counts checked, per read or per combined group |
 | `private_context_reads`, `private_context_entries` | Reads carrying private writes, and those entries |
 | `dependency_wait_seconds` | Time waiting for acknowledgements a read or same-key write needed |
+| `backpressure_seconds` | Time the global sender spent waiting for capacity, including for writes |
 | `search_latency`, `search_latency_including_replay_waits` | Read latency without, and with, dependency and admission waits |
+| `startup_prefixes` | Timed replay only. Validated completion and send times for equal prefixes of the RPC stream |
 | `transport` | Opened channels, channel and response-worker limits and callback policy |
+
+Compare startup at the same Trace position when changing admission. The inclusive read clock
+starts as the sender accepts that operation. A blocked sender can defer even reaching the next
+operation. To capture that delay, each prefix covers the first N RPCs, at multiples of 4,096
+through 65,536. Both times are nanoseconds since the monotonic workload start. `sent_nanos`
+records local transport acceptance of RPC N. `completed_nanos` records the last validated
+success among RPCs 1 through N, including out-of-order completions. Only complete prefixes
+appear. An immediate response may arrive before local acceptance is recorded. Match Trace
+identity, projection, batching, RPC count, operation count and order checksum before comparing.
+The checksum alone does not establish input identity.
 
 A Scan streams chunks of at most 16,384 values or about 1 MiB; a larger single value travels alone
 within the 32 MiB message limit.

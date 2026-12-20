@@ -146,6 +146,12 @@ individual pauses without enabling heap dumps or forcing collection.
 
 ## Interpretation and accuracy
 
+- Client intervals include `search_latency_including_replay_waits`, `backpressure_seconds`
+  and `dependency_wait_seconds` when the client supplies them. The last two counters advance
+  when a wait finishes, so a wait crossing a sample boundary is charged in full to the later
+  interval. Review them with the [startup prefixes](index-service.md#replay), transaction
+  latency, completions and throughput before attributing shorter service queues to faster reads.
+
 - Primary throughput and RPC latency come from the replay's **window report**, not the supervisor
   wall time. Logical operations, RPCs and transactions have different denominators. A WriteBatch
   contributes one RPC latency sample. Window-started requests/transactions retain their complete

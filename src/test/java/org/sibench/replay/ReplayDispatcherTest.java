@@ -2,6 +2,7 @@ package org.sibench.replay;
 
 import static org.junit.Assert.*;
 
+import com.google.gson.Gson;
 import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.*;
@@ -218,6 +219,17 @@ public class ReplayDispatcherTest {
             assertNull(error.get());
             assertFalse(sender.isAlive());
             var report = dispatcher.describe();
+            var sample = dispatcher.telemetry();
+            var json = new Gson();
+            var inclusive = "search_latency_including_replay_waits";
+            assertEquals(
+                    json.toJsonTree(report.get(inclusive)), json.toJsonTree(sample.get(inclusive)));
+            assertTrue(
+                    (double) ((Map<?, ?>) sample.get(inclusive)).get("max_ms")
+                            >= (release - waiting) / 1e6);
+            assertEquals(report.get("backpressure_seconds"), sample.get("backpressure_seconds"));
+            assertEquals(
+                    report.get("dependency_wait_seconds"), sample.get("dependency_wait_seconds"));
             assertEquals(1L, report.get("peak_in_flight"));
             assertEquals(2, report.get("used_clients"));
             assertTrue((double) report.get("backpressure_seconds") >= (release - waiting) / 1e9);

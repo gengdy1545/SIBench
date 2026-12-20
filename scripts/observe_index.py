@@ -208,6 +208,15 @@ def client_intervals(events):
             item[name + '_per_second'] = count / seconds
         for name in ('write_latency', 'search_latency', 'transaction_latency'):
             item[name] = histogram_interval(a[name], b[name])
+        # Older archives predate admission-inclusive samples.
+        for name in ('backpressure_seconds', 'dependency_wait_seconds'):
+            if name in a or name in b:
+                item[name] = b[name] - a[name]
+                if item[name] < 0:
+                    raise ValueError('Client duration decreased: ' + name)
+        inclusive = 'search_latency_including_replay_waits'
+        if inclusive in a or inclusive in b:
+            item[inclusive] = histogram_interval(a[inclusive], b[inclusive])
         window = b.get('workload_window')
         if window:
             start = datetime.datetime.fromisoformat(window['started_at_utc'].replace('Z', '+00:00'))

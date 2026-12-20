@@ -15,6 +15,20 @@ import org.sibench.trace.IndexKey;
 import org.sibench.trace.IndexOperationTrace;
 
 public class ReplayWindowTest {
+    @Test
+    public void prefixLatencyIncludesEarlierStragglersAndExcludesIncompletePrefixes() {
+        var p = new ReplayPrefixes();
+        int step = ReplayPrefixes.STEP;
+        p.sent(step, step + 1, 11, 20);
+        p.sent(step * 2, step * 2 + 3, 22, 40);
+        for (int i = 2; i <= step * 2; i++) p.completed(i, 50);
+        assertTrue(p.describe().isEmpty());
+        p.completed(1, 80);
+        assertEquals(2, p.describe().size());
+        assertEquals(80L, (long) p.describe().get(1).get("completed_nanos"));
+        assertEquals(22L, (long) p.describe().get(1).get("operation_order_checksum"));
+    }
+
     private static final long SECOND = 1_000_000_000L;
     private static final ReplayConfig CONFIG =
             new ReplayConfig(

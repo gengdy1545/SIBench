@@ -87,6 +87,7 @@ public final class ReplayDispatcher implements AutoCloseable {
     private final ReplayTarget.Factory factory;
     private final long warmup;
     private final ReplayWindow window;
+    private final ReplayPrefixes prefixes = new ReplayPrefixes();
     private long windowSentOperations,
             windowSentRpcs,
             windowCompletedOperations,
@@ -500,6 +501,8 @@ public final class ReplayDispatcher implements AutoCloseable {
                                     long now = now();
                                     if (pending.businessCompleted < 0)
                                         pending.businessCompleted = now;
+                                    if (window != null)
+                                        prefixes.completed(sequence, window.elapsedNanos(now));
                                     completed++;
                                     completedOperations += pending.members();
                                     if (window != null && window.contains(now)) {
@@ -564,6 +567,9 @@ public final class ReplayDispatcher implements AutoCloseable {
                 orderChecksum = 31 * orderChecksum + operation.hashCode();
             }
             synchronized (inFlight) {
+                if (window != null)
+                    prefixes.sent(
+                            sent, operationsSent, orderChecksum, window.elapsedNanos(lastSend));
                 checkFailure();
             }
         } catch (InterruptedException error) {
@@ -641,6 +647,9 @@ public final class ReplayDispatcher implements AutoCloseable {
             result.put("in_flight_rpcs", inFlight.size());
             result.put("write_latency", writeLatency.describe());
             result.put("search_latency", searchLatency.describe());
+            result.put("search_latency_including_replay_waits", searchArrivalLatency.describe());
+            result.put("backpressure_seconds", backpressureNanos / 1e9);
+            result.put("dependency_wait_seconds", dependencyWaitNanos / 1e9);
             result.put("transaction_latency", transactionLatency.describe());
             if (window != null) result.put("workload_window", windowReport());
             return result;
@@ -687,7 +696,10 @@ public final class ReplayDispatcher implements AutoCloseable {
             report.put("peak_completion_groups", peakCompletionGroups);
             report.put("peak_in_flight", peakInFlight);
             report.put("measurement", measurement());
-            if (window != null) report.put("workload_window", windowReport());
+            if (window != null) {
+                report.put("workload_window", windowReport());
+                report.put("startup_prefixes", prefixes.describe());
+            }
             report.put("search_latency", searchLatency.describe());
             report.put("search_latency_including_replay_waits", searchArrivalLatency.describe());
             report.put("write_latency", writeLatency.describe());

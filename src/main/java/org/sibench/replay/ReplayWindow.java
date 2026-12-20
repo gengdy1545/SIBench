@@ -28,6 +28,10 @@ final class ReplayWindow {
         return clock.getAsLong();
     }
 
+    long elapsedNanos(long time) {
+        return time - start;
+    }
+
     boolean contains(long time) {
         return time - end < 0;
     }

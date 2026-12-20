@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[3] / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
-from observe_index import (Observer, histogram_interval, require_separate_cores,
+from observe_index import (Observer, client_intervals, histogram_interval, require_separate_cores,
                            service_intervals)
 
 spec = importlib.util.spec_from_file_location('run_index_experiment', SCRIPTS / 'run-index-experiment.py')
@@ -133,6 +133,26 @@ class IndexObservationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'SMT'):
             require_separate_cores('0-5', '6-7', topology)
         require_separate_cores('0,1,2,4,5,6', '3,7', topology)
+
+    def test_replay_waits_are_attributed_to_the_completion_interval(self):
+        def sample(n):
+            client = dict.fromkeys(('completed_operations', 'completed_rpcs', 'completed_transactions',
+                                    'failed_operations', 'timed_out_operations'), 0)
+            client['backpressure_seconds'] = n / 2
+            client['dependency_wait_seconds'] = n / 4
+            for name in ('write_latency', 'search_latency', 'transaction_latency',
+                         'search_latency_including_replay_waits'):
+                bound = 1000 if name.endswith('waits') else 100
+                client[name] = {'count': n, 'sparse_buckets': [[bound, n]]}
+            return {'phase': 'workload', 'client': client, 'at_utc': 't', 'monotonic_nanos': n * 10**9}
+        first, last = sample(1), sample(2)
+        interval, = client_intervals([first, last])
+        self.assertEqual(.5, interval['backpressure_seconds'])
+        self.assertEqual(.25, interval['dependency_wait_seconds'])
+        self.assertEqual(.001, interval['search_latency_including_replay_waits']['p99_ms'])
+        last['client']['backpressure_seconds'] = 0
+        with self.assertRaises(ValueError):
+            list(client_intervals([first, last]))
 
     def test_interval_quantiles_use_bucket_differences_not_cumulative_percentiles(self):
         first = {'count': 100, 'sparse_buckets': [[100, 100]], 'p99_ms': .0001}
