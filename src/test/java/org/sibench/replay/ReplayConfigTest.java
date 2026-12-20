@@ -25,6 +25,22 @@ public class ReplayConfigTest {
             """;
 
     @Test
+    public void baselineAdmissionDefaultsToWorkloadAndMustFitAnEntireBatch() throws Exception {
+        var ordinary = ReplayConfig.from(parse(TEMPLATE));
+        assertEquals(ordinary.maxInFlight(), ordinary.forBaseline().maxInFlight());
+        var template =
+                TEMPLATE.replace(
+                        "max_in_flight: 4096", "max_in_flight: 4096\n  baseline_max_in_flight: %d");
+        var separate = ReplayConfig.from(parse(template.formatted(8192)));
+        assertEquals(4096, separate.maxInFlight());
+        assertEquals(8192, separate.forBaseline().maxInFlight());
+        assertEquals(8192, separate.describe().get("baseline_max_in_flight"));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> ReplayConfig.from(parse(template.formatted(63))));
+    }
+
+    @Test
     public void validatesProfilesAndComputesOverflowCheckedBudget() throws Exception {
         String template = TEMPLATE;
         var simple = ReplayConfig.from(parse(template));

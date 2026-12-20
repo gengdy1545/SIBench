@@ -85,7 +85,10 @@ public final class ReplayProjection implements IndexOperationTrace.Consumer, Aut
         this.sourceTransactions = sourceTransactions;
         this.dispatcher =
                 new ReplayDispatcher(
-                        config, target, sourceTransactions ? config.warmupOperations() : 0, window);
+                        sourceTransactions ? config : config.forBaseline(),
+                        target,
+                        sourceTransactions ? config.warmupOperations() : 0,
+                        window);
     }
 
     public boolean includes(Operation operation) {

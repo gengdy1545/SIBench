@@ -150,6 +150,10 @@ All backends get the same schedule:
 - **Admission.** `max_in_flight` counts primitive operations, including every batch and group
   member; `write_batch_operations` and each whole ReadGroup must fit it. Group members are separate
   RPCs whose results combine [as the Trace defines](trace.md#transactions-and-index-maintenance).
+  To vary workload concurrency while holding baseline loading constant, set
+  `replay.baseline_max_in_flight` to the baseline limit. It defaults to `max_in_flight`.
+  Both limits must accommodate `write_batch_operations`. Preflight and live replay use
+  the same per-phase limits. Record both when comparing startup layouts.
 
 Work-unit IDs keep provenance only and do not choose clients. `replay.client_count` sets the logical
 clients. They share persistent gRPC channels, one per available processor (client ID modulo the

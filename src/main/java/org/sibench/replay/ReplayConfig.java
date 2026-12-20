@@ -18,7 +18,8 @@ public record ReplayConfig(
         long requestTimeoutSeconds,
         int writeBatchOperations,
         int writeBatchBytes,
-        WorkloadLimit workloadLimit) {
+        WorkloadLimit workloadLimit,
+        int baselineMaxInFlight) {
     /** A runtime limit, independent of the input-supply budget. Omit for a complete replay. */
     public record WorkloadLimit(long durationSeconds, long drainTimeoutSeconds) {
         public WorkloadLimit {
@@ -64,6 +65,50 @@ public record ReplayConfig(
                 null);
     }
 
+    public ReplayConfig(
+            boolean secondaryIndexes,
+            long durationSeconds,
+            long plannedOperationsPerSecond,
+            long warmupOperations,
+            int reservePercent,
+            int clientCount,
+            int maxInFlight,
+            long requestTimeoutSeconds,
+            int writeBatchOperations,
+            int writeBatchBytes,
+            WorkloadLimit workloadLimit) {
+        this(
+                secondaryIndexes,
+                durationSeconds,
+                plannedOperationsPerSecond,
+                warmupOperations,
+                reservePercent,
+                clientCount,
+                maxInFlight,
+                requestTimeoutSeconds,
+                writeBatchOperations,
+                writeBatchBytes,
+                workloadLimit,
+                maxInFlight);
+    }
+
+    /** Resolve admission once per phase, for both input validation and live dispatch. */
+    ReplayConfig forBaseline() {
+        if (baselineMaxInFlight == maxInFlight) return this;
+        return new ReplayConfig(
+                secondaryIndexes,
+                durationSeconds,
+                plannedOperationsPerSecond,
+                warmupOperations,
+                reservePercent,
+                clientCount,
+                baselineMaxInFlight,
+                requestTimeoutSeconds,
+                writeBatchOperations,
+                writeBatchBytes,
+                workloadLimit);
+    }
+
     public ReplayConfig {
         require(clientCount > 0, "Client count must be positive");
         require(maxInFlight > 0, "Maximum in-flight requests must be positive");
@@ -77,6 +122,9 @@ public record ReplayConfig(
                 writeBatchBytes > 0
                         && writeBatchBytes <= org.sibench.adapters.IndexExecution.MAX_MESSAGE_BYTES,
                 "write_batch_bytes must be positive and fit the service message limit");
+        require(
+                baselineMaxInFlight >= writeBatchOperations,
+                "baseline_max_in_flight must admit a full write batch");
         require(durationSeconds >= 0 && plannedOperationsPerSecond >= 0, "Invalid trace budget");
         require(
                 (durationSeconds == 0) == (plannedOperationsPerSecond == 0),
@@ -105,6 +153,7 @@ public record ReplayConfig(
                 Set.of(
                         "client_count",
                         "max_in_flight",
+                        "baseline_max_in_flight",
                         "request_timeout_seconds",
                         "write_batch_operations",
                         "write_batch_bytes",
@@ -149,7 +198,13 @@ public record ReplayConfig(
                 integer(replay, "request_timeout_seconds"),
                 Math.toIntExact(integer(replay, "write_batch_operations")),
                 Math.toIntExact(integer(replay, "write_batch_bytes")),
-                limit);
+                limit,
+                Math.toIntExact(
+                        integer(
+                                replay,
+                                replay.containsKey("baseline_max_in_flight")
+                                        ? "baseline_max_in_flight"
+                                        : "max_in_flight")));
     }
 
     public long requiredOperations() {
@@ -172,6 +227,8 @@ public record ReplayConfig(
         report.put("client_count", clientCount);
         report.put("client_routing", "sending_unit_round_robin");
         report.put("max_in_flight", maxInFlight);
+        if (baselineMaxInFlight != maxInFlight)
+            report.put("baseline_max_in_flight", baselineMaxInFlight);
         report.put("request_timeout_seconds", requestTimeoutSeconds);
         report.put("write_batch_operations", writeBatchOperations);
         report.put("write_batch_bytes", writeBatchBytes);
