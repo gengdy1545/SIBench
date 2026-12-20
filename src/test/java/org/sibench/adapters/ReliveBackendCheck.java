@@ -70,6 +70,20 @@ public class ReliveBackendCheck {
         return value;
     }
 
+    @Test
+    public void closePreservesCountersFromAllClients() throws Exception {
+        var backend = new ReliveBackend(clientConfig(), 2, ValueKind.ROW_ID);
+        try (backend) {
+            assertTrue(backend.closedStatistics().isEmpty());
+        }
+        var after = backend.closedStatistics();
+        assertEquals(2, after.get("clients"));
+        assertEquals(0L, after.get("seal_failures"));
+        assertTrue((long) after.get("metadata_requests") > 0);
+        backend.close();
+        assertSame(after, backend.closedStatistics());
+    }
+
     @Test(timeout = 120_000)
     public void historyBindingAndPrivateWritesAcrossIndependentClients() throws Exception {
         Path config = clientConfig();

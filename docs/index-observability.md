@@ -73,6 +73,62 @@ Record the proxy's RSS, original cgroup and affinity as well. Adding RSS to cgro
 double-count any pages already charged there. Host statistics retain kernel and other work that
 cannot be attributed fully to a process group.
 
+### Embedded Relive
+
+In each service sample, `engine.query_fine` aggregates the Relive query stages across embedded
+clients. The first three entries of each array hold count, total nanoseconds and maximum
+nanoseconds. The remaining entries are the fine histogram buckets from Relive. Combine clients
+by summing counts, durations and buckets and taking the largest maximum. For intervals, subtract
+cumulative counts, sums and buckets only. Layout age measures freshness. The SST stage includes
+positioning and waits. For a point query, `query_sst` covers the entire candidate lookup,
+including probes of already loaded Segment views, before results are returned. It cannot
+isolate time in the object store. Overlapping stages do not add up to the request time.
+
+Select the [service template](../config/index/relive.yaml) with a dedicated
+[client configuration](../config/index/relive-client.yaml). Omit `native_library` for this
+backend. Supply an absolute `database_path` equal to the client's fresh `cfs_root`,
+the EFS mount and filesystem ID, and a fresh `storage` URI matching the client's bucket
+and prefix. Use one shard, matching regional AWS endpoints, and the same credential
+variable names as the replay runtime. Provision an isolated table with string keys
+`pk` and `sk`. The runner checks its ID, status and the two metadata partitions with
+strongly consistent reads before starting the service. The caller owns exclusive use
+of the new namespace throughout the run. Include this section in the experiment JSON.
+
+```json
+{
+  "relive": {
+    "compactor_jar": "/build/relive-compactor.jar",
+    "table_id": "REPLACE_WITH_VERIFIED_TABLE_ID",
+    "java_heap": "2g",
+    "interval_seconds": 30,
+    "timeout_seconds": 300
+  }
+}
+```
+
+The pinned Relive compactor supports local maintenance and the collection audit.
+Set client `maintenance.max_runtime_ms` to 120000 for this example. Leave time for
+process startup and a running task to finish before the 300-second timeout. Use a longer
+shutdown allowance, such as 600 seconds. The service, EFS TLS proxy and maintenance
+processes share the parent service slice. Whenever the service becomes ready, the
+maintenance scheduler starts serial rounds and records reports in
+`observations/maintenance.stdout.log`. Lease failure, a failed shard, timeout or premature
+exit invalidates the run. After the observation window the scheduler drains its last
+round. The server then closes all clients and records final sealing counters in the
+post-close statistics. A seal failure invalidates the run.
+
+The final maintenance invocation runs `--plan-collection --no-flush --no-lower --no-checkpoint`.
+It can record missing retirement metadata. It never deletes a segment, SST or object.
+`observations/collection.json` reports verified eligible EFS bytes, unchecked L1 candidates,
+current layout sizes, protected retirements, missing files, in-progress outputs and orphans.
+The engine lists at most 256 examples. Layer counts for that list alone cannot establish
+the total per layer. Keep the raw report for generation, grace, reasons and metadata counts.
+Sealed segments still referenced at shutdown are valid backlog. Remaining READY, ACTIVE
+or stale segments invalidate the final audit. The optional matrix cost calculation does
+not cover the combined Relive storage services. Budget them separately.
+
+### Run checks
+
 ```bash
 source /experiments/env.sh
 python3 scripts/run-index-experiment.py /experiments/run/experiment.json --check

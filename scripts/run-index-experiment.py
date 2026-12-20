@@ -16,6 +16,7 @@ import time
 import uuid
 
 from index_budget import ServiceBudget
+import relive_experiment
 from observe_index import (Observer, cgroup_sample, client_intervals, parse_cpu_list,
                            require_separate_cores, service_intervals, resource_summary, topology, utc)
 
@@ -101,7 +102,7 @@ def check_environment(config):
 
 def launch(config, role, output, argv):
     unit = 'sibench-' + role + '-' + uuid.uuid4().hex[:12] + '.service'
-    resources = config['resources'][role]
+    resources = config['resources']['service' if role == 'maintenance' else role]
     properties = {'CPUAffinity': resources['cpus'].replace(',', ' '),
                   'CPUQuota': resources['cpu_quota'], 'MemoryMax': resources['memory_max'],
                   'CPUAccounting': 'yes', 'MemoryAccounting': 'yes', 'IOAccounting': 'yes',
@@ -113,7 +114,8 @@ def launch(config, role, output, argv):
     launcher = [sys.executable, str(Path(__file__).resolve()), '--child',
                 str(output / (role + '.exit.json')), '--', *argv]
     # Only the environment-script filename is passed to systemd, never credential values.
-    slice_args = ['--slice=' + config['service_slice']] if role == 'service' and config.get('service_slice') else []
+    share = role in ('service', 'maintenance') and config.get('service_slice')
+    slice_args = ['--slice=' + config['service_slice']] if share else []
     command(['systemd-run', '--user', '--quiet', '--unit=' + unit, '--service-type=exec', *slice_args,
              *['--property=' + key + '=' + value for key, value in properties.items()],
              *environment_command(config, launcher)])
@@ -184,13 +186,14 @@ def validate(config):
         raise ValueError('Invalid sampling interval')
     if runtime['object_storage']['aws']['region'] != config['region']:
         raise ValueError('Cloud metrics/inventory and backend regions differ')
-    if service['service']['storage'] != config['storage']:
-        raise ValueError('Configured inventory namespace differs from backend storage')
-    if not service['service']['wal']:
-        raise ValueError('WAL must remain enabled')
     backend = service['service']['backend']
-    if backend not in ('rocksdb_cloud', 'slatedb'):
-        raise ValueError('Expected RocksDB-Cloud or SlateDB')
+    if backend not in ('rocksdb_cloud', 'slatedb', 'relive'):
+        raise ValueError('Unknown observed index backend')
+    if backend != 'relive':
+        if service['service']['storage'] != config['storage']:
+            raise ValueError('Configured inventory namespace differs from backend storage')
+        if not service['service']['wal']:
+            raise ValueError('WAL must remain enabled')
     report = Path(config['report']).resolve()
     stats = (root / service['execution']['statistics']).resolve()
     for path in (report, report.with_name(report.name + '.events.jsonl'),
@@ -204,17 +207,28 @@ def validate(config):
                 'workload_limit': workload_limit,
                 'configuration': config,
                 'scope': 'resource observations and bounded execution'}
-    if backend == 'rocksdb_cloud':
+    files = [config[key] for key in ('runtime', 'service', 'jar', 'environment_script')]
+    if backend == 'relive':
+        metadata['relive'] = relive_experiment.configuration(config, service['service'],
+                                                              runtime['object_storage']['aws'])
+        files.extend([metadata['relive']['client'], config['relive']['compactor_jar'],
+                      relive_experiment.__file__])
+    else:
+        files.append(config['native_library'])
+    if backend in ('rocksdb_cloud', 'relive'):
         identity = efs_identity(config['efs_mount'], config['efs_filesystem_id'])
-        database = (root / service['service']['path']).resolve()
+        if backend == 'relive':
+            relive_experiment.check_mount(identity)
+        database = (root / (metadata['relive']['database'] if backend == 'relive'
+                            else service['service']['path'])).resolve()
         if Path(config.get('database_path', '')).resolve() != database:
             raise ValueError('Inventory database_path differs from the backend path')
         if not database.is_relative_to(Path(config['efs_mount'])) or database.exists():
             raise ValueError('Cloud database needs a fresh path on the intended EFS mount')
         metadata['efs'] = identity
     metadata['files_sha256'] = {}
-    for key in ('runtime', 'service', 'jar', 'native_library', 'environment_script'):
-        path = (root / config[key]).resolve()
+    for filename in files:
+        path = (root / filename).resolve()
         with path.open('rb') as stream:
             metadata['files_sha256'][str(path)] = hashlib.file_digest(stream, 'sha256').hexdigest()
     metadata['source_commit'] = command(['git', '-C', str(root), 'rev-parse', 'HEAD']).strip()
@@ -308,6 +322,8 @@ def run(config):
     metadata = validate(config)
     metadata['environment_check'] = check_environment(config)
     verify_fresh_storage(config)
+    if 'relive' in metadata:
+        relive_experiment.verify_table(config, metadata['relive'], aws_json)
     report = Path(config['report']).resolve()
     output = report.parent / 'observations'
     output.mkdir()
@@ -365,6 +381,8 @@ def run(config):
             raise RuntimeError('Free disk limit')
         if Path(config['stop_file']).exists():
             raise RuntimeError('External stop requested')
+        if 'maintenance' in units and (output / 'maintenance.exit.json').exists():
+            raise RuntimeError('Relive maintenance exited before the service')
         if 'efs' in metadata and efs_identity(config['efs_mount'], config['efs_filesystem_id']) != metadata['efs']:
             raise RuntimeError('EFS mount or TLS proxy identity changed')
         for group in groups.values():
@@ -388,8 +406,12 @@ def run(config):
         with socket.socket() as probe:
             if probe.connect_ex(('127.0.0.1', port)) == 0:
                 raise RuntimeError('Service port already in use')
-        native = '-Dsibench.' + metadata['backend'] + '.library=' + config['native_library']
-        units['service'] = launch(config, 'service', output, [*java('service'), native, '-jar', config['jar'],
+        native = []
+        if 'relive' in metadata:
+            Path(metadata['relive']['database']).mkdir(parents=True, exist_ok=False)
+        else:
+            native.append('-Dsibench.' + metadata['backend'] + '.library=' + config['native_library'])
+        units['service'] = launch(config, 'service', output, [*java('service'), *native, '-jar', config['jar'],
                                     'index-server', config['runtime'], config['service']])
         while True:
             guard()
@@ -399,6 +421,9 @@ def run(config):
                 raise TimeoutError('Service startup deadline')
             if ' on port ' in (output / 'service.stdout.log').read_text():
                 break
+        if 'relive' in metadata:
+            units['maintenance'] = launch(config, 'maintenance', output,
+                                          [sys.executable, relive_experiment.__file__, str(output)])
         phase('preflight_and_baseline')
         units['replay'] = launch(config, 'replay', output, [*java('replay'), '-jar', config['jar'],
                                    'replay-service', config['runtime'], config['selector'], str(report),
@@ -441,13 +466,25 @@ def run(config):
         event('failure', error=failed)
     finally:
         phase('shutdown')
-        # Stop replay first so it cannot submit work during service teardown.
-        for role in ('replay', 'service'):
+        # Drain maintenance before sealing. A successful close permits a final collection audit.
+        for role in ('replay', 'service', 'maintenance'):
             if role not in units:
                 continue
             unit = units[role]
+            if role == 'service' and 'maintenance' in units and failed is None:
+                try:
+                    (output / 'maintenance.finish').touch(exist_ok=False)
+                    deadline = time.monotonic() + config['limits']['shutdown_seconds']
+                    while not (output / 'maintenance.drained').exists():
+                        observe()
+                        if (output / 'maintenance.exit.json').exists() or time.monotonic() > deadline:
+                            raise RuntimeError('Maintenance failed to drain')
+                        time.sleep(.1)
+                except Exception as error:
+                    failed = str(error) or type(error).__name__
+                    event('shutdown_failure', role='maintenance', error=failed)
             try:
-                if not (output / (role + '.exit.json')).exists():
+                if (role != 'maintenance' or failed) and not (output / (role + '.exit.json')).exists():
                     command(['systemctl', '--user', 'kill', '--kill-whom=main', '--signal=SIGTERM', unit])
                 deadline = time.monotonic() + config['limits']['shutdown_seconds']
                 while not (output / (role + '.exit.json')).exists():
@@ -462,6 +499,11 @@ def run(config):
                         raise TimeoutError('Launcher did not exit')
                     time.sleep(.1)
                 terminal[role] = unit_status(unit)
+                if role == 'maintenance' and failed is None:
+                    if json.loads((output / 'maintenance.exit.json').read_text())['exit_code'] != 0:
+                        raise RuntimeError('Relive maintenance or final collection audit failed')
+                    if not (output / 'collection.json').is_file():
+                        raise RuntimeError('Missing collection audit')
             except Exception as error:
                 failed = failed or str(error)
                 event('shutdown_failure', role=role, error=str(error))

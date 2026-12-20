@@ -40,6 +40,7 @@ public final class ReliveBackend implements IndexBackend {
     private final AtomicInteger next = new AtomicInteger();
     private volatile String binding;
     private final LongAdder writeParts = new LongAdder();
+    private volatile Map<String, Object> closed = Map.of();
 
     public ReliveBackend(Path clientConfig, int count, ValueKind value) throws IOException {
         if (count < 1) throw new IllegalArgumentException("Relive needs at least one client");
@@ -239,6 +240,7 @@ public final class ReliveBackend implements IndexBackend {
         var counts = new LinkedHashMap<String, Long>();
         var reads = new LinkedHashMap<String, Long>();
         var timings = new LinkedHashMap<String, long[]>();
+        var query = new LinkedHashMap<String, long[]>();
         for (var client : clients) {
             var stats = client.stats();
             counts.merge("metadata_requests", stats.databaseRequests(), Long::sum);
@@ -262,6 +264,12 @@ public final class ReliveBackend implements IndexBackend {
             counts.merge("query_nanos", stats.queryNanos(), Long::sum);
             counts.merge("run_opens", stats.runOpens(), Long::sum);
             stats.reads().forEach((name, count) -> reads.merge(name, count, Long::sum));
+            stats.fineTimings()
+                    .forEach(
+                            (name, values) -> {
+                                if (name.startsWith("query_"))
+                                    query.merge(name, values, ReliveBackend::mergeFine);
+                            });
             stats.timings()
                     .forEach(
                             (name, histogram) ->
@@ -274,10 +282,18 @@ public final class ReliveBackend implements IndexBackend {
         var described = new LinkedHashMap<String, Object>();
         timings.forEach((name, histogram) -> described.put(name, CallTimes.describe(histogram)));
         totals.put("timings", described);
+        totals.put("query_fine", query);
         totals.put("write_parts", writeParts.sum());
         // Shared by every client of this process: layout cache, metadata and I/O counters.
         totals.put("process", ReliveClient.processStats());
         return totals;
+    }
+
+    // Relive fine histograms hold count, sum, maximum and then bucket counts.
+    static long[] mergeFine(long[] first, long[] second) {
+        var merged = sum(first, second);
+        merged[2] = Math.max(first[2], second[2]);
+        return merged;
     }
 
     private static long[] sum(long[] first, long[] second) {
@@ -291,7 +307,40 @@ public final class ReliveBackend implements IndexBackend {
     public void flush() {}
 
     @Override
-    public void close() {
-        clients.forEach(ReliveClient::close);
+    public Map<String, Object> closedStatistics() {
+        return closed;
+    }
+
+    @Override
+    public synchronized void close() throws IOException {
+        if (!closed.isEmpty()) return;
+        IOException failure = null;
+        for (var client : clients) {
+            try {
+                client.close();
+            } catch (RuntimeException error) {
+                if (failure == null) failure = new IOException("Relive client close failed", error);
+                else failure.addSuppressed(error);
+            }
+        }
+        // Sealing runs during client close. The counters survive release of the storage handles.
+        var summary = new LinkedHashMap<String, Object>();
+        summary.put("clients", clients.size());
+        summary.put("write_parts", writeParts.sum());
+        var stats = clients.stream().map(ReliveClient::stats).toList();
+        summary.put("metadata_requests", stats.stream().mapToLong(s -> s.databaseRequests()).sum());
+        summary.put("publications", stats.stream().mapToLong(s -> s.publications()).sum());
+        summary.put(
+                "publication_retries", stats.stream().mapToLong(s -> s.publicationRetries()).sum());
+        summary.put("sealed_segments", stats.stream().mapToLong(s -> s.sealedSegments()).sum());
+        long sealFailures = stats.stream().mapToLong(s -> s.sealFailures()).sum();
+        summary.put("seal_failures", sealFailures);
+        closed = Map.copyOf(summary);
+        if (sealFailures > 0) {
+            var sealing = new IOException("Relive failed to seal segments: " + sealFailures);
+            if (failure == null) failure = sealing;
+            else failure.addSuppressed(sealing);
+        }
+        if (failure != null) throw failure;
     }
 }
