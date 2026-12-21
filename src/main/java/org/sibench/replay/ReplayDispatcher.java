@@ -690,15 +690,48 @@ final class ReplayDispatcher implements AutoCloseable {
                             + "; reduce clients or batch size, or use a larger Trace");
     }
 
+    private boolean observed(Entry entry) {
+        return entry.measured() && (window == null || window.contains(entry.arrived()));
+    }
+
     private void recordWrites(long sequence, Pending batch) {
         boolean sampled = false;
-        var first = batch.entries.get(0);
         for (var e : batch.entries) {
-            if (!e.measured() || window != null && !window.contains(e.arrived())) continue;
+            if (!observed(e)) continue;
             offerToSend.add(batch.started - e.arrived());
             offerToAck.add(batch.businessCompleted - e.arrived());
-            if (e.offer().selected()) {
-                sampled = true;
+            sampled |= e.offer().selected();
+        }
+        if (probes == null) return;
+
+        // Freeze the entire sampled RPC before releasing its entries. The earliest offer
+        // remains required even if that member itself falls outside the sampling window.
+        var first = batch.entries.get(0);
+        if (sampled) {
+            var members =
+                    batch.entries.stream()
+                            .map(
+                                    e ->
+                                            new WriteProbes.Member(
+                                                    e.offer().ordinal(),
+                                                    e.arrived(),
+                                                    observed(e) && e.offer().selected()))
+                            .toList();
+            var head =
+                    new Offer(first.arrived(), first.offer().ordinal(), members.get(0).selected());
+            probes.submit(
+                    first.operation(),
+                    head,
+                    batch.clientId,
+                    sequence,
+                    batch.started,
+                    batch.businessCompleted,
+                    true,
+                    members);
+        }
+        // Required samples take precedence over the separate slow-ACK budget.
+        for (var e : batch.entries) {
+            if (e != first && observed(e) && e.offer().selected())
                 probes.submit(
                         e.operation(),
                         e.offer(),
@@ -706,18 +739,21 @@ final class ReplayDispatcher implements AutoCloseable {
                         sequence,
                         batch.started,
                         batch.businessCompleted,
-                        e == first);
-            }
+                        false,
+                        List.of());
         }
-        if (sampled && !first.offer().selected())
-            probes.submit(
-                    first.operation(),
-                    first.offer(),
-                    batch.clientId,
-                    sequence,
-                    batch.started,
-                    batch.businessCompleted,
-                    true);
+        for (var e : batch.entries) {
+            if (!(sampled && e == first) && observed(e) && !e.offer().selected())
+                probes.submit(
+                        e.operation(),
+                        e.offer(),
+                        batch.clientId,
+                        sequence,
+                        batch.started,
+                        batch.businessCompleted,
+                        false,
+                        List.of());
+        }
     }
 
     private void writeMetrics(Map<String, Object> report) {

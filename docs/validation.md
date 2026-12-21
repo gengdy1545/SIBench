@@ -109,7 +109,8 @@ Cross-instance visibility, compaction, recovery and maintenance need their own d
 ## Relive
 
 `ReliveBackendCheck` covers history, deletion and reinsertion, binding, private writes, reopening,
-client rotation, split batches and failed parts, and runs the gRPC value oracle. It needs a writable
+client rotation, split batches, failed parts and [queue activation after synchronous loading](index-service.md#diagnostic-replay-with-an-independent-reader).
+It checks rejection of mismatched phases and runs the gRPC value oracle. It needs a writable
 CFS directory, DynamoDB, and `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in the environment:
 
 ```bash

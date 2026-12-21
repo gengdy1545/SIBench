@@ -107,7 +107,8 @@ public class WriteProbesTest {
                                 new WriteProbes.Answer(key, version - 1, put.getValue(), false),
                         output::add);
         try (var probes = new WriteProbes(plan, ValueKind.ROW_ID)) {
-            probes.submit(put(1), new ReplayDispatcher.Offer(1, 1, true), 0, 1, 2, 3, true);
+            probes.submit(
+                    put(1), new ReplayDispatcher.Offer(1, 1, true), 0, 1, 2, 3, true, List.of());
             assertThrows(IOException.class, probes::finish);
             assertEquals(1, output.size());
             assertFalse(output.get(0).correct());
@@ -136,9 +137,25 @@ public class WriteProbesTest {
                         o -> {});
         try (var probes = new WriteProbes(plan, ValueKind.ROW_ID)) {
             try {
-                probes.submit(put(1), new ReplayDispatcher.Offer(1, 1, true), 0, 1, 2, 3, true);
+                probes.submit(
+                        put(1),
+                        new ReplayDispatcher.Offer(1, 1, true),
+                        0,
+                        1,
+                        2,
+                        3,
+                        true,
+                        List.of());
                 assertTrue(started.await(5, TimeUnit.SECONDS));
-                probes.submit(put(2), new ReplayDispatcher.Offer(2, 2, true), 1, 2, 3, 4, true);
+                probes.submit(
+                        put(2),
+                        new ReplayDispatcher.Offer(2, 2, true),
+                        1,
+                        2,
+                        3,
+                        4,
+                        true,
+                        List.of());
                 assertTrue(
                         assertThrows(IOException.class, probes::check)
                                 .getCause()
@@ -156,6 +173,101 @@ public class WriteProbesTest {
         var plan = new WriteProbes.Plan(0, 1, 1, 5, (key, version) -> null, o -> {});
         try (var probes = new WriteProbes(plan, ValueKind.ROW_ID)) {
             assertThrows(IOException.class, probes::finish);
+        }
+    }
+
+    @Test
+    public void concurrentSlowSamplesAreBoundedAndNeverRepeatRequiredReads() throws Exception {
+        var started = new CountDownLatch(2);
+        var seen = ConcurrentHashMap.<ByteString>newKeySet();
+        var output = new CopyOnWriteArrayList<WriteProbes.Observation>();
+        var plan =
+                new WriteProbes.Plan(
+                        1,
+                        1,
+                        8,
+                        5,
+                        (key, ts) -> {
+                            assertTrue(seen.add(key));
+                            started.countDown();
+                            try {
+                                assertTrue(started.await(5, TimeUnit.SECONDS));
+                            } catch (InterruptedException e) {
+                                throw new IOException(e);
+                            }
+                            return new WriteProbes.Answer(
+                                    key,
+                                    ts,
+                                    ((PutRequest)
+                                                    OperationRequests.request(
+                                                            put(1), ValueKind.ROW_ID))
+                                            .getValue(),
+                                    false);
+                        },
+                        output::add,
+                        2,
+                        40,
+                        1);
+        try (var probes = new WriteProbes(plan, ValueKind.ROW_ID)) {
+            probes.submit(
+                    put(1),
+                    new ReplayDispatcher.Offer(1, 1, true),
+                    0,
+                    1,
+                    2,
+                    40_000_001L,
+                    true,
+                    List.of(new WriteProbes.Member(1, 1, true)));
+            for (int i = 2; i <= 3; i++)
+                probes.submit(
+                        put(i),
+                        new ReplayDispatcher.Offer(1, i, false),
+                        0,
+                        i,
+                        2,
+                        40_000_001L,
+                        false,
+                        List.of());
+            var stats = probes.finish();
+            assertEquals(2L, stats.get("confirmed"));
+            assertEquals(1L, stats.get("selected"));
+            assertEquals(1L, stats.get("extra_slow"));
+            assertEquals(1L, stats.get("omitted_slow"));
+            assertEquals(3L, stats.get("slow"));
+            assertTrue(output.stream().allMatch(WriteProbes.Observation::slow));
+        }
+    }
+
+    @Test
+    public void absenceIsNotADeleteAndSuccessOnRetryIsIrrelevant() throws Exception {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var del =
+                IndexOperationTrace.write(
+                                1,
+                                IndexOperationTrace.LOGICAL_DELETE,
+                                3,
+                                0,
+                                IndexKey.ofInt(4),
+                                7,
+                                0,
+                                0,
+                                0)
+                        .withWorkUnitId(1);
+        var plan =
+                new WriteProbes.Plan(
+                        1,
+                        1,
+                        2,
+                        5,
+                        (key, ts) ->
+                                calls.incrementAndGet() == 1
+                                        ? null
+                                        : new WriteProbes.Answer(key, ts, ByteString.EMPTY, true),
+                        o -> assertFalse(o.correct()));
+        try (var probes = new WriteProbes(plan, ValueKind.ROW_ID)) {
+            probes.submit(del, new ReplayDispatcher.Offer(1, 1, true), 0, 1, 2, 3, true, List.of());
+            assertThrows(IOException.class, probes::finish);
+            assertEquals(1, calls.get());
         }
     }
 }

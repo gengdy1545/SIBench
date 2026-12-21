@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executors;
@@ -20,6 +21,8 @@ import org.junit.rules.TemporaryFolder;
 import org.relive.Protocol;
 import org.sibench.adapters.proto.DeleteRequest;
 import org.sibench.adapters.proto.Mutation;
+import org.sibench.adapters.proto.WorkloadReady;
+import org.sibench.adapters.proto.WriterConfirmation;
 
 public class ReliveWritesTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
@@ -53,6 +56,86 @@ public class ReliveWritesTest {
             assertThrows(
                     IllegalArgumentException.class,
                     () -> ServiceConfig.ofServer(root, config, Map.of()));
+        }
+    }
+
+    @Test
+    public void everyWriterMustConfirmTheWorkloadQueueLimitEvenWhenDisabled() throws Exception {
+        var attempt = UUID.randomUUID();
+        var sync = new WriterPhase(attempt, 2, 1000, 0, 4);
+        var async = new WriterPhase(attempt, 2, 1000, 0, 4, 8);
+        assertEquals(0, sync.asyncBatchRows());
+        for (var plan : List.of(sync, async)) {
+            var request = plan.request("trace", "a".repeat(64));
+            assertEquals(plan.asyncBatchRows(), request.getAsyncBatchRows());
+            var writer =
+                    WriterConfirmation.newBuilder()
+                            .setWriterId("first")
+                            .setPreviousWaitUs(1000)
+                            .setEffectiveWaitUs(0)
+                            .setTargetRequests(4)
+                            .setAsyncBatchRows(plan.asyncBatchRows());
+            var ready =
+                    WorkloadReady.newBuilder()
+                            .setRequest(request)
+                            .setAdmission("workload")
+                            .addConfirmations(writer)
+                            .addConfirmations(writer.setWriterId("second"))
+                            .build();
+            var report = WriterPhase.verify(request, ready);
+            assertEquals(plan.asyncBatchRows(), report.get(1).get("async_batch_rows"));
+            for (var wrong :
+                    List.of(
+                            writer.clone().clearAsyncBatchRows(),
+                            writer.clone().setAsyncBatchRows(plan == sync ? 8 : 0),
+                            writer.clone().setAsyncBatchRows(16))) {
+                var invalid = ready.toBuilder().setConfirmations(1, wrong).build();
+                assertThrows(IOException.class, () -> WriterPhase.verify(request, invalid));
+            }
+        }
+    }
+
+    @Test
+    public void phasedLoadRejectsConflictingSettingsBeforeOpeningStorage() throws Exception {
+        var attempt = UUID.randomUUID();
+        for (int rows : List.of(-1, 65))
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> new WriterPhase(attempt, 2, 1000, 0, 4, rows));
+        var config = temporary.newFile().toPath();
+        Files.writeString(
+                config,
+                """
+                cfs_root: unused
+                index: check
+                shards: [default]
+                metastore:
+                  backend: dynamodb
+                  region: us-east-1
+                  table: test
+                  namespace: test
+                group_commit: {max_wait_us: 1000, target_requests: 4}
+                """);
+        var plan = new WriterPhase(attempt, 2, 1000, 0, 4, 8);
+        var earlyQueue =
+                assertThrows(
+                        IOException.class,
+                        () -> new ReliveBackend(config, 2, ValueKind.ROW_ID, plan, 8));
+        assertTrue(earlyQueue.getMessage().contains("synchronous load"));
+        var wrongCount =
+                assertThrows(
+                        IOException.class,
+                        () -> ReliveBackend.phased(config, 1, ValueKind.ROW_ID, plan));
+        assertTrue(wrongCount.getMessage().contains("synchronous load"));
+        for (var invalid :
+                List.of(
+                        new WriterPhase(attempt, 2, 0, 0, 4, 8),
+                        new WriterPhase(attempt, 2, 1000, 0, 8, 8))) {
+            var failure =
+                    assertThrows(
+                            IOException.class,
+                            () -> ReliveBackend.phased(config, 2, ValueKind.ROW_ID, invalid));
+            assertTrue(failure.getMessage(), failure.getMessage().contains("group_commit"));
         }
     }
 

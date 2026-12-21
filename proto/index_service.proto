@@ -31,6 +31,8 @@ message WorkloadRequest {
   optional uint32 load_wait_us = 5;
   optional uint32 replay_wait_us = 6;
   uint32 target_requests = 7;
+  // Workload only. Zero keeps the synchronous load path.
+  optional uint32 async_batch_rows = 8;
 }
 
 message WriterConfirmation {
@@ -38,6 +40,7 @@ message WriterConfirmation {
   optional uint32 previous_wait_us = 2;
   optional uint32 effective_wait_us = 3;
   uint32 target_requests = 4;
+  optional uint32 async_batch_rows = 5;
 }
 
 message WorkloadReady {

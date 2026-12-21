@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.sibench.adapters.IndexServer;
+import org.sibench.adapters.ReliveReader;
 import org.sibench.adapters.ServiceConfig;
 import org.sibench.analysis.TraceAccesses;
 import org.sibench.analysis.TraceKeyCounts;
@@ -28,6 +29,7 @@ import org.sibench.config.BenchmarkSelection;
 import org.sibench.config.ConfigValues;
 import org.sibench.config.ObjectStore;
 import org.sibench.config.SibenchConfig;
+import org.sibench.replay.ReliveTrial;
 import org.sibench.replay.ReplayConfig;
 import org.sibench.replay.ReplayInput;
 import org.sibench.replay.ServiceReplay;
@@ -201,9 +203,37 @@ public final class Sibench {
                             }),
                     new Command(
                             "index-server",
-                            "CONFIG SERVICE_CONFIG",
+                            "CONFIG SERVICE_CONFIG [RELIVE_TRIAL]",
                             "Serve a RocksDB-Cloud, SlateDB or embedded Relive index over gRPC",
                             Sibench::indexServer),
+                    new Command(
+                            "relive-reader",
+                            "CLIENT_CONFIG RELIVE_TRIAL",
+                            "Serve first reads on the independent Relive host via loopback",
+                            (root, a, out, err) -> {
+                                var trial = ReliveTrial.read(root.resolve(a.get(1)));
+                                ReliveReader.serve(
+                                        root.resolve(a.get(0)),
+                                        trial.phase().attempt(),
+                                        trial.port(),
+                                        trial.lanes());
+                                return null;
+                            }),
+                    new Command(
+                            "replay-relive",
+                            "REPLAY_CONFIG BENCHMARK REPORT RELIVE_TRIAL",
+                            "Run a diagnostic replay with a writer transition and independent first reads",
+                            (root, a, out, err) -> {
+                                var document = SibenchConfig.read(root.resolve(a.get(0)));
+                                return ReliveTrial.read(root.resolve(a.get(3)))
+                                        .replay(
+                                                BenchmarkSelection.directory(
+                                                        root, document, a.get(1)),
+                                                ReplayConfig.from(document),
+                                                ServiceTarget.of(document),
+                                                root.resolve(a.get(2)))
+                                        .get("result");
+                            }),
                     new Command(
                             "check-replay",
                             "REPLAY_CONFIG BENCHMARK",
@@ -391,10 +421,16 @@ public final class Sibench {
         var service =
                 ServiceConfig.ofServer(
                         root, Path.of(a.get(1)), SibenchConfig.read(root.resolve(a.get(0))));
-        var backend = service.backend();
+        var trial = a.size() == 3 ? ReliveTrial.read(root.resolve(a.get(2))) : null;
+        var backend = trial == null ? service.backend() : trial.open(service);
         IndexServer server;
         try {
-            server = IndexServer.start(service.port(), backend, service.execution());
+            server =
+                    IndexServer.start(
+                            service.port(),
+                            backend,
+                            service.execution(),
+                            trial == null ? null : trial.phase());
         } catch (Exception failure) {
             try {
                 backend.close();

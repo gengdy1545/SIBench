@@ -10,19 +10,33 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.relive.AsyncWriter;
 import org.sibench.adapters.proto.*;
 
 /**
  * One dedicated deployment per attempt. The runner and the server agree on the plan before load.
  */
 public record WriterPhase(
-        UUID attempt, int writers, int loadWaitUs, int replayWaitUs, int targetRequests) {
+        UUID attempt,
+        int writers,
+        int loadWaitUs,
+        int replayWaitUs,
+        int targetRequests,
+        int asyncBatchRows) {
+    public WriterPhase(
+            UUID attempt, int writers, int loadWaitUs, int replayWaitUs, int targetRequests) {
+        this(attempt, writers, loadWaitUs, replayWaitUs, targetRequests, 0);
+    }
+
     public WriterPhase {
         if (attempt == null
                 || writers < 1
                 || loadWaitUs < 0
                 || replayWaitUs < 0
-                || targetRequests < 2) throw new IllegalArgumentException("Invalid writer phase");
+                || targetRequests < 2
+                || asyncBatchRows < 0
+                || asyncBatchRows > AsyncWriter.CAPACITY)
+            throw new IllegalArgumentException("Invalid writer phase");
     }
 
     public static final Metadata.Key<String> ADMISSION =
@@ -40,6 +54,7 @@ public record WriterPhase(
                 .setLoadWaitUs(loadWaitUs)
                 .setReplayWaitUs(replayWaitUs)
                 .setTargetRequests(targetRequests)
+                .setAsyncBatchRows(asyncBatchRows)
                 .build();
     }
 
@@ -47,6 +62,7 @@ public record WriterPhase(
     public static List<Map<String, Object>> verify(WorkloadRequest request, WorkloadReady ready)
             throws IOException {
         if (!request.equals(ready.getRequest())
+                || !request.hasAsyncBatchRows()
                 || ready.getAdmission().isBlank()
                 || ready.getAdmission().equals(request.getAttempt())
                 || ready.getConfirmationsCount() != request.getWriters())
@@ -58,6 +74,8 @@ public record WriterPhase(
                     || !ids.add(writer.getWriterId())
                     || !writer.hasPreviousWaitUs()
                     || !writer.hasEffectiveWaitUs()
+                    || !writer.hasAsyncBatchRows()
+                    || writer.getAsyncBatchRows() != request.getAsyncBatchRows()
                     || writer.getPreviousWaitUs() != request.getLoadWaitUs()
                     || writer.getEffectiveWaitUs() != request.getReplayWaitUs()
                     || writer.getTargetRequests() != request.getTargetRequests())
@@ -67,7 +85,8 @@ public record WriterPhase(
                             "writer_id", writer.getWriterId(),
                             "previous_wait_us", writer.getPreviousWaitUs(),
                             "effective_wait_us", writer.getEffectiveWaitUs(),
-                            "target_requests", writer.getTargetRequests()));
+                            "target_requests", writer.getTargetRequests(),
+                            "async_batch_rows", writer.getAsyncBatchRows()));
         }
         return List.copyOf(result);
     }

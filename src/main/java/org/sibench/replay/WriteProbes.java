@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.sibench.adapters.ValueKind;
 import org.sibench.adapters.proto.DeleteRequest;
@@ -11,7 +12,7 @@ import org.sibench.adapters.proto.PutRequest;
 import org.sibench.trace.IndexOperationTrace.Operation;
 import org.sibench.trace.OperationRequests;
 
-/** Optional single-reader observation of real workload writes. The caller owns reader and sink. */
+/** Bounded first reads. The caller owns the reader and sink, which may run concurrently. */
 public final class WriteProbes implements AutoCloseable {
     /** A versioned tombstone requires explicit evidence. A missing answer is never sufficient. */
     public record Answer(ByteString key, long version, ByteString value, boolean tombstone) {}
@@ -20,6 +21,8 @@ public final class WriteProbes implements AutoCloseable {
     public interface Reader {
         Answer read(ByteString key, long snapshot) throws IOException;
     }
+
+    public record Member(long ordinal, long offerNanos, boolean selected) {}
 
     public record Observation(
             long ordinal,
@@ -35,17 +38,44 @@ public final class WriteProbes implements AutoCloseable {
             long ackNanos,
             long dispatchNanos,
             long confirmNanos,
-            boolean correct) {}
+            boolean correct,
+            boolean slow,
+            List<Member> members) {}
 
     @FunctionalInterface
     public interface Sink {
         void record(Observation observation) throws IOException;
+
+        /** After every scheduled task has completed, seal any persistent receipt. */
+        default Optional<String> seal() throws IOException {
+            return Optional.empty();
+        }
     }
 
     public record Plan(
-            long seed, int oneIn, int capacity, int drainSeconds, Reader reader, Sink sink) {
+            long seed,
+            int oneIn,
+            int capacity,
+            int drainSeconds,
+            Reader reader,
+            Sink sink,
+            int lanes,
+            int slowAckMs,
+            int slowLimit) {
+        public Plan(
+                long seed, int oneIn, int capacity, int drainSeconds, Reader reader, Sink sink) {
+            this(seed, oneIn, capacity, drainSeconds, reader, sink, 1, 0, 0);
+        }
+
         public Plan {
-            if (oneIn < 1 || capacity < 1 || drainSeconds < 1)
+            if (oneIn < 1
+                    || capacity < 1
+                    || drainSeconds < 1
+                    || lanes < 1
+                    || lanes > capacity
+                    || slowAckMs < 0
+                    || slowLimit < 0
+                    || (slowAckMs == 0) != (slowLimit == 0))
                 throw new IllegalArgumentException("Invalid write probe limits");
             Objects.requireNonNull(reader);
             Objects.requireNonNull(sink);
@@ -58,7 +88,8 @@ public final class WriteProbes implements AutoCloseable {
     private final ThreadPoolExecutor worker;
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private final Semaphore slots;
-    private long submitted, selected, oldest, completed;
+    private final AtomicLong completed = new AtomicLong();
+    private long submitted, selected, oldest, slow, extra, omitted;
     private int peak;
 
     WriteProbes(Plan plan, ValueKind valueKind) {
@@ -68,8 +99,8 @@ public final class WriteProbes implements AutoCloseable {
         slots = new Semaphore(plan.capacity());
         worker =
                 new ThreadPoolExecutor(
-                        1,
-                        1,
+                        plan.lanes(),
+                        plan.lanes(),
                         0,
                         TimeUnit.MILLISECONDS,
                         new ArrayBlockingQueue<>(plan.capacity()),
@@ -78,7 +109,7 @@ public final class WriteProbes implements AutoCloseable {
                             thread.setDaemon(true);
                             return thread;
                         });
-        worker.prestartCoreThread();
+        worker.prestartAllCoreThreads();
     }
 
     // Only the Trace sender advances selection, once per projected write, before batching.
@@ -98,8 +129,22 @@ public final class WriteProbes implements AutoCloseable {
             long rpc,
             long send,
             long ack,
-            boolean first) {
+            boolean first,
+            List<Member> members) {
         if (failure.get() != null) return;
+        boolean delayed =
+                plan.slowAckMs() > 0
+                        && ack - offer.time() >= TimeUnit.MILLISECONDS.toNanos(plan.slowAckMs());
+        if (delayed) slow++;
+        if (!offer.selected() && !first) {
+            if (!delayed) return;
+            // Supplemental observations never displace a required observation in this RPC.
+            if (extra >= plan.slowLimit() || slots.availablePermits() <= plan.lanes()) {
+                omitted++;
+                return;
+            }
+            extra++;
+        }
         if (!slots.tryAcquire()) {
             failure.compareAndSet(null, new IOException("Write probe capacity exhausted"));
             return;
@@ -147,11 +192,13 @@ public final class WriteProbes implements AutoCloseable {
                                                     ack,
                                                     dispatch,
                                                     confirm,
-                                                    correct));
+                                                    correct,
+                                                    delayed,
+                                                    members));
                             if (!correct)
                                 throw new IOException(
                                         "Incorrect first read at write " + offer.ordinal());
-                            completed++;
+                            completed.incrementAndGet();
                         } catch (Throwable error) {
                             failure.compareAndSet(null, error);
                         } finally {
@@ -169,25 +216,36 @@ public final class WriteProbes implements AutoCloseable {
         worker.shutdown();
         await();
         check();
-        if (completed != submitted || slots.availablePermits() != plan.capacity() || selected == 0)
-            throw new IOException("Incomplete write observations");
-        return Map.of(
-                "seed",
-                plan.seed(),
-                "one_in",
-                plan.oneIn(),
-                "capacity",
-                plan.capacity(),
-                "peak_slots",
-                peak,
-                "selected",
-                selected,
-                "oldest",
-                oldest,
-                "confirmed",
-                completed,
-                "drain_seconds",
-                (System.nanoTime() - start) / 1e9);
+        if (completed.get() != submitted
+                || slots.availablePermits() != plan.capacity()
+                || selected == 0) throw new IOException("Incomplete write observations");
+        var result = new LinkedHashMap<String, Object>();
+        result.put("lanes", plan.lanes());
+        result.put("slow_ack_ms", plan.slowAckMs());
+        result.put("slow_limit", plan.slowLimit());
+        result.put("slow", slow);
+        result.put("extra_slow", extra);
+        result.put("omitted_slow", omitted);
+        result.putAll(
+                Map.of(
+                        "seed",
+                        plan.seed(),
+                        "one_in",
+                        plan.oneIn(),
+                        "capacity",
+                        plan.capacity(),
+                        "peak_slots",
+                        peak,
+                        "selected",
+                        selected,
+                        "oldest",
+                        oldest,
+                        "confirmed",
+                        completed.get(),
+                        "drain_seconds",
+                        (System.nanoTime() - start) / 1e9));
+        plan.sink().seal().ifPresent(hash -> result.put("stream_sha256", hash));
+        return result;
     }
 
     private void await() throws IOException {

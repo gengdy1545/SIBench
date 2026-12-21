@@ -73,6 +73,7 @@ public final class GrpcService implements AutoCloseable {
             return java.util.Map.of(
                     "attempt", input.getAttempt(),
                     "baseline_sha256", baselineSha256,
+                    "async_batch_rows", input.getAsyncBatchRows(),
                     "writers", writers,
                     "elapsed_ns", elapsed);
         } catch (StatusRuntimeException failed) {

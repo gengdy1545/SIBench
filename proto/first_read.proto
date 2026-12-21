@@ -1,0 +1,31 @@
+syntax = "proto3";
+package sibench.index;
+option java_multiple_files = true;
+option java_package = "org.sibench.adapters.proto";
+
+// Dedicated, loopback-only benchmark reader. No expected value travels to the reader.
+service FirstRead {
+  rpc Ready(ReaderAttempt) returns (ReaderAttempt);
+  rpc Read(VersionQuery) returns (VersionAnswer);
+}
+
+message ReaderAttempt {
+  string attempt = 1;
+  string reader_id = 2;
+}
+
+message VersionQuery {
+  ReaderAttempt session = 1;
+  bytes key = 2;
+  int64 snapshot = 3;
+}
+
+message VersionAnswer {
+  ReaderAttempt session = 1;
+  optional bytes key = 2;
+  optional int64 version = 3;
+  oneof state {
+    bytes value = 4;
+    bool tombstone = 5;
+  }
+}

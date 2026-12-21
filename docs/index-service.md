@@ -173,16 +173,17 @@ The Java harness can isolate a writer wait change between loading and replay. Us
 server and a fresh `WriterPhase` attempt UUID shared by the server and sender. Pass the plan to
 `IndexServer.start(port, backend, execution, phase)` and
 `ServiceReplay.run(input, config, target, report, probes, phase)`. The fields after the UUID
-are writer count, loading wait in microseconds, replay wait in microseconds and request target.
-Give the control the same wait in both phases. The usual overloads and CLI run without this
-control. The separate `ReplayControl` service is registered only on an opted-in server.
+are writer count, loading wait and replay wait in microseconds, request target and optional
+replay queue combining limit (zero for synchronous writes). Give the control the same wait in
+both phases. Ordinary replay runs without this control. The separate `ReplayControl` service is registered only on an opted-in server.
 Run this diagnostic separately from publication of observed replay evidence. A transition
 adds two phase events outside the observed protocol. The runner rejects attempts that pair
 a writer transition with an observation ID before opening the input.
 
 The sender drains all baseline ACKs and writes the baseline report before requesting the
 switch. The RPC binds the attempt, Trace, plan and baseline report digest. Each existing
-writer must confirm a distinct identity, the previous and effective waits and the target.
+writer must confirm a distinct identity, the previous and effective waits, the target and
+the queue limit, including an explicit zero.
 The server rejects data requests during a transition and issues a new admission value only
 on success. These identifiers guard a dedicated experiment. They provide no authentication.
 The normal request deadline applies. There is no retry or rollback. On a partial change,
@@ -225,7 +226,7 @@ requests. A successful ACK alone does not establish visibility to another proces
 The Java overload of `ServiceReplay.run` accepts an optional `WriteProbes.Plan`.
 Provide an independent, deadline-bounded reader and a streaming observation sink.
 The caller owns both and must keep them open through the last observation. Ordinary
-CLI replay runs without probes. Freeze the Trace, projection, seed, denominator,
+The ordinary replay CLI runs without probes. Freeze the Trace, projection, seed, denominator,
 capacity and timeout for comparisons. A seeded SplittableRandom draw per projected
 workload write selects before batching. The ordinal includes warmup. Each sampled
 RPC also checks its earliest offer once. Only observations marked `selected` belong
@@ -411,34 +412,75 @@ cursors, so point-lookup Bloom filter gains cannot be assumed. The SlateDB templ
 
 ### Relive
 
-For an opt-in writer transition, supply a `ReliveBackend.WaitSwitch` to the four-argument
-constructor. The adapter applies it to each embedded client on its existing shard.
-The harness must compile the binding against a client exposing the switch. The pinned
-client lacks that capability. The ordinary constructor rejects a transition request.
+Use `ReliveBackend.phased(clientConfig, count, value, phase)` with an identical writer
+plan on both endpoints for a dedicated experiment. The normal constructor rejects a switch.
 
-```java
-ReliveBackend.WaitSwitch change = (client, shard, expected, requested) -> {
-    var actual = client.switchGroupWait(shard, expected, requested);
-    return WriterConfirmation.newBuilder()
-            .setWriterId(actual.writerId())
-            .setPreviousWaitUs(actual.previousWaitMicros())
-            .setEffectiveWaitUs(actual.maxWaitMicros())
-            .setTargetRequests(actual.targetRequests())
-            .build();
-};
+#### Diagnostic replay with an independent reader
+
+Use one new, private trial YAML per attempt. Supply the same file to all three processes.
+Set the same loading wait and request target in the client YAML. Leave the service queue
+disabled. For example, the following trial enables combining only during replay.
+
+```yaml
+attempt: 12345678-1234-1234-1234-123456789abc
+writers: 8
+load_wait_us: 1000
+replay_wait_us: 0
+target_requests: 4
+async_batch_rows: 8
+reader_port: 14432
+timeout_ms: 2000
+seed: 77
+one_in: 64
+capacity: 128
+lanes: 4
+drain_seconds: 15
+slow_ack_ms: 40
+slow_limit: 20
 ```
+
+Start the server with a new index and the reader on the other host after initialization.
+Open a verified SSH tunnel from the replay host's loopback reader port to the reader's
+loopback port. The reader accepts plaintext gRPC on IPv4 loopback only. Restrict local
+access to the experiment. It opens the same index through `ReliveClient.openReader`.
+The reader configuration must identify the same catalog, shard and mounted storage.
+The CLI arguments below follow `java -jar build/sibench/sibench.jar` on each host.
+
+```text
+index-server CONFIG SERVICE_CONFIG RELIVE_TRIAL
+relive-reader CLIENT_CONFIG RELIVE_TRIAL
+replay-relive REPLAY_CONFIG BENCHMARK REPORT RELIVE_TRIAL
+```
+
+The sender checks the attempt and fixes one reader session before loading. The reader
+receives the encoded key and snapshot without expected values. It returns the stored
+version and value or an explicit tombstone. An absent version, replacement reader,
+wrong answer or RPC deadline fails the attempt. Close the dedicated processes after
+drain and verify shutdown separately.
+
+Use a zero replay queue limit for synchronous replay. All arms load synchronously.
+Only a drained baseline and confirmed writer switches allow activation of a queue.
+The diagnostic runs separately from observed replay publication. Restrict comparisons
+to identical complete inputs or separately verified equal prefixes.
+
+The private `REPORT.probes.jsonl` starts with the trial and reader identity. Rows can
+finish out of order. Join by ordinal. Each sampled RPC's oldest row lists every member's
+offer, ordinal and selection. The report records the exact stream SHA-256. Probe capacity
+covers queued and active calls. The optional slow-ACK sample uses offer-to-ACK age and
+a separate extra-read budget, skipping extra reads when only one slot per lane remains.
+Set both slow fields to zero to disable it. Required reads are never duplicated.
+Report omissions separately. Only selected rows contribute to representative percentiles.
+This diagnostic alone cannot verify physical host separation, retry history, actual writer
+coverage or complete Trace-level freshness.
 
 The [Relive client](../index/relive/README.md) runs embedded in the service, configured by its
 [client YAML](../config/index/relive-client.yaml). `service.clients` opens independent clients that
 share one bounded read cache. Requests use one shard and rotate among clients by default. See Relive's
 [read architecture](../index/relive/docs/architecture.md#read).
 
-To try asynchronous writes with a compatible Relive build, set `service.async_batch_rows: 8`
-in a separate service YAML. Omit the field for synchronous writes. The pinned client supports
-the default only. An explicit request for the queue fails before storage initialization if
-`org.relive.AsyncWriter` is unavailable. Record the actual client build in either case.
-
-The optional queue serves both baseline and workload. Each idle client combines currently
+Outside a phased trial, set `service.async_batch_rows: 8` in a separate service YAML
+to enable the queue during both baseline and workload. Omit the field for synchronous
+writes. Record the actual client build. Each idle client combines currently
 available independent parts up to the configured limit (1–64 rows) and 64 KiB. A larger
 caller part runs by itself. Use zero client group wait to avoid a second delay. Queue admission
 can block service writes. Replay keeps its usual transaction, same-key and snapshot barriers.

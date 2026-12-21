@@ -14,6 +14,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
+import org.relive.AsyncWriter;
 import org.relive.Protocol;
 import org.relive.ReliveClient;
 import org.relive.ReliveClientConfig;
@@ -35,16 +36,10 @@ public final class ReliveBackend implements IndexBackend {
     private static final String DATA_END = "01";
 
     private final List<ReliveClient> clients;
-    private final WaitSwitch waitSwitch;
-    private final ReliveAsync async;
+    private WriterPhase pending;
+    private volatile boolean admitted = true;
+    private volatile AsyncWriter async;
     private final int asyncBatchRows;
-
-    /** Supplied by a harness compiled against a Relive client with runtime wait control. */
-    @FunctionalInterface
-    public interface WaitSwitch {
-        WriterConfirmation apply(ReliveClient client, String shard, int expectedUs, int newUs)
-                throws IOException;
-    }
 
     private final String shard;
     private final String location;
@@ -58,29 +53,35 @@ public final class ReliveBackend implements IndexBackend {
     private volatile Map<String, Object> closed = Map.of();
 
     public ReliveBackend(Path clientConfig, int count, ValueKind value) throws IOException {
-        this(clientConfig, count, value, null);
+        this(clientConfig, count, value, null, 0);
     }
 
-    public ReliveBackend(Path clientConfig, int count, ValueKind value, WaitSwitch waitSwitch)
-            throws IOException {
-        this(clientConfig, count, value, waitSwitch, 0);
+    /** Load synchronously. Only a drained, matching transition may start the workload queue. */
+    public static ReliveBackend phased(
+            Path clientConfig, int count, ValueKind value, WriterPhase phase) throws IOException {
+        return new ReliveBackend(clientConfig, count, value, Objects.requireNonNull(phase), 0);
     }
 
-    public ReliveBackend(
-            Path clientConfig,
-            int count,
-            ValueKind value,
-            WaitSwitch waitSwitch,
-            int asyncBatchRows)
+    ReliveBackend(
+            Path clientConfig, int count, ValueKind value, WriterPhase phase, int initialBatchRows)
             throws IOException {
-        this.waitSwitch = waitSwitch;
         if (count < 1) throw new IllegalArgumentException("Relive needs at least one client");
-        if (asyncBatchRows < 0 || asyncBatchRows > 64)
+        if (initialBatchRows < 0 || initialBatchRows > AsyncWriter.CAPACITY)
             throw new IllegalArgumentException("Invalid async_batch_rows");
-        this.asyncBatchRows = asyncBatchRows;
-        var factory = asyncBatchRows == 0 ? null : ReliveAsync.resolve();
+        if (phase != null && (initialBatchRows != 0 || phase.writers() != count))
+            throw new IOException("Writer phase requires matching synchronous load clients");
+        pending = phase;
+        asyncBatchRows = phase == null ? initialBatchRows : phase.asyncBatchRows();
         valueKind = Objects.requireNonNull(value);
         var config = ReliveClientConfig.load(clientConfig);
+        if (phase != null) {
+            var group = config.groupCommit();
+            if (group.maxWaitMicros() != phase.loadWaitUs()
+                    || group.targetRequests() != phase.targetRequests())
+                throw new IOException("Relive group_commit differs from writer phase");
+            // Validate the replacement against the same limits before opening storage.
+            new ReliveClientConfig.GroupCommit(phase.replayWaitUs(), phase.targetRequests());
+        }
         if (config.shards().size() != 1)
             throw new IOException("The Relive backend serves a single-shard index");
         shard = config.shards().get(0);
@@ -96,7 +97,7 @@ public final class ReliveBackend implements IndexBackend {
         try {
             for (int i = 0; i < count; i++) opened.add(ReliveClient.open(config));
             clients = List.copyOf(opened);
-            async = factory == null ? null : factory.open(clients, shard, asyncBatchRows);
+            if (initialBatchRows > 0) async = new AsyncWriter(clients, shard, initialBatchRows);
         } catch (IOException | RuntimeException | Error error) {
             opened.forEach(ReliveClient::close);
             throw error;
@@ -108,12 +109,29 @@ public final class ReliveBackend implements IndexBackend {
     }
 
     @Override
-    public List<WriterConfirmation> beginWorkload(WriterPhase phase) throws IOException {
-        if (waitSwitch == null || phase.writers() != clients.size())
-            throw new IOException("Missing Relive wait control or writer count mismatch");
+    public synchronized List<WriterConfirmation> beginWorkload(WriterPhase phase)
+            throws IOException {
+        if (pending == null || !closed.isEmpty()) throw new IOException("No pending writer phase");
+        // IndexExecutor has drained baseline calls. Consume the attempt before changing any writer:
+        // even a partial switch or a failed queue start must never resume synchronous writes.
+        admitted = false;
+        var expected = pending;
+        pending = null;
+        if (!expected.equals(phase)) throw new IOException("Relive writer phase mismatch");
         var receipts = new ArrayList<WriterConfirmation>(clients.size());
-        for (var client : clients)
-            receipts.add(waitSwitch.apply(client, shard, phase.loadWaitUs(), phase.replayWaitUs()));
+        for (var client : clients) {
+            var actual = client.switchGroupWait(shard, phase.loadWaitUs(), phase.replayWaitUs());
+            receipts.add(
+                    WriterConfirmation.newBuilder()
+                            .setWriterId(actual.writerId())
+                            .setPreviousWaitUs(actual.previousWaitMicros())
+                            .setEffectiveWaitUs(actual.maxWaitMicros())
+                            .setTargetRequests(actual.targetRequests())
+                            .setAsyncBatchRows(asyncBatchRows)
+                            .build());
+        }
+        if (asyncBatchRows > 0) async = new AsyncWriter(clients, shard, asyncBatchRows);
+        admitted = true;
         return receipts;
     }
 
@@ -148,6 +166,7 @@ public final class ReliveBackend implements IndexBackend {
     }
 
     private void requireBinding() throws IOException {
+        if (!admitted) throw new IOException("Relive writer transition did not complete");
         if (binding == null) bind("ordinary-callers");
     }
 
@@ -292,13 +311,13 @@ public final class ReliveBackend implements IndexBackend {
     }
 
     // A common leading byte preserves byte order and lets Relive represent the empty SIBench key.
-    private static String encodeKey(ByteString key) {
+    static String encodeKey(ByteString key) {
         if (key.size() > 65_535)
             throw new IllegalArgumentException("Relive keys are limited to 65535 bytes");
         return DATA_PREFIX + HexFormat.of().formatHex(key.toByteArray());
     }
 
-    private static byte[] decodeKey(String key) throws IOException {
+    static byte[] decodeKey(String key) throws IOException {
         if (!key.startsWith(DATA_PREFIX))
             throw new IOException("Relive key lacks the SIBench namespace");
         return HexFormat.of().parseHex(key, DATA_PREFIX.length(), key.length());
@@ -357,7 +376,7 @@ public final class ReliveBackend implements IndexBackend {
         totals.put("timings", described);
         totals.put("query_fine", query);
         totals.put("write_parts", writeParts.sum());
-        totals.put("async_batch_rows", asyncBatchRows);
+        totals.put("async_batch_rows", async == null ? 0 : asyncBatchRows);
         // Shared by every client of this process: layout cache, metadata and I/O counters.
         totals.put("process", ReliveClient.processStats());
         return totals;
@@ -408,7 +427,7 @@ public final class ReliveBackend implements IndexBackend {
         var summary = new LinkedHashMap<String, Object>();
         summary.put("clients", clients.size());
         summary.put("write_parts", writeParts.sum());
-        summary.put("async_batch_rows", asyncBatchRows);
+        summary.put("async_batch_rows", async == null ? 0 : asyncBatchRows);
         var stats = clients.stream().map(ReliveClient::stats).toList();
         summary.put("metadata_requests", stats.stream().mapToLong(s -> s.databaseRequests()).sum());
         summary.put("publications", stats.stream().mapToLong(s -> s.publications()).sum());

@@ -54,6 +54,7 @@ public class WriterPhaseTest {
                             .setPreviousWaitUs(plan.loadWaitUs())
                             .setEffectiveWaitUs(plan.replayWaitUs())
                             .setTargetRequests(plan.targetRequests())
+                            .setAsyncBatchRows(plan.asyncBatchRows())
                             .build());
         return replies;
     }

@@ -85,6 +85,49 @@ public class ReliveBackendCheck {
     }
 
     @Test(timeout = 120_000)
+    public void onlyTheConfirmedWorkloadUsesTheQueue() throws Exception {
+        var plan = new WriterPhase(UUID.randomUUID(), 2, 1000, 0, 4, 8);
+        var config = clientConfig("group_commit: {max_wait_us: 1000, target_requests: 4}\n");
+        var backend = ReliveBackend.phased(config, 2, ValueKind.ROW_ID, plan);
+        try (backend) {
+            backend.bind("trace");
+            backend.writeAsync(put(1, 1, 10)).join();
+            backend.writeAsync(put(2, 1, 20)).join();
+            assertEquals(0, backend.statistics().get("async_batch_rows"));
+            var request = plan.request("trace", "a".repeat(64));
+            var ready =
+                    WorkloadReady.newBuilder()
+                            .setRequest(request)
+                            .setAdmission("workload")
+                            .addAllConfirmations(backend.beginWorkload(plan))
+                            .build();
+            assertEquals(2, WriterPhase.verify(request, ready).size());
+            assertEquals(8, backend.statistics().get("async_batch_rows"));
+            backend.writeAsync(put(1, 2, 11)).join();
+            assertEquals(IndexEntry.rowId(10), backend.get(get(1, 1)));
+            assertEquals(IndexEntry.rowId(11), backend.get(get(1, 2)));
+            assertThrows(IOException.class, () -> backend.beginWorkload(plan));
+        }
+        assertEquals(8, backend.closedStatistics().get("async_batch_rows"));
+    }
+
+    @Test(timeout = 120_000)
+    public void mismatchedQueuePlanPoisonsTheAttemptWithoutSynchronousFallback() throws Exception {
+        var attempt = UUID.randomUUID();
+        var plan = new WriterPhase(attempt, 1, 0, 0, 4, 8);
+        var wrong = new WriterPhase(attempt, 1, 0, 0, 4);
+        try (var backend = ReliveBackend.phased(clientConfig(), 1, ValueKind.ROW_ID, plan)) {
+            backend.writeAsync(put(1, 1, 10)).join();
+            assertThrows(IOException.class, () -> backend.beginWorkload(wrong));
+            assertThrows(IOException.class, () -> backend.beginWorkload(plan));
+            assertThrows(IOException.class, () -> backend.writeAsync(put(2, 2, 20)));
+            assertThrows(IOException.class, () -> backend.get(get(1, 1)));
+            assertEquals(0, backend.statistics().get("async_batch_rows"));
+            assertEquals(1L, backend.statistics().get("write_parts"));
+        }
+    }
+
+    @Test(timeout = 120_000)
     public void historyBindingAndPrivateWritesAcrossIndependentClients() throws Exception {
         Path config = clientConfig();
         try (var backend = new ReliveBackend(config, 4, ValueKind.ROW_ID)) {
