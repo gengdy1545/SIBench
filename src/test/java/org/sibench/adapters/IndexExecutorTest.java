@@ -837,4 +837,75 @@ public class IndexExecutorTest {
             assertThrows(IOException.class, () -> rejected.finish(failed));
         }
     }
+
+    @Test(timeout = 10000)
+    public void privateGetBypassesBlockedEngineReaders() throws Exception {
+        var execution = IndexTestSupport.execution(1, 1);
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var backend =
+                new IndexBackend() {
+                    public IndexDescription describe() {
+                        return description();
+                    }
+
+                    public void write(Mutation write) {
+                        throw new UnsupportedOperationException();
+                    }
+
+                    public ByteString get(GetRequest get) {
+                        if (get.getLocalWritesCount() != 0) {
+                            var local = get.getLocalWrites(0);
+                            return local.hasPut() ? local.getPut().getValue() : null;
+                        }
+                        entered.countDown();
+                        try {
+                            release.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException error) {
+                            Thread.currentThread().interrupt();
+                        }
+                        return IndexEntry.rowId(1);
+                    }
+
+                    public void scan(ScanRequest scan, ValueSink sink) {}
+
+                    public void flush() {}
+
+                    public void bind(String binding) {}
+
+                    public void close() {}
+                };
+        try (var executor = new IndexExecutor(backend, execution)) {
+            var key = ByteString.copyFromUtf8("key");
+            var slow = executor.submit(GetRequest.newBuilder().setKey(key).build());
+            try {
+                assertTrue(entered.await(3, TimeUnit.SECONDS));
+                var own =
+                        GetRequest.newBuilder()
+                                .setKey(key)
+                                .addLocalWrites(
+                                        Mutation.newBuilder()
+                                                .setPut(
+                                                        PutRequest.newBuilder()
+                                                                .setKey(key)
+                                                                .setValue(IndexEntry.rowId(99)))
+                                                .build())
+                                .build();
+                var fast = executor.submit(own).get(2, TimeUnit.SECONDS);
+                assertEquals(IndexStatus.OK, fast.status());
+                assertEquals(java.util.List.of(IndexEntry.rowId(99)), fast.values());
+                assertFalse("Engine reader should still be blocked", slow.isDone());
+            } finally {
+                release.countDown();
+            }
+            assertEquals(IndexStatus.OK, slow.get(3, TimeUnit.SECONDS).status());
+        }
+        var lines = java.nio.file.Files.readAllLines(execution.statistics());
+        var service =
+                com.google.gson.JsonParser.parseString(lines.get(lines.size() - 1))
+                        .getAsJsonObject()
+                        .getAsJsonObject("service");
+        assertEquals(1, service.getAsJsonObject("private_get_execute").get("requests").getAsInt());
+        assertEquals(1, service.getAsJsonObject("engine_get_execute").get("requests").getAsInt());
+    }
 }

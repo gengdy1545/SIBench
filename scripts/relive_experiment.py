@@ -18,13 +18,21 @@ def worker_arguments(settings):
         return []
     worker = settings['lambda_worker']
     limits = {'parallelism': 64, 'attempts': 5, 'range_bytes': 2**63 - 1}
-    if (not isinstance(worker, dict) or set(worker) != {'function', *limits}
+    optional = {'invocation_timeout_ms': 3_600_000}
+    required = {'function', *limits}
+    if (not isinstance(worker, dict) or not required <= set(worker)
+            or not set(worker) <= (required | set(optional))
             or not isinstance(worker['function'], str)
             or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}:[1-9][0-9]*', worker['function'])
-            or any(type(worker[k]) is not int or not 1 <= worker[k] <= limit for k, limit in limits.items())):
+            or any(type(worker[k]) is not int or not 1 <= worker[k] <= limit for k, limit in limits.items())
+            or any(k in worker and (type(worker[k]) is not int or not 1 <= worker[k] <= limit)
+                   for k, limit in optional.items())):
         raise ValueError('Specify a versioned Lambda worker and bounded execution settings')
-    return ['--lambda', worker['function'], '--parallelism', str(worker['parallelism']),
+    args = ['--lambda', worker['function'], '--parallelism', str(worker['parallelism']),
             '--range-bytes', str(worker['range_bytes']), '--attempts', str(worker['attempts'])]
+    if 'invocation_timeout_ms' in worker:
+        args += ['--invocation-timeout-ms', str(worker['invocation_timeout_ms'])]
+    return args
 
 
 def configuration(config, service, aws):

@@ -121,6 +121,11 @@ class ReliveExperimentTest(unittest.TestCase):
         self.settings['lambda_worker'] = worker
         self.assertEqual(['--lambda', 'job:3', '--parallelism', '2', '--range-bytes', '131072',
                           '--attempts', '3'], relive.worker_arguments(self.settings))
+        self.settings['lambda_worker'] = dict(worker, invocation_timeout_ms=930000)
+        self.assertEqual(['--lambda', 'job:3', '--parallelism', '2', '--range-bytes', '131072',
+                          '--attempts', '3', '--invocation-timeout-ms', '930000'],
+                         relive.worker_arguments(self.settings))
+        self.settings['lambda_worker'] = worker
         result = ['Active', '47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=',
                   'org.relive.compactor.MaintenanceHandler', 'fixture', 'work/run']
         relive.verify_worker(self.config, lambda args: result)
@@ -128,7 +133,8 @@ class ReliveExperimentTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Lambda worker'):
                 relive.verify_worker(self.config, lambda args: result[:i] + ['other'] + result[i+1:])
         for key, wrong in [('function', 'job'), ('function', 'job:live'), ('attempts', 0), ('parallelism', True),
-                           ('range_bytes', -1), ('unexpected', 1)]:
+                           ('range_bytes', -1), ('invocation_timeout_ms', 0), ('invocation_timeout_ms', 3600001),
+                           ('unexpected', 1)]:
             self.settings['lambda_worker'] = dict(worker, **{key: wrong})
             with self.assertRaisesRegex(ValueError, 'Lambda worker'):
                 self.validate()

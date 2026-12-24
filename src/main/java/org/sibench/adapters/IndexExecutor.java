@@ -19,7 +19,7 @@ public final class IndexExecutor implements AutoCloseable {
     private final IndexBackend backend;
     private final ServiceConfig.Execution execution;
     private final java.io.BufferedWriter statistics;
-    private final ExecutorService writers, readers;
+    private final ExecutorService writers, readers, privateReaders;
     private final java.util.concurrent.ScheduledExecutorService maintenance;
     private long changes, persisted, sampleSequence;
     private IOException persistenceFailure;
@@ -64,6 +64,8 @@ public final class IndexExecutor implements AutoCloseable {
                         java.nio.file.StandardOpenOption.WRITE);
         writers = pool(execution.writeThreads(), "sibench-write");
         readers = pool(execution.readThreads(), "sibench-read");
+        privateReaders =
+                pool(Math.min(4, Math.max(1, execution.readThreads())), "sibench-private-read");
         maintenance =
                 java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
                         work -> {
@@ -106,7 +108,9 @@ public final class IndexExecutor implements AutoCloseable {
                     request instanceof PutRequest
                             || request instanceof DeleteRequest
                             || request instanceof WriteBatchRequest;
-            var pool = write ? writers : readers;
+            boolean privateGetCall =
+                    request instanceof GetRequest get && get.getLocalWritesCount() != 0;
+            var pool = write ? writers : (privateGetCall ? privateReaders : readers);
             long submitted = System.nanoTime();
             // Submission and shutdown share this monitor, so an accepted task cannot be lost.
             pool.execute(
@@ -381,6 +385,7 @@ public final class IndexExecutor implements AutoCloseable {
     synchronized boolean backendMayClose() {
         return writers.isTerminated()
                 && readers.isTerminated()
+                && privateReaders.isTerminated()
                 && activeCalls == 0
                 && maintenance.isTerminated();
     }
@@ -395,11 +400,12 @@ public final class IndexExecutor implements AutoCloseable {
             pending.clear();
             writers.shutdownNow();
             readers.shutdownNow();
+            privateReaders.shutdownNow();
         }
         accepted.forEach(response -> response.complete(unavailable("Index executor closed")));
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         try {
-            for (var pool : List.of(writers, readers))
+            for (var pool : List.of(writers, readers, privateReaders))
                 if (!pool.awaitTermination(
                         Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS))
                     throw new IOException("Index shutdown timed out; backend must remain open");

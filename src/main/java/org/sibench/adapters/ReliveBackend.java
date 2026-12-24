@@ -375,8 +375,12 @@ public final class ReliveBackend implements IndexBackend {
         timings.forEach((name, histogram) -> described.put(name, CallTimes.describe(histogram)));
         totals.put("timings", described);
         totals.put("query_fine", query);
+        var queue = async;
         totals.put("write_parts", writeParts.sum());
-        totals.put("async_batch_rows", async == null ? 0 : asyncBatchRows);
+        totals.put("async_batch_rows", queue == null ? 0 : queue.maxBatchRows());
+        totals.put("async_queue_rows", queue == null ? 0 : queue.queueRowLimit());
+        totals.put("async_combine_bytes", queue == null ? 0 : queue.combineBytes());
+        totals.put("async_skip_busy_keys", queue != null && queue.skipBusyKeys());
         // Shared by every client of this process: layout cache, metadata and I/O counters.
         totals.put("process", ReliveClient.processStats());
         return totals;
@@ -427,7 +431,10 @@ public final class ReliveBackend implements IndexBackend {
         var summary = new LinkedHashMap<String, Object>();
         summary.put("clients", clients.size());
         summary.put("write_parts", writeParts.sum());
-        summary.put("async_batch_rows", async == null ? 0 : asyncBatchRows);
+        summary.put("async_batch_rows", async == null ? 0 : async.maxBatchRows());
+        summary.put("async_queue_rows", async == null ? 0 : async.queueRowLimit());
+        summary.put("async_combine_bytes", async == null ? 0 : async.combineBytes());
+        summary.put("async_skip_busy_keys", async != null && async.skipBusyKeys());
         var stats = clients.stream().map(ReliveClient::stats).toList();
         summary.put("metadata_requests", stats.stream().mapToLong(s -> s.databaseRequests()).sum());
         summary.put("publications", stats.stream().mapToLong(s -> s.publications()).sum());
