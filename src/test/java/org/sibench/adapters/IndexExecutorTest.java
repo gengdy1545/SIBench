@@ -849,7 +849,8 @@ public class IndexExecutorTest {
                         return description();
                     }
 
-                    public void write(Mutation write) {
+                    public java.util.concurrent.CompletableFuture<Void> writeBatchAsync(
+                            java.util.List<Mutation> writes) {
                         throw new UnsupportedOperationException();
                     }
 
