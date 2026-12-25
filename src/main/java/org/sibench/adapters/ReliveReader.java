@@ -89,7 +89,11 @@ public final class ReliveReader extends FirstReadGrpc.FirstReadImplBase {
             out.onNext(answer.build());
             out.onCompleted();
         } catch (IOException | RuntimeException failure) {
-            out.onError(Status.INTERNAL.withCause(failure).asRuntimeException());
+            out.onError(
+                    Status.INTERNAL
+                            .withDescription(failure.getMessage())
+                            .withCause(failure)
+                            .asRuntimeException());
         }
     }
 

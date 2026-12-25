@@ -149,4 +149,44 @@ public class ReliveReaderTest {
             server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
         }
     }
+
+    @Test(timeout = 20000)
+    public void readFailurePropagatesInternalStatusWithDescription() throws Exception {
+        var id = UUID.randomUUID();
+        var server =
+                io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder.forAddress(
+                                new java.net.InetSocketAddress("127.0.0.1", 0))
+                        .addService(
+                                new ReliveReader(
+                                        id,
+                                        (k, ts) -> {
+                                            throw new java.io.IOException(
+                                                    "sealed segment read failed");
+                                        }))
+                        .build()
+                        .start();
+        var channel =
+                ManagedChannelBuilder.forAddress("127.0.0.1", server.getPort())
+                        .usePlaintext()
+                        .disableRetry()
+                        .build();
+        try {
+            var client =
+                    FirstReadGrpc.newBlockingStub(channel).withDeadlineAfter(5, TimeUnit.SECONDS);
+            var session =
+                    client.ready(ReaderAttempt.newBuilder().setAttempt(id.toString()).build());
+            var query =
+                    VersionQuery.newBuilder()
+                            .setSession(session)
+                            .setKey(ByteString.copyFromUtf8("k"))
+                            .setSnapshot(1)
+                            .build();
+            var failure = assertThrows(StatusRuntimeException.class, () -> client.read(query));
+            assertEquals(Status.Code.INTERNAL, failure.getStatus().getCode());
+            assertEquals("sealed segment read failed", failure.getStatus().getDescription());
+        } finally {
+            channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
 }
