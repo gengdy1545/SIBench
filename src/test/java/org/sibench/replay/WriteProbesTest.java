@@ -270,4 +270,184 @@ public class WriteProbesTest {
             assertEquals(1, calls.get());
         }
     }
+
+    @Test(timeout = 20000)
+    public void slowBurstNeverDelaysRequiredProbesAndPreservesBudgetAcrossBurst() throws Exception {
+        var extraGate = new CountDownLatch(1);
+        var extraStarted = new CountDownLatch(2);
+        var output = new CopyOnWriteArrayList<WriteProbes.Observation>();
+        var requiredKeys = ConcurrentHashMap.<ByteString>newKeySet();
+        for (int i = 1; i <= 6; i++)
+            requiredKeys.add(
+                    ((PutRequest) OperationRequests.request(put(i), ValueKind.ROW_ID)).getKey());
+
+        var plan =
+                new WriteProbes.Plan(
+                        7,
+                        1,
+                        256,
+                        10,
+                        (key, ts) -> {
+                            if (!requiredKeys.contains(key)) {
+                                extraStarted.countDown();
+                                try {
+                                    assertTrue(extraGate.await(5, TimeUnit.SECONDS));
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    throw new IOException(e);
+                                }
+                            }
+                            return new WriteProbes.Answer(
+                                    key,
+                                    ts,
+                                    ((PutRequest)
+                                                    OperationRequests.request(
+                                                            put(1), ValueKind.ROW_ID))
+                                            .getValue(),
+                                    false);
+                        },
+                        output::add,
+                        8,
+                        100,
+                        500);
+        try (var probes = new WriteProbes(plan, ValueKind.ROW_ID)) {
+            long offer = System.nanoTime() - TimeUnit.MILLISECONDS.toNanos(150);
+            long ack = System.nanoTime();
+            // Flood 100 slow supplemental writes to saturate extra lanes.
+            for (int i = 100; i < 200; i++) {
+                probes.submit(
+                        put(i),
+                        new ReplayDispatcher.Offer(offer, i, false),
+                        0,
+                        i,
+                        offer + 1000,
+                        ack,
+                        false,
+                        List.of());
+            }
+            assertTrue(
+                    "Extra lanes should be actively blocked",
+                    extraStarted.await(5, TimeUnit.SECONDS));
+
+            // While extra lanes are 100% blocked, submit 6 required probes: all 6 must dispatch
+            // immediately!
+            for (int i = 1; i <= 6; i++) {
+                long now = System.nanoTime();
+                probes.submit(
+                        put(i),
+                        new ReplayDispatcher.Offer(now - 1_000_000L, i, true),
+                        0,
+                        i,
+                        now - 500_000L,
+                        now,
+                        true,
+                        List.of(new WriteProbes.Member(i, now - 1_000_000L, true)));
+            }
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (output.stream().filter(WriteProbes.Observation::selected).count() < 6
+                    && System.nanoTime() < deadline) {
+                Thread.sleep(5);
+            }
+            var reqObs = output.stream().filter(WriteProbes.Observation::selected).toList();
+            assertEquals(
+                    "All 6 required probes must finish while extra lanes stay blocked",
+                    6,
+                    reqObs.size());
+            for (var o : reqObs) {
+                long a2pMs = TimeUnit.NANOSECONDS.toMillis(o.dispatchNanos() - o.ackNanos());
+                assertTrue(
+                        "Required probe delayed by extra_slow burst: " + a2pMs + "ms",
+                        a2pMs < 1000);
+            }
+
+            // Release burst and verify slowLimit budget was NOT exhausted by the single burst:
+            extraGate.countDown();
+            long drainDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (output.size() < 10 && System.nanoTime() < drainDeadline) Thread.sleep(5);
+
+            // A later slow write after the burst MUST still be admitted as extra_slow!
+            long laterAck = System.nanoTime();
+            probes.submit(
+                    put(999),
+                    new ReplayDispatcher.Offer(
+                            laterAck - TimeUnit.MILLISECONDS.toNanos(150), 999, false),
+                    0,
+                    999,
+                    laterAck - TimeUnit.MILLISECONDS.toNanos(100),
+                    laterAck,
+                    false,
+                    List.of());
+            var stats = probes.finish();
+            assertTrue(
+                    "Burst must omit excess extras rather than burning slowLimit",
+                    (Long) stats.get("omitted_slow") >= 90L);
+            assertTrue(
+                    "Post-burst slow write must still be observed",
+                    output.stream().anyMatch(o -> o.ordinal() == 999));
+        }
+    }
+
+    @Test(timeout = 20000)
+    public void singleLaneStillCapsExtraSlowBursts() throws Exception {
+        var gate = new CountDownLatch(1);
+        var started = new CountDownLatch(1);
+        var output = new CopyOnWriteArrayList<WriteProbes.Observation>();
+        var plan =
+                new WriteProbes.Plan(
+                        9,
+                        1,
+                        64,
+                        10,
+                        (key, ts) -> {
+                            started.countDown();
+                            try {
+                                assertTrue(gate.await(5, TimeUnit.SECONDS));
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new IOException(e);
+                            }
+                            return new WriteProbes.Answer(
+                                    key,
+                                    ts,
+                                    ((PutRequest)
+                                                    OperationRequests.request(
+                                                            put(1), ValueKind.ROW_ID))
+                                            .getValue(),
+                                    false);
+                        },
+                        output::add,
+                        1,
+                        100,
+                        50);
+        try (var probes = new WriteProbes(plan, ValueKind.ROW_ID)) {
+            long offer = System.nanoTime() - TimeUnit.MILLISECONDS.toNanos(150);
+            long ack = System.nanoTime();
+            for (int i = 10; i < 40; i++) {
+                probes.submit(
+                        put(i),
+                        new ReplayDispatcher.Offer(offer, i, false),
+                        0,
+                        i,
+                        offer + 1000,
+                        ack,
+                        false,
+                        List.of());
+            }
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            probes.submit(
+                    put(1),
+                    new ReplayDispatcher.Offer(ack - 1000, 1, true),
+                    0,
+                    1,
+                    ack - 500,
+                    ack,
+                    true,
+                    List.of(new WriteProbes.Member(1, ack - 1000, true)));
+            gate.countDown();
+            var stats = probes.finish();
+            assertEquals(2L, stats.get("extra_slow"));
+            assertEquals(28L, stats.get("omitted_slow"));
+            assertEquals(1L, stats.get("selected"));
+        }
+    }
 }

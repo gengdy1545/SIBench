@@ -22,11 +22,22 @@ public final class ReliveReader extends FirstReadGrpc.FirstReadImplBase {
         Protocol.Entry get(String key, long snapshot) throws IOException;
     }
 
+    @FunctionalInterface
+    interface Warmup {
+        void warm() throws IOException;
+    }
+
     private final ReaderAttempt session;
     private final Lookup lookup;
+    private final Warmup warmup;
 
     ReliveReader(UUID attempt, Lookup lookup) {
+        this(attempt, lookup, () -> {});
+    }
+
+    ReliveReader(UUID attempt, Lookup lookup, Warmup warmup) {
         this.lookup = lookup;
+        this.warmup = warmup;
         session =
                 ReaderAttempt.newBuilder()
                         .setAttempt(attempt.toString())
@@ -39,6 +50,16 @@ public final class ReliveReader extends FirstReadGrpc.FirstReadImplBase {
         if (!request.getAttempt().equals(session.getAttempt())
                 || !request.getReaderId().isEmpty()) {
             out.onError(Status.FAILED_PRECONDITION.asRuntimeException());
+            return;
+        }
+        try {
+            warmup.warm();
+        } catch (IOException | RuntimeException failure) {
+            out.onError(
+                    Status.INTERNAL
+                            .withDescription(failure.getMessage())
+                            .withCause(failure)
+                            .asRuntimeException());
             return;
         }
         out.onNext(session);
@@ -86,7 +107,9 @@ public final class ReliveReader extends FirstReadGrpc.FirstReadImplBase {
                         .maxConcurrentCallsPerConnection(lanes)
                         .addService(
                                 new ReliveReader(
-                                        attempt, (key, ts) -> reader.readVersion(shard, key, ts)))
+                                        attempt,
+                                        (key, ts) -> reader.readVersion(shard, key, ts),
+                                        () -> reader.readVersion(shard, "00", 0L)))
                         .build();
         var stop =
                 new Thread(

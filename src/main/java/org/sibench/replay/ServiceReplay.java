@@ -183,6 +183,7 @@ public final class ServiceReplay {
                                     remote.beginWorkload(writerPhase, baselineDigest));
                             telemetry.writersConfirmed();
                         }
+                        if (probePlan != null) probePlan.warm().warm();
                     }
                 }
                 result.put("service", description);

@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.sibench.adapters.ValueKind;
@@ -52,6 +53,11 @@ public final class WriteProbes implements AutoCloseable {
         }
     }
 
+    @FunctionalInterface
+    public interface Warmup {
+        void warm() throws IOException;
+    }
+
     public record Plan(
             long seed,
             int oneIn,
@@ -61,10 +67,34 @@ public final class WriteProbes implements AutoCloseable {
             Sink sink,
             int lanes,
             int slowAckMs,
-            int slowLimit) {
+            int slowLimit,
+            Warmup warm) {
         public Plan(
                 long seed, int oneIn, int capacity, int drainSeconds, Reader reader, Sink sink) {
-            this(seed, oneIn, capacity, drainSeconds, reader, sink, 1, 0, 0);
+            this(seed, oneIn, capacity, drainSeconds, reader, sink, 1, 0, 0, () -> {});
+        }
+
+        public Plan(
+                long seed,
+                int oneIn,
+                int capacity,
+                int drainSeconds,
+                Reader reader,
+                Sink sink,
+                int lanes,
+                int slowAckMs,
+                int slowLimit) {
+            this(
+                    seed,
+                    oneIn,
+                    capacity,
+                    drainSeconds,
+                    reader,
+                    sink,
+                    lanes,
+                    slowAckMs,
+                    slowLimit,
+                    () -> {});
         }
 
         public Plan {
@@ -79,6 +109,7 @@ public final class WriteProbes implements AutoCloseable {
                 throw new IllegalArgumentException("Invalid write probe limits");
             Objects.requireNonNull(reader);
             Objects.requireNonNull(sink);
+            Objects.requireNonNull(warm);
         }
     }
 
@@ -86,6 +117,9 @@ public final class WriteProbes implements AutoCloseable {
     private final ValueKind valueKind;
     private final SplittableRandom selection;
     private final ThreadPoolExecutor worker;
+    private final ThreadPoolExecutor extraWorker;
+    private final int extraCapacity;
+    private final AtomicInteger extraInFlight = new AtomicInteger();
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private final Semaphore slots;
     private final AtomicLong completed = new AtomicLong();
@@ -97,19 +131,36 @@ public final class WriteProbes implements AutoCloseable {
         this.valueKind = valueKind;
         selection = new SplittableRandom(plan.seed());
         slots = new Semaphore(plan.capacity());
-        worker =
+        // Keep required probes isolated on dedicated lanes whenever slow supplemental probing is
+        // active with >= 2 lanes, while keeping total concurrent reader calls <= plan.lanes().
+        int extraLanes =
+                plan.slowLimit() > 0 && plan.lanes() >= 2 ? Math.max(1, plan.lanes() / 4) : 0;
+        int requiredLanes = plan.lanes() - extraLanes;
+        worker = pool(requiredLanes, plan.capacity(), "sibench-write-probes");
+        if (extraLanes > 0) {
+            extraCapacity = Math.max(2, extraLanes * 2);
+            extraWorker = pool(extraLanes, extraCapacity, "sibench-slow-probes");
+        } else {
+            extraCapacity = plan.slowLimit() > 0 ? 2 : 0;
+            extraWorker = null;
+        }
+    }
+
+    private static ThreadPoolExecutor pool(int lanes, int queueCapacity, String name) {
+        var exec =
                 new ThreadPoolExecutor(
-                        plan.lanes(),
-                        plan.lanes(),
+                        lanes,
+                        lanes,
                         0,
                         TimeUnit.MILLISECONDS,
-                        new ArrayBlockingQueue<>(plan.capacity()),
+                        new ArrayBlockingQueue<>(queueCapacity),
                         task -> {
-                            var thread = new Thread(task, "sibench-write-probes");
+                            var thread = new Thread(task, name);
                             thread.setDaemon(true);
                             return thread;
                         });
-        worker.prestartAllCoreThreads();
+        exec.prestartAllCoreThreads();
+        return exec;
     }
 
     // Only the Trace sender advances selection, once per projected write, before batching.
@@ -136,10 +187,15 @@ public final class WriteProbes implements AutoCloseable {
                 plan.slowAckMs() > 0
                         && ack - offer.time() >= TimeUnit.MILLISECONDS.toNanos(plan.slowAckMs());
         if (delayed) slow++;
-        if (!offer.selected() && !first) {
+        boolean required = offer.selected() || first;
+        if (!required) {
             if (!delayed) return;
-            // Supplemental observations never displace a required observation in this RPC.
-            if (extra >= plan.slowLimit() || slots.availablePermits() <= plan.lanes()) {
+            // Supplemental observations never displace required observations or starve required
+            // lanes, and stay concurrency-bounded so one head-of-run burst cannot exhaust
+            // slowLimit.
+            if (extra >= plan.slowLimit()
+                    || slots.availablePermits() <= plan.lanes()
+                    || (extraCapacity > 0 && extraInFlight.get() >= extraCapacity)) {
                 omitted++;
                 return;
             }
@@ -149,12 +205,16 @@ public final class WriteProbes implements AutoCloseable {
             failure.compareAndSet(null, new IOException("Write probe capacity exhausted"));
             return;
         }
+        boolean trackExtra = !required && extraCapacity > 0;
+        boolean onExtra = !required && extraWorker != null;
+        if (trackExtra) extraInFlight.incrementAndGet();
         peak = Math.max(peak, plan.capacity() - slots.availablePermits());
         submitted++;
         if (offer.selected()) selected++;
         if (first) oldest++;
+        var target = onExtra ? extraWorker : worker;
         try {
-            worker.execute(
+            target.execute(
                     () -> {
                         try {
                             if (failure.get() != null) return;
@@ -202,10 +262,12 @@ public final class WriteProbes implements AutoCloseable {
                         } catch (Throwable error) {
                             failure.compareAndSet(null, error);
                         } finally {
+                            if (trackExtra) extraInFlight.decrementAndGet();
                             slots.release();
                         }
                     });
         } catch (RejectedExecutionException error) {
+            if (trackExtra) extraInFlight.decrementAndGet();
             slots.release();
             failure.compareAndSet(null, error);
         }
@@ -214,6 +276,7 @@ public final class WriteProbes implements AutoCloseable {
     Map<String, Object> finish() throws IOException {
         long start = System.nanoTime();
         worker.shutdown();
+        if (extraWorker != null) extraWorker.shutdown();
         await();
         check();
         if (completed.get() != submitted
@@ -249,8 +312,14 @@ public final class WriteProbes implements AutoCloseable {
     }
 
     private void await() throws IOException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(plan.drainSeconds());
         try {
-            if (!worker.awaitTermination(plan.drainSeconds(), TimeUnit.SECONDS))
+            if (!worker.awaitTermination(
+                    Math.max(1L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS))
+                throw new IOException("Write probe drain expired");
+            if (extraWorker != null
+                    && !extraWorker.awaitTermination(
+                            Math.max(1L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS))
                 throw new IOException("Write probe drain expired");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -261,6 +330,7 @@ public final class WriteProbes implements AutoCloseable {
     @Override
     public void close() throws IOException {
         worker.shutdownNow();
+        if (extraWorker != null) extraWorker.shutdownNow();
         await();
     }
 }

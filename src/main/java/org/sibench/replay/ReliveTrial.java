@@ -116,7 +116,7 @@ public record ReliveTrial(
                                 StandardCharsets.UTF_8))) {
             var stub = FirstReadGrpc.newBlockingStub(channel);
             var attempt = ReaderAttempt.newBuilder().setAttempt(phase.attempt().toString()).build();
-            var session = stub.withDeadlineAfter(timeoutMs, TimeUnit.MILLISECONDS).ready(attempt);
+            var session = ready(stub, attempt, timeoutMs);
             if (!attempt.getAttempt().equals(session.getAttempt())
                     || session.getReaderId().isBlank())
                 throw new IOException("Independent reader identity mismatch");
@@ -148,10 +148,30 @@ public record ReliveTrial(
                             },
                             lanes,
                             slowAckMs,
-                            slowLimit);
+                            slowLimit,
+                            () -> {
+                                // Ordinary post-baseline ready check warms layout and baseline
+                                // active segments before workload probes start, and verifies
+                                // the reader kept the exact same session identity.
+                                var warmed = ready(stub, attempt, timeoutMs);
+                                if (!session.equals(warmed))
+                                    throw new IOException(
+                                            "Independent reader session changed before workload");
+                            });
             return ServiceReplay.run(input, config, target, report, plan, phase);
         } finally {
             channel.shutdownNow();
+        }
+    }
+
+    static ReaderAttempt ready(
+            FirstReadGrpc.FirstReadBlockingStub stub, ReaderAttempt attempt, int timeoutMs)
+            throws IOException {
+        try {
+            return stub.withDeadlineAfter(Math.max(timeoutMs, 30_000), TimeUnit.MILLISECONDS)
+                    .ready(attempt);
+        } catch (StatusRuntimeException e) {
+            throw new IOException("Independent reader ready failed", e);
         }
     }
 

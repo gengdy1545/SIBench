@@ -83,4 +83,70 @@ public class ReliveReaderTest {
             server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
         }
     }
+
+    @Test(timeout = 20000)
+    public void readyInvokesWarmupAndKeepsSameSessionAcrossRepeatCalls() throws Exception {
+        var warms = new AtomicInteger();
+        var id = UUID.randomUUID();
+        var server =
+                io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder.forAddress(
+                                new java.net.InetSocketAddress("127.0.0.1", 0))
+                        .addService(new ReliveReader(id, (k, ts) -> null, warms::incrementAndGet))
+                        .build()
+                        .start();
+        var channel =
+                ManagedChannelBuilder.forAddress("127.0.0.1", server.getPort())
+                        .usePlaintext()
+                        .disableRetry()
+                        .build();
+        try {
+            var client =
+                    FirstReadGrpc.newBlockingStub(channel).withDeadlineAfter(5, TimeUnit.SECONDS);
+            var wrong = ReaderAttempt.newBuilder().setAttempt(UUID.randomUUID().toString()).build();
+            var bad = assertThrows(StatusRuntimeException.class, () -> client.ready(wrong));
+            assertEquals(Status.Code.FAILED_PRECONDITION, bad.getStatus().getCode());
+            assertEquals(0, warms.get());
+            var req = ReaderAttempt.newBuilder().setAttempt(id.toString()).build();
+            var s1 = client.ready(req);
+            var s2 = client.ready(req);
+            assertEquals(s1, s2);
+            assertEquals(2, warms.get());
+        } finally {
+            channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test(timeout = 20000)
+    public void readyWarmupFailurePropagatesInternalStatusWithDescription() throws Exception {
+        var id = UUID.randomUUID();
+        var server =
+                io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder.forAddress(
+                                new java.net.InetSocketAddress("127.0.0.1", 0))
+                        .addService(
+                                new ReliveReader(
+                                        id,
+                                        (k, ts) -> null,
+                                        () -> {
+                                            throw new java.io.IOException("cold mount unavailable");
+                                        }))
+                        .build()
+                        .start();
+        var channel =
+                ManagedChannelBuilder.forAddress("127.0.0.1", server.getPort())
+                        .usePlaintext()
+                        .disableRetry()
+                        .build();
+        try {
+            var client =
+                    FirstReadGrpc.newBlockingStub(channel).withDeadlineAfter(5, TimeUnit.SECONDS);
+            var req = ReaderAttempt.newBuilder().setAttempt(id.toString()).build();
+            var failure = assertThrows(StatusRuntimeException.class, () -> client.ready(req));
+            assertEquals(Status.Code.INTERNAL, failure.getStatus().getCode());
+            assertEquals("cold mount unavailable", failure.getStatus().getDescription());
+        } finally {
+            channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
 }
